@@ -1,0 +1,157 @@
+import sqlite3
+import json
+from datetime import datetime
+from typing import Dict, List, Optional, Any
+
+
+class BinaryDatabase:
+    """Database manager for storing binary analysis results."""
+    
+    def __init__(self, db_path: str = "binary_analysis.db"):
+        self.db_path = db_path
+        self.init_database()
+    
+    def init_database(self):
+        """Initialize the database with required tables."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            
+            # Binary metadata table
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS binaries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_path TEXT UNIQUE NOT NULL,
+                    file_name TEXT NOT NULL,
+                    file_size INTEGER,
+                    file_hash TEXT,
+                    architecture TEXT,
+                    format TEXT,
+                    entry_point TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    analysis_status TEXT DEFAULT 'pending'
+                )
+            ''')
+            
+            # Functions table
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS functions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    binary_id INTEGER,
+                    function_name TEXT,
+                    address TEXT NOT NULL,
+                    size INTEGER,
+                    disassembly TEXT,
+                    ai_analysis TEXT,
+                    function_purpose TEXT,
+                    security_vulnerabilities TEXT,
+                    confidence_score REAL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (binary_id) REFERENCES binaries (id)
+                )
+            ''')
+            
+            # Vulnerabilities table
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS vulnerabilities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    function_id INTEGER,
+                    vulnerability_type TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    description TEXT,
+                    recommendation TEXT,
+                    confidence_score REAL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (function_id) REFERENCES functions (id)
+                )
+            ''')
+            
+            conn.commit()
+    
+    def add_binary(self, file_path: str, metadata: Dict) -> int:
+        """Add a binary to the database and return its ID."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT OR REPLACE INTO binaries 
+                (file_path, file_name, file_size, file_hash, architecture, format, entry_point)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                file_path,
+                metadata.get('file_name', ''),
+                metadata.get('file_size', 0),
+                metadata.get('file_hash', ''),
+                metadata.get('architecture', ''),
+                metadata.get('format', ''),
+                metadata.get('entry_point', '')
+            ))
+            return cursor.lastrowid
+    
+    def add_function(self, binary_id: int, function_data: Dict) -> int:
+        """Add a function to the database and return its ID."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO functions 
+                (binary_id, function_name, address, size, disassembly, ai_analysis, 
+                 function_purpose, security_vulnerabilities, confidence_score)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                binary_id,
+                function_data.get('name', ''),
+                function_data.get('address', ''),
+                function_data.get('size', 0),
+                function_data.get('disassembly', ''),
+                function_data.get('ai_analysis', ''),
+                function_data.get('purpose', ''),
+                json.dumps(function_data.get('vulnerabilities', [])),
+                function_data.get('confidence', 0.0)
+            ))
+            return cursor.lastrowid
+    
+    def add_vulnerability(self, function_id: int, vuln_data: Dict) -> int:
+        """Add a vulnerability to the database."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO vulnerabilities 
+                (function_id, vulnerability_type, severity, description, recommendation, confidence_score)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ''', (
+                function_id,
+                vuln_data.get('type', ''),
+                vuln_data.get('severity', ''),
+                vuln_data.get('description', ''),
+                vuln_data.get('recommendation', ''),
+                vuln_data.get('confidence', 0.0)
+            ))
+            return cursor.lastrowid
+    
+    def get_binary_by_path(self, file_path: str) -> Optional[Dict]:
+        """Get binary information by file path."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT * FROM binaries WHERE file_path = ?', (file_path,))
+            row = cursor.fetchone()
+            if row:
+                columns = [desc[0] for desc in cursor.description]
+                return dict(zip(columns, row))
+        return None
+    
+    def get_functions_by_binary(self, binary_id: int) -> List[Dict]:
+        """Get all functions for a binary."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT * FROM functions WHERE binary_id = ?', (binary_id,))
+            rows = cursor.fetchall()
+            columns = [desc[0] for desc in cursor.description]
+            return [dict(zip(columns, row)) for row in rows]
+    
+    def update_analysis_status(self, binary_id: int, status: str):
+        """Update the analysis status of a binary."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                'UPDATE binaries SET analysis_status = ? WHERE id = ?', 
+                (status, binary_id)
+            )
+            conn.commit()
