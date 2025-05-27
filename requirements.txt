@@ -1,7 +1,6 @@
 r2pipe>=1.7.4
 transformers>=4.30.0
 torch>=2.0.0
-sqlite3
 requests>=2.31.0
 huggingface-hub>=0.16.0
 pandas>=2.0.0
