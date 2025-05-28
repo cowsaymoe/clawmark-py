@@ -27,7 +27,7 @@ class ClawMarkAnalyzer:
             hf_token = os.getenv('HUGGINGFACE_TOKEN')
             if not hf_token:
                 raise ValueError("Hugging Face token is required. Set it using the HUGGINGFACE_TOKEN environment variable.")
-        self.ai_analyzer = AIAnalyzer(hf_token=hf_token)
+        self.ai_analyzer = AIAnalyzer(model_name=os.getenv('AI_MODEL'), hf_token=hf_token)
         
         # Setup logging
         self.setup_logging()
