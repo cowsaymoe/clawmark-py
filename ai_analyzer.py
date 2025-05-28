@@ -10,24 +10,18 @@ from huggingface_hub import InferenceClient
 class AIAnalyzer:
     """AI-powered code analysis using Hugging Face Inference API."""
     
-    def __init__(self, model_name: str = "meta-llama/Llama-3.2-3B-Instruct", hf_token: Optional[str] = None):
+    def __init__(self, model_name: Optional[str] = "meta-llama/Llama-4-Scout-17B-16E-Instruct", hf_token: Optional[str] = None):
         self.model_name = model_name
         self.hf_token = hf_token
-        self.client = None
         self.logger = logging.getLogger(__name__)
-        
-        # Initialize Hugging Face Inference Client
-        if hf_token:
-            self.client = InferenceClient(token=hf_token)
-        else:
-            self.client = InferenceClient()
+
+        self.client = InferenceClient(token=hf_token) if hf_token else InferenceClient()
         
         # Available models for code analysis
         self.available_models = [
-            "meta-llama/Llama-3.2-3B-Instruct",
-            "meta-llama/Llama-3.1-8B-Instruct", 
-            "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",
-            "microsoft/DialoGPT-large"
+            self.model_name,
+            "meta-llama/Llama-4-Maverick-17B-128E-Instruct"
+            "deepseek-ai/DeepSeek-R1",
         ]
         
         # Verify model availability
@@ -84,10 +78,12 @@ class AIAnalyzer:
         """Verify that the selected model is available for inference."""
         try:
             # Test a simple inference call to verify model access
-            test_response = self.client.text_generation(
-                "Test", 
+            test_response = self.client.chat.completions.create(
+                messages=[
+                    {"role": "user", "content": "Test connection to AI model."}
+                ], 
                 model=self.model_name,
-                max_new_tokens=1
+                max_tokens=1
             )
             self.logger.info(f"Successfully connected to model: {self.model_name}")
         except Exception as e:
@@ -96,10 +92,12 @@ class AIAnalyzer:
             for fallback_model in self.available_models:
                 if fallback_model != self.model_name:
                     try:
-                        test_response = self.client.text_generation(
-                            "Test", 
+                        test_response = self.client.chat.completions.create(
+                            messages=[
+                                {"role": "user", "content": "Test connection to AI model."}
+                            ],
                             model=fallback_model,
-                            max_new_tokens=1
+                            max_tokens=1
                         )
                         self.model_name = fallback_model
                         self.logger.info(f"Using fallback model: {fallback_model}")
@@ -117,10 +115,12 @@ class AIAnalyzer:
             
         try:
             # Test the new model
-            test_response = self.client.text_generation(
-                "Test", 
+            test_response = self.client.chat.completions.create(
+                messages=[
+                    {"role": "user", "content": "Test connection to AI model."}
+                ], 
                 model=model_name,
-                max_new_tokens=1
+                max_tokens=1
             )
             self.model_name = model_name
             self.logger.info(f"Successfully switched to model: {model_name}")
@@ -291,7 +291,7 @@ class AIAnalyzer:
         
         try:
             # Truncate disassembly to fit model context
-            max_disasm_length = 1000  # Keep reasonable length for inference API
+            max_disasm_length = 2000  # Keep reasonable length for inference API
             truncated_disasm = disassembly[:max_disasm_length]
             if len(disassembly) > max_disasm_length:
                 truncated_disasm += "... [truncated]"
@@ -309,17 +309,21 @@ Assembly code:
 Provide a concise analysis focusing on security implications:"""
             
             # Use Hugging Face inference API
-            response = self.client.text_generation(
-                prompt,
+            response = self.client.chat.completions.create(
+                messages=[
+                    {"role": "user", "content": prompt}
+                ],
                 model=self.model_name,
-                max_new_tokens=200,
+                #max_tokens=200,
                 temperature=0.3,
-                do_sample=True,
-                return_full_text=False
+                stream=False
             )
             
             if response:
-                analysis = response.strip()
+                messages = response.choices
+                # combine all the responses if there are multiple
+                analysis = "\n".join([msg.message['content'].strip() for msg in messages])
+
                 return analysis if analysis else "No analysis generated"
             
         except Exception as e:

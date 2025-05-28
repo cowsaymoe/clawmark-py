@@ -85,7 +85,7 @@ class RadareAnalyzer:
         try:
             # Seek to function and disassemble
             self.r2.cmd(f's {function_address}')
-            disasm = self.r2.cmd('pdf')  # Print disassembly of function
+            disasm = self.r2.cmd('pdg')  # Print disassembly of function
             return disasm
             
         except Exception as e:
