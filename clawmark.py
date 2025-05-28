@@ -12,6 +12,8 @@ import json
 from database import BinaryDatabase
 from radare_analyzer import RadareAnalyzer
 from ai_analyzer import AIAnalyzer
+from dotenv import load_dotenv
+
 
 
 class ClawMarkAnalyzer:
@@ -20,6 +22,11 @@ class ClawMarkAnalyzer:
     def __init__(self, db_path: str = "binary_analysis.db", hf_token: Optional[str] = None):
         self.db = BinaryDatabase(db_path)
         self.radare = RadareAnalyzer()
+        # if hf_token is None, it will be fetched from environment variable
+        if hf_token is None:
+            hf_token = os.getenv('HUGGINGFACE_TOKEN')
+            if not hf_token:
+                raise ValueError("Hugging Face token is required. Set it using the HUGGINGFACE_TOKEN environment variable.")
         self.ai_analyzer = AIAnalyzer(hf_token=hf_token)
         
         # Setup logging
@@ -298,6 +305,7 @@ class ClawMarkAnalyzer:
 
 
 def main():
+    load_dotenv()
     """Main entry point."""
     parser = argparse.ArgumentParser(
         description="ClawMark - AI-Powered Binary Reverse Engineering Tool",

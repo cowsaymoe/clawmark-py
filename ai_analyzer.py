@@ -1,28 +1,37 @@
 import os
 import re
 import json
+import requests
 from typing import Dict, List, Optional, Tuple
-from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
-import torch
 import logging
-from huggingface_hub import login
+from huggingface_hub import InferenceClient
 
 
 class AIAnalyzer:
-    """AI-powered code analysis using Hugging Face models."""
+    """AI-powered code analysis using Hugging Face Inference API."""
     
-    def __init__(self, model_name: str = "microsoft/DialoGPT-large", hf_token: Optional[str] = None):
+    def __init__(self, model_name: str = "meta-llama/Llama-3.2-3B-Instruct", hf_token: Optional[str] = None):
         self.model_name = model_name
-        self.tokenizer = None
-        self.model = None
-        self.pipeline = None
+        self.hf_token = hf_token
+        self.client = None
         self.logger = logging.getLogger(__name__)
         
-        # Login to Hugging Face if token provided
+        # Initialize Hugging Face Inference Client
         if hf_token:
-            login(token=hf_token)
+            self.client = InferenceClient(token=hf_token)
+        else:
+            self.client = InferenceClient()
         
-        self.load_model()
+        # Available models for code analysis
+        self.available_models = [
+            "meta-llama/Llama-3.2-3B-Instruct",
+            "meta-llama/Llama-3.1-8B-Instruct", 
+            "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",
+            "microsoft/DialoGPT-large"
+        ]
+        
+        # Verify model availability
+        self._verify_model()
         
         # Vulnerability patterns to look for
         self.vulnerability_patterns = {
@@ -69,56 +78,65 @@ class AIAnalyzer:
                 r'exec\s*\(',
                 r'popen\s*\(',
                 r'CreateProcess'
-            ]
-        }
+            ]        }
     
-    def load_model(self):
-        """Load the Hugging Face model and tokenizer."""
+    def _verify_model(self):
+        """Verify that the selected model is available for inference."""
         try:
-            self.logger.info(f"Loading model: {self.model_name}")
-            
-            # Try to use a code-specific model if available
-            available_models = [
-                "deepseek-ai/DeepSeek-R1",
-                "meta-llama/Llama-4-Maverick-17B-128E-Instruct"
-            ]
-            
-            model_to_use = self.model_name
-            for model in available_models:
-                try:
-                    self.tokenizer = AutoTokenizer.from_pretrained(model)
-                    model_to_use = model
-                    break
-                except:
-                    continue
-            
-            if not self.tokenizer:
-                # Fallback to a basic model
-                self.tokenizer = AutoTokenizer.from_pretrained("gpt2")
-                model_to_use = "gpt2"
-            
-            # Load model
-            self.model = AutoModelForCausalLM.from_pretrained(model_to_use)
-            
-            # Create text generation pipeline
-            self.pipeline = pipeline(
-                "text-generation",
-                model=self.model,
-                tokenizer=self.tokenizer,
-                max_length=512,
-                num_return_sequences=1,
-                temperature=0.7,
-                do_sample=True,
-                device=0 if torch.cuda.is_available() else -1
+            # Test a simple inference call to verify model access
+            test_response = self.client.text_generation(
+                "Test", 
+                model=self.model_name,
+                max_new_tokens=1
             )
-            
-            self.logger.info(f"Successfully loaded model: {model_to_use}")
-            
+            self.logger.info(f"Successfully connected to model: {self.model_name}")
         except Exception as e:
-            self.logger.error(f"Failed to load model: {e}")
-            # Fallback to pattern-based analysis only
-            self.pipeline = None
+            self.logger.warning(f"Failed to connect to {self.model_name}: {e}")
+            # Try fallback models
+            for fallback_model in self.available_models:
+                if fallback_model != self.model_name:
+                    try:
+                        test_response = self.client.text_generation(
+                            "Test", 
+                            model=fallback_model,
+                            max_new_tokens=1
+                        )
+                        self.model_name = fallback_model
+                        self.logger.info(f"Using fallback model: {fallback_model}")
+                        return
+                    except:
+                        continue
+            self.logger.error("No available models found. AI analysis will be disabled.")
+            self.client = None
     
+    def set_model(self, model_name: str) -> bool:
+        """Change the AI model to use for analysis."""
+        if not self.client:
+            self.logger.error("No inference client available")
+            return False
+            
+        try:
+            # Test the new model
+            test_response = self.client.text_generation(
+                "Test", 
+                model=model_name,
+                max_new_tokens=1
+            )
+            self.model_name = model_name
+            self.logger.info(f"Successfully switched to model: {model_name}")
+            return True
+        except Exception as e:
+            self.logger.error(f"Failed to switch to model {model_name}: {e}")
+            return False
+    
+    def get_available_models(self) -> List[str]:
+        """Get list of available models for code analysis."""
+        return self.available_models.copy()
+    
+    def get_current_model(self) -> str:
+        """Get the currently used model name."""
+        return self.model_name
+
     def analyze_function(self, function_data: Dict) -> Dict:
         """Analyze a function for purpose and vulnerabilities."""
         try:
@@ -130,10 +148,9 @@ class AIAnalyzer:
             
             # Analyze for vulnerabilities
             vulnerabilities = self._detect_vulnerabilities(disassembly, function_name)
-            
-            # Generate AI analysis if model is available
+              # Generate AI analysis if client is available
             ai_analysis = ""
-            if self.pipeline:
+            if self.client:
                 ai_analysis = self._generate_ai_analysis(function_name, disassembly)
             
             return {
@@ -268,49 +285,41 @@ class AIAnalyzer:
         return recommendations.get(vuln_type, 'Review code for security issues')
     
     def _generate_ai_analysis(self, function_name: str, disassembly: str) -> str:
-        """Generate AI-powered analysis of the function."""
-        if not self.pipeline:
+        """Generate AI-powered analysis of the function using Hugging Face Inference API."""
+        if not self.client:
             return "AI analysis not available"
         
         try:
             # Truncate disassembly to fit model context
-            max_disasm_length = 400  # Reduced to leave more room for generation
+            max_disasm_length = 1000  # Keep reasonable length for inference API
             truncated_disasm = disassembly[:max_disasm_length]
             if len(disassembly) > max_disasm_length:
                 truncated_disasm += "... [truncated]"
             
-            prompt = f"""Analyze this assembly function:
+            # Create a focused prompt for code analysis
+            prompt = f"""You are a security expert analyzing assembly code. Analyze this function for:
+1. Purpose and functionality
+2. Security vulnerabilities 
+3. Potential risks
+
 Function: {function_name}
 Assembly code:
 {truncated_disasm}
 
-Analysis:"""
+Provide a concise analysis focusing on security implications:"""
             
-            # Tokenize the prompt to check length
-            prompt_tokens = self.tokenizer.encode(prompt, return_tensors="pt")
-            prompt_length = prompt_tokens.shape[1]
-            
-            # Ensure we don't exceed model's max length
-            max_model_length = getattr(self.tokenizer, 'model_max_length', 512)
-            if max_model_length > 1024:  # Cap at reasonable size
-                max_model_length = 512
-            
-            # Calculate safe generation length
-            max_new_tokens = min(150, max_model_length - prompt_length - 10)  # Leave buffer
-            
-            if max_new_tokens <= 0:
-                return "Prompt too long for analysis"
-            
-            result = self.pipeline(
-                prompt, 
-                max_new_tokens=max_new_tokens,
-                return_full_text=False,  # Only return generated text
-                pad_token_id=self.tokenizer.eos_token_id,
-                truncation=True
+            # Use Hugging Face inference API
+            response = self.client.text_generation(
+                prompt,
+                model=self.model_name,
+                max_new_tokens=200,
+                temperature=0.3,
+                do_sample=True,
+                return_full_text=False
             )
             
-            if result and len(result) > 0:
-                analysis = result[0]['generated_text'].strip()
+            if response:
+                analysis = response.strip()
                 return analysis if analysis else "No analysis generated"
             
         except Exception as e:
