@@ -6,6 +6,51 @@ from typing import Dict, List, Optional, Tuple
 import logging
 from huggingface_hub import InferenceClient
 
+identification_prompt = """Check the provided decompiled code for vulnerabilities. If you identify any, respond with a single 'YES'. If no vulnerabilities, respond with 'NO'. Do NOT include any other information."""
+classification_prompt = """You are a security analyst specializing in decompiled C and C++ code analysis. Your task is to thoroughly examine code for common and subtle security vulnerabilities. Follow these guidelines to detect potential issues:
+
+Memory Management Vulnerabilities:
+
+Look for potential buffer overflows, particularly in unsafe functions like strcpy, strcat, sprintf, or gets.
+Check for heap overflows in functions involving dynamic memory allocation (e.g., malloc, calloc, realloc).
+Identify use-after-free or double-free conditions by examining allocation and deallocation calls.
+Assess for memory leaks where allocated memory may not be freed, especially in loops or repeated function calls.
+Pointer and Reference Errors:
+
+Inspect pointer manipulation carefully to prevent NULL dereferences and dangling pointer issues.
+Identify instances of uninitialized variables being used, especially pointers and buffers.
+Track pointer arithmetic and casting for any suspicious operations that could lead to out-of-bounds access.
+Integer Vulnerabilities:
+
+Look for integer overflows or underflows during calculations, particularly with user-controlled input.
+Examine code for potential sign extension errors or improper type casting, especially with mixed signed and unsigned types.
+Identify integer truncation errors that might lead to unexpected data loss or misinterpretation.
+Input Validation Issues:
+
+Find areas where user input is not properly validated or sanitized, especially if it interacts with sensitive operations like file handling or database queries.
+Look for format string vulnerabilities, particularly with printf, fprintf, or other formatting functions.
+Logical and Control Flow Vulnerabilities:
+
+Examine conditional checks and loops for race conditions, especially in multithreaded or asynchronous code.
+Identify improper error handling where sensitive operations might fail silently or without adequate logging.
+Cryptographic and Security Function Usage:
+
+Check for weak cryptographic algorithms or protocols (e.g., MD5, DES) and improper use of cryptographic libraries.
+Ensure sensitive data handling complies with security standards, including encryption and secure storage.
+General Best Practices:
+
+Assess for hardcoded secrets or sensitive information within the code (passwords, tokens, keys).
+Ensure file and resource access permissions are appropriately set to avoid privilege escalation.
+Analyze each section of the code with these vulnerability classes in mind, noting any findings with details on the affected code lines and the potential impact.
+
+Note: a working proof of concept should be included. For example if a buffer overflow is found, write a python script to create the input that would trigger the overflow so we can debug it.
+
+Ignore the following:
+- Insecure Use of __stack_chk_fail:
+- Infinite loops
+- Self-Recursive Functions without Termination:
+- Unconventional System Register Access:
+- Unused/Empty Functions"""
 
 class AIAnalyzer:
     """AI-powered code analysis using Hugging Face Inference API."""
@@ -15,7 +60,8 @@ class AIAnalyzer:
         self.hf_token = hf_token
         self.logger = logging.getLogger(__name__)
 
-        self.client = InferenceClient(token=hf_token) if hf_token else InferenceClient()
+        self.client = InferenceClient(token=hf_token,
+                                      provider='fireworks-ai') if hf_token else InferenceClient()
         
         # Available models for code analysis
         self.available_models = [
@@ -343,16 +389,18 @@ Provide a concise analysis focusing on purpose and functionality:"""
                 truncated_disasm += "... [truncated]"
             
             # Create a focused prompt for code analysis
-            prompt = f"""You are a security expert analyzing assembly code. Analyze this function for:
+            basic_prompt = f"""You are a security expert analyzing assembly code. Analyze this function for:
 1. Purpose and functionality
 2. Security vulnerabilities 
-3. Potential risks
+3. Potential risks"""
+            prompt = f"""{classification_prompt}
 
 Function: {function_name}
 Assembly code:
 {truncated_disasm}
 
 Provide a concise analysis focusing on security implications:"""
+            
             
             # Use Hugging Face inference API
             response = self.client.chat.completions.create(
