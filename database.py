@@ -27,6 +27,7 @@ class BinaryDatabase:
                     architecture TEXT,
                     format TEXT,
                     entry_point TEXT,
+                    main_function TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     analysis_status TEXT DEFAULT 'pending'
                 )
@@ -73,8 +74,8 @@ class BinaryDatabase:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT OR REPLACE INTO binaries 
-                (file_path, file_name, file_size, file_hash, architecture, format, entry_point)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (file_path, file_name, file_size, file_hash, architecture, format, entry_point, main_function)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 file_path,
                 metadata.get('file_name', ''),
@@ -82,7 +83,8 @@ class BinaryDatabase:
                 metadata.get('file_hash', ''),
                 metadata.get('architecture', ''),
                 metadata.get('format', ''),
-                metadata.get('entry_point', '')
+                metadata.get('entry_point', None),
+                metadata.get('main_function', None)
             ))
             return cursor.lastrowid
     
@@ -153,5 +155,25 @@ class BinaryDatabase:
             cursor.execute(
                 'UPDATE binaries SET analysis_status = ? WHERE id = ?', 
                 (status, binary_id)
+            )
+            conn.commit()
+
+    def update_main_function(self, binary_id: int, main_function: str):
+        """Update the main function of a binary."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                'UPDATE binaries SET main_function = ? WHERE id = ?', 
+                (main_function, binary_id)
+            )
+            conn.commit()
+            
+    def update_entry_point(self, binary_id: int, entry_point: str):
+        """Update the entry point of a binary."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                'UPDATE binaries SET entry_point = ? WHERE id = ?', 
+                (entry_point, binary_id)
             )
             conn.commit()

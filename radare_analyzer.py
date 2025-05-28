@@ -39,6 +39,7 @@ class RadareAnalyzer:
             file_info = self.r2.cmdj('ij')  # Get file info as JSON
             entry_info = self.r2.cmdj('iej')  # Get entry point info as JSON ([{"vaddr":8384,"paddr":8384,"baddr":0,"laddr":0,"hvaddr":24,"haddr":24,"type":"program"}])
             main_function = self.r2.cmdj('iMj')  # Get main function info as JSON ({"vaddr":8617,"paddr":8617})
+            
             if file_info and 'core' in file_info:
                 core_info = file_info['core']
                 info.update({
@@ -46,16 +47,8 @@ class RadareAnalyzer:
                     'file_size': core_info.get('size', 0),
                     'format': core_info.get('format', ''),
                     'architecture': f"{file_info.get('bin', {}).get('arch', 0)}",
-                    'main_function': {
-                        'vaddr': hex(main_function.get('vaddr', 0)),
-                        'paddr': hex(main_function.get('paddr', 0)),
-                    } if main_function else None,
-                    'entry_point': {
-                        'vaddr': hex(entry_info[0].get('vaddr', 0)),
-                        'paddr': hex(entry_info[0].get('paddr', 0)),
-                        'haddr': hex(entry_info[0].get('haddr', 0)),
-                        'hvaddr': hex(entry_info[0].get('hvaddr', 0)),
-                    } if entry_info else None
+                    'main_function': str(main_function.get('vaddr')) if main_function else None,
+                    'entry_point': str(entry_info[0].get('vaddr')) if entry_info else None
                 })
             
             # Calculate file hash
@@ -80,6 +73,7 @@ class RadareAnalyzer:
                 function_info = {
                     'name': func.get('name', f"fcn_{func.get('offset', ''):08x}"),
                     'address': hex(func.get('offset', 0)),
+                    'offset': func.get('offset', 0),
                     'size': func.get('size', 0),
                     'type': func.get('type', 'fcn')
                 }
