@@ -79,10 +79,8 @@ class AIAnalyzer:
             
             # Try to use a code-specific model if available
             available_models = [
-                "microsoft/CodeBERT-base",
-                "microsoft/codebert-base-mlm",
-                "huggingface/CodeBERTa-small-v1",
-                "microsoft/DialoGPT-large"
+                "deepseek-ai/DeepSeek-R1",
+                "meta-llama/Llama-4-Maverick-17B-128E-Instruct"
             ]
             
             model_to_use = self.model_name
@@ -276,7 +274,7 @@ class AIAnalyzer:
         
         try:
             # Truncate disassembly to fit model context
-            max_disasm_length = 800
+            max_disasm_length = 400  # Reduced to leave more room for generation
             truncated_disasm = disassembly[:max_disasm_length]
             if len(disassembly) > max_disasm_length:
                 truncated_disasm += "... [truncated]"
@@ -288,13 +286,32 @@ Assembly code:
 
 Analysis:"""
             
-            result = self.pipeline(prompt, max_length=len(prompt) + 200, num_return_sequences=1)
+            # Tokenize the prompt to check length
+            prompt_tokens = self.tokenizer.encode(prompt, return_tensors="pt")
+            prompt_length = prompt_tokens.shape[1]
+            
+            # Ensure we don't exceed model's max length
+            max_model_length = getattr(self.tokenizer, 'model_max_length', 512)
+            if max_model_length > 1024:  # Cap at reasonable size
+                max_model_length = 512
+            
+            # Calculate safe generation length
+            max_new_tokens = min(150, max_model_length - prompt_length - 10)  # Leave buffer
+            
+            if max_new_tokens <= 0:
+                return "Prompt too long for analysis"
+            
+            result = self.pipeline(
+                prompt, 
+                max_new_tokens=max_new_tokens,
+                return_full_text=False,  # Only return generated text
+                pad_token_id=self.tokenizer.eos_token_id,
+                truncation=True
+            )
             
             if result and len(result) > 0:
-                generated_text = result[0]['generated_text']
-                # Extract only the analysis part
-                analysis = generated_text[len(prompt):].strip()
-                return analysis
+                analysis = result[0]['generated_text'].strip()
+                return analysis if analysis else "No analysis generated"
             
         except Exception as e:
             self.logger.error(f"AI analysis failed: {e}")
