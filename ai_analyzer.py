@@ -88,6 +88,7 @@ class AIAnalyzer:
             self.logger.info(f"Successfully connected to model: {self.model_name}")
         except Exception as e:
             self.logger.warning(f"Failed to connect to {self.model_name}: {e}")
+            raise e
             # Try fallback models
             for fallback_model in self.available_models:
                 if fallback_model != self.model_name:
@@ -144,7 +145,7 @@ class AIAnalyzer:
             function_name = function_data.get('name', '')
             
             # Analyze function purpose
-            purpose = self._identify_function_purpose(function_name, disassembly)
+            purpose = self._identify_function_purpose_ai(function_name, disassembly)
             
             # Analyze for vulnerabilities
             vulnerabilities = self._detect_vulnerabilities(disassembly, function_name)
@@ -168,6 +169,51 @@ class AIAnalyzer:
                 'ai_analysis': f"Analysis failed: {str(e)}",
                 'confidence': 0.0
             }
+        
+    def _identify_function_purpose_ai(self, function_name: str, disassembly: str) -> str:
+        """Identify the purpose of a function using AI analysis."""
+        if not self.client:
+            return "AI analysis not available"
+        
+        try:
+            # Truncate disassembly to fit model context
+            max_disasm_length = 2000  # Keep reasonable length for inference API
+            truncated_disasm = disassembly[:max_disasm_length]
+            if len(disassembly) > max_disasm_length:
+                truncated_disasm += "... [truncated]"
+            
+            # Create a focused prompt for code analysis
+            prompt = f"""You are a security expert analyzing assembly code. Analyze this function for purpose and functionality. Give a concise description of its purpose.
+
+Function: {function_name}
+Assembly code:
+{truncated_disasm}
+
+Provide a concise analysis focusing on purpose and functionality:"""
+            
+            # Use Hugging Face inference API
+            response = self.client.chat.completions.create(
+                messages=[
+                    {"role": "user", "content": prompt}
+                ],
+                model=self.model_name,
+                #max_tokens=200,
+                temperature=0.3,
+                stream=False
+            )
+            
+            if response:
+                messages = response.choices
+                # combine all the responses if there are multiple
+                analysis = "\n".join([msg.message['content'].strip() for msg in messages])
+
+                return analysis if analysis else self._identify_function_purpose(function_name, disassembly)
+            
+        except Exception as e:
+            self.logger.error(f"AI analysis failed: {e}")
+            return f"AI analysis failed: {str(e)}"
+        
+        return self._identify_function_purpose(function_name, disassembly)
     
     def _identify_function_purpose(self, function_name: str, disassembly: str) -> str:
         """Identify the purpose of a function based on name and disassembly."""
