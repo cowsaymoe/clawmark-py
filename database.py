@@ -69,24 +69,61 @@ class BinaryDatabase:
             conn.commit()
     
     def add_binary(self, file_path: str, metadata: Dict) -> int:
-        """Add a binary to the database and return its ID."""
+        """Add or update a binary in the database and return its ID.
+
+        On conflict (same file_path), deletes old function and vulnerability
+        records before updating to prevent orphaned rows.
+        """
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
-            cursor.execute('''
-                INSERT OR REPLACE INTO binaries 
-                (file_path, file_name, file_size, file_hash, architecture, format, entry_point, main_function)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                file_path,
-                metadata.get('file_name', ''),
-                metadata.get('file_size', 0),
-                metadata.get('file_hash', ''),
-                metadata.get('architecture', ''),
-                metadata.get('format', ''),
-                metadata.get('entry_point', None),
-                metadata.get('main_function', None)
-            ))
-            return cursor.lastrowid
+
+            # Check for existing binary at this path
+            cursor.execute('SELECT id FROM binaries WHERE file_path = ?', (file_path,))
+            existing = cursor.fetchone()
+
+            if existing:
+                binary_id = existing[0]
+                # Clean up old analysis data to prevent orphaned rows
+                cursor.execute('''
+                    DELETE FROM vulnerabilities WHERE function_id IN (
+                        SELECT id FROM functions WHERE binary_id = ?
+                    )
+                ''', (binary_id,))
+                cursor.execute('DELETE FROM functions WHERE binary_id = ?', (binary_id,))
+                # Update existing record
+                cursor.execute('''
+                    UPDATE binaries
+                    SET file_name = ?, file_size = ?, file_hash = ?,
+                        architecture = ?, format = ?, entry_point = ?,
+                        main_function = ?, analysis_status = 'pending'
+                    WHERE id = ?
+                ''', (
+                    metadata.get('file_name', ''),
+                    metadata.get('file_size', 0),
+                    metadata.get('file_hash', ''),
+                    metadata.get('architecture', ''),
+                    metadata.get('format', ''),
+                    metadata.get('entry_point', None),
+                    metadata.get('main_function', None),
+                    binary_id
+                ))
+                return binary_id
+            else:
+                cursor.execute('''
+                    INSERT INTO binaries
+                    (file_path, file_name, file_size, file_hash, architecture, format, entry_point, main_function)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    file_path,
+                    metadata.get('file_name', ''),
+                    metadata.get('file_size', 0),
+                    metadata.get('file_hash', ''),
+                    metadata.get('architecture', ''),
+                    metadata.get('format', ''),
+                    metadata.get('entry_point', None),
+                    metadata.get('main_function', None)
+                ))
+                return cursor.lastrowid
     
     def add_function(self, binary_id: int, function_data: Dict) -> int:
         """Add a function to the database and return its ID."""
