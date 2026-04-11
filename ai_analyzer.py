@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import requests
 from typing import Dict, List, Optional, Tuple
 import logging
@@ -59,9 +60,14 @@ class AIAnalyzer:
         self.model_name = model_name
         self.hf_token = hf_token
         self.logger = logging.getLogger(__name__)
+        self.api_timeout = int(os.getenv('API_TIMEOUT', '30'))
+        self.max_retries = int(os.getenv('MAX_RETRIES', '3'))
 
-        self.client = InferenceClient(token=hf_token,
-                                      provider='fireworks-ai') if hf_token else InferenceClient()
+        self.client = InferenceClient(
+            token=hf_token,
+            provider='fireworks-ai',
+            timeout=self.api_timeout,
+        ) if hf_token else InferenceClient(timeout=self.api_timeout)
         
         # Available models for code analysis
         self.available_models = [
@@ -120,6 +126,20 @@ class AIAnalyzer:
                 r'CreateProcess'
             ]        }
     
+    def _call_api(self, **kwargs):
+        """Call the inference API with retry and backoff."""
+        last_error = None
+        for attempt in range(self.max_retries):
+            try:
+                return self.client.chat.completions.create(**kwargs)
+            except Exception as e:
+                last_error = e
+                if attempt < self.max_retries - 1:
+                    wait = 2 ** attempt
+                    self.logger.warning(f"API call failed (attempt {attempt + 1}/{self.max_retries}), retrying in {wait}s: {e}")
+                    time.sleep(wait)
+        raise last_error
+
     def _verify_model(self):
         """Verify that the selected model is available for inference."""
         try:
@@ -237,12 +257,11 @@ Assembly code:
 Provide a concise analysis focusing on purpose and functionality:"""
             
             # Use Hugging Face inference API
-            response = self.client.chat.completions.create(
+            response = self._call_api(
                 messages=[
                     {"role": "user", "content": prompt}
                 ],
                 model=self.model_name,
-                #max_tokens=200,
                 max_tokens=2000,
                 temperature=0.3,
                 stream=False,
@@ -382,7 +401,7 @@ Provide a list of possible CWE vulnerabilities and a brief description:"""
             }
 
             # Use Hugging Face inference API
-            response = self.client.chat.completions.create(
+            response = self._call_api(
                 messages=[
                     {"role": "user", "content": prompt}
                 ],
@@ -492,7 +511,7 @@ Provide a concise analysis focusing on security implications:"""
             
             
             # Use Hugging Face inference API
-            response = self.client.chat.completions.create(
+            response = self._call_api(
                 messages=[
                     {"role": "user", "content": prompt}
                 ],
