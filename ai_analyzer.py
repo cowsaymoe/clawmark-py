@@ -67,7 +67,7 @@ class AIAnalyzer:
         # Available models for code analysis
         self.available_models = [
             self.model_name,
-            "meta-llama/Llama-4-Maverick-17B-128E-Instruct"
+            "meta-llama/Llama-4-Maverick-17B-128E-Instruct",
             "deepseek-ai/DeepSeek-R1",
         ]
         
