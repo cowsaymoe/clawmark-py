@@ -116,8 +116,8 @@ def verify_installation():
     
     # Check Python modules
     required_modules = [
-        'r2pipe', 'transformers', 'torch', 'sqlite3', 
-        'requests', 'pandas', 'numpy', 'colorama', 'tqdm'
+        'r2pipe', 'huggingface_hub', 'sqlite3',
+        'requests', 'colorama', 'tqdm', 'dotenv'
     ]
     
     for module in required_modules:
