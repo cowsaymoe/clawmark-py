@@ -7,8 +7,12 @@ from typing import Dict, List, Optional, Tuple
 import logging
 from huggingface_hub import InferenceClient
 
-identification_prompt = """Check the provided decompiled code for vulnerabilities. If you identify any, respond with a single 'YES'. If no vulnerabilities, respond with 'NO'. Do NOT include any other information."""
-classification_prompt = """You are a security analyst specializing in decompiled C and C++ code analysis. Your task is to thoroughly examine code for common and subtle security vulnerabilities. Follow these guidelines to detect potential issues:
+class AIAnalyzer:
+    """AI-powered code analysis using Hugging Face Inference API."""
+
+    IDENTIFICATION_PROMPT = """Check the provided decompiled code for vulnerabilities. If you identify any, respond with a single 'YES'. If no vulnerabilities, respond with 'NO'. Do NOT include any other information."""
+
+    CLASSIFICATION_PROMPT = """You are a security analyst specializing in decompiled C and C++ code analysis. Your task is to thoroughly examine code for common and subtle security vulnerabilities. Follow these guidelines to detect potential issues:
 
 Memory Management Vulnerabilities:
 
@@ -53,9 +57,7 @@ Ignore the following:
 - Unconventional System Register Access:
 - Unused/Empty Functions"""
 
-class AIAnalyzer:
-    """AI-powered code analysis using Hugging Face Inference API."""
-    
+
     def __init__(self, model_name: Optional[str] = "meta-llama/Llama-4-Scout-17B-16E-Instruct", hf_token: Optional[str] = None):
         self.model_name = model_name
         self.hf_token = hf_token
@@ -235,7 +237,7 @@ class AIAnalyzer:
             if len(disassembly) > max_disasm_length:
                 truncated_disasm += "... [truncated]"
 
-            prompt = f"""{classification_prompt}
+            prompt = f"""{self.CLASSIFICATION_PROMPT}
 
 Function: {function_name}
 Assembly code:
@@ -564,7 +566,7 @@ Provide a list of possible CWE vulnerabilities and a brief description:"""
 1. Purpose and functionality
 2. Security vulnerabilities 
 3. Potential risks"""
-            prompt = f"""{classification_prompt}
+            prompt = f"""{self.CLASSIFICATION_PROMPT}
 
 Function: {function_name}
 Assembly code:
