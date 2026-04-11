@@ -300,54 +300,6 @@ Respond with a JSON object containing:
 
         return None
         
-    def _identify_function_purpose_ai(self, function_name: str, disassembly: str) -> str:
-        """Identify the purpose of a function using AI analysis."""
-        if not self.client:
-            return "AI analysis not available"
-        
-        try:
-            # Truncate disassembly to fit model context
-            max_disasm_length = 2000  # Keep reasonable length for inference API
-            truncated_disasm = disassembly[:max_disasm_length]
-            if len(disassembly) > max_disasm_length:
-                truncated_disasm += "... [truncated]"
-            
-            # Create a focused prompt for code analysis
-            prompt = f"""You are a security expert analyzing assembly code. Analyze this function for purpose and functionality. Give a concise description of its purpose.
-
-Function: {function_name}
-Assembly code:
-{truncated_disasm}
-
-Provide a concise analysis focusing on purpose and functionality:"""
-            
-            # Use Hugging Face inference API
-            response = self._call_api(
-                messages=[
-                    {"role": "user", "content": prompt}
-                ],
-                model=self.model_name,
-                max_tokens=2000,
-                temperature=0.3,
-                stream=False,
-                response_format={
-                    "type": "text",
-                }
-            )
-            
-            if response:
-                messages = response.choices
-                # combine all the responses if there are multiple
-                analysis = "\n".join([msg.message['content'].strip() for msg in messages])
-
-                return analysis if analysis else self._identify_function_purpose(function_name, disassembly)
-            
-        except Exception as e:
-            self.logger.error(f"AI analysis failed: {e}")
-            return f"AI analysis failed: {str(e)}"
-        
-        return self._identify_function_purpose(function_name, disassembly)
-    
     def _identify_function_purpose(self, function_name: str, disassembly: str) -> str:
         """Identify the purpose of a function based on name and disassembly."""
         # Function name-based analysis
@@ -403,92 +355,6 @@ Provide a concise analysis focusing on purpose and functionality:"""
             return 'Arithmetic/calculation function'
         
         return 'General purpose function'
-    
-    def _detect_vulnerabilities_ai(self, disassembly: str, function_name: str) -> List[Dict]:
-        """Detect potential security vulnerabilities."""
-        if not self.client:
-            return self._detect_vulnerabilities(disassembly, function_name)
-
-        try:
-            # Truncate disassembly to fit model context
-            max_disasm_length = 2000  # Keep reasonable length for inference API
-            truncated_disasm = disassembly[:max_disasm_length]
-            if len(disassembly) > max_disasm_length:
-                truncated_disasm += "... [truncated]"
-
-            # Create a focused prompt for code analysis
-            prompt = f"""You are a security expert analyzing assembly code. Analyze this function for vulnerabilities.
-
-Function: {function_name}
-Assembly code:
-{truncated_disasm}
-
-Provide a list of possible CWE vulnerabilities and a brief description:"""
-
-
-            response_format = {
-                "type": "json_schema",
-                "json_schema": {
-                    "type": "object",
-                    "properties": {
-                        "risk": {
-                            "type": "integer",
-                            "description": "Risk level of the function (1-5)",
-                            "minimum": 1,
-                            "maximum": 5
-                        },
-                        "vulnerabilities": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "type": {"type": "string", "description": "Type of vulnerability"},
-                                    "severity": {
-                                        "type": "integer",
-                                        "description": "Severity level of the vulnerability (0-10)",
-                                        "minimum": 0,
-                                        "maximum": 10
-                                    },
-                                    "description": {"type": "string", "description": "Description of the vulnerability"},
-                                    "confidence": {
-                                        "type": "number",
-                                        "description": "Confidence level of the vulnerability detection (0.0-1.0)",
-                                        "minimum": 0.0,
-                                        "maximum": 1.0
-                                    }
-                                },
-                                "required": ["type", "severity", "description", "confidence"]
-                            }
-                        }
-                    },
-                    "required": ["risk", "vulnerabilities"]
-                }
-            }
-
-            # Use Hugging Face inference API
-            response = self._call_api(
-                messages=[
-                    {"role": "user", "content": prompt}
-                ],
-                model=self.model_name,
-                max_tokens=2000,
-                temperature=0.3,
-                stream=False,
-                response_format=response_format
-            )
-
-            if response:
-                messages = response.choices
-                raw = messages[0].message['content'].strip()
-                parsed = json.loads(raw)
-                vulns = parsed.get('vulnerabilities', [])
-                if vulns:
-                    return vulns
-
-        except Exception as e:
-            self.logger.error(f"AI vulnerability detection failed: {e}")
-
-        return self._detect_vulnerabilities(disassembly, function_name)
     
     def _detect_vulnerabilities(self, disassembly: str, function_name: str) -> List[Dict]:
         """Detect potential security vulnerabilities."""
@@ -548,59 +414,6 @@ Provide a list of possible CWE vulnerabilities and a brief description:"""
             'injection': 'Sanitize inputs and use safe API calls instead of system() or exec() family functions'
         }
         return recommendations.get(vuln_type, 'Review code for security issues')
-    
-    def _generate_ai_analysis(self, function_name: str, disassembly: str) -> str:
-        """Generate AI-powered analysis of the function using Hugging Face Inference API."""
-        if not self.client:
-            return "AI analysis not available"
-        
-        try:
-            # Truncate disassembly to fit model context
-            max_disasm_length = 2000  # Keep reasonable length for inference API
-            truncated_disasm = disassembly[:max_disasm_length]
-            if len(disassembly) > max_disasm_length:
-                truncated_disasm += "... [truncated]"
-            
-            # Create a focused prompt for code analysis
-            basic_prompt = f"""You are a security expert analyzing assembly code. Analyze this function for:
-1. Purpose and functionality
-2. Security vulnerabilities 
-3. Potential risks"""
-            prompt = f"""{self.CLASSIFICATION_PROMPT}
-
-Function: {function_name}
-Assembly code:
-{truncated_disasm}
-
-Provide a concise analysis focusing on security implications:"""
-            
-            
-            # Use Hugging Face inference API
-            response = self._call_api(
-                messages=[
-                    {"role": "user", "content": prompt}
-                ],
-                model=self.model_name,
-                max_tokens=2000,
-                temperature=0.3,
-                stream=False,
-                response_format={
-                    "type": "text",
-                }
-            )
-            
-            if response:
-                messages = response.choices
-                # combine all the responses if there are multiple
-                analysis = "\n".join([msg.message['content'].strip() for msg in messages])
-
-                return analysis if analysis else "No analysis generated"
-            
-        except Exception as e:
-            self.logger.error(f"AI analysis failed: {e}")
-            return f"AI analysis failed: {str(e)}"
-        
-        return "No AI analysis available"
     
     def _calculate_confidence(self, purpose: str, vulnerabilities: List[Dict], ai_analysis: str) -> float:
         """Calculate confidence score for the analysis."""
