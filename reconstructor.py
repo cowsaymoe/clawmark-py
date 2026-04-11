@@ -168,37 +168,44 @@ class RenameMap:
                 return name[len(prefix) :]
         return name
 
+    # Runtime/linker functions that should never be renamed
+    _SKIP_FUNCTIONS = {
+        "main",
+        "_start",
+        "__libc_start_main",
+        "__libc_csu_init",
+        "__libc_csu_fini",
+        "_init",
+        "_fini",
+        "__do_global_dtors_aux",
+        "register_tm_clones",
+        "deregister_tm_clones",
+        "frame_dummy",
+        "__stack_chk_fail",
+        "__gmon_start__",
+        "__cxa_finalize",
+        "_dl_relocate_static_pie",
+        "__do_global_ctors_aux",
+    }
+
     def should_rename_function(self, name: str) -> bool:
-        """Check whether a function name should be sent for AI renaming."""
+        """Check whether a function name should be sent for AI renaming.
+
+        Uses a denylist approach: rename everything except known imports,
+        runtime/linker functions, and names that start with underscores
+        (typically compiler-generated).
+        """
         bare = self._strip_import_prefix(name)
-        # Don't rename imports, main, or already-meaningful names
+        # Don't rename imports
         if bare in self._known_imports:
             return False
-        if bare in (
-            "main",
-            "_start",
-            "__libc_start_main",
-            "__libc_csu_init",
-            "__libc_csu_fini",
-            "_init",
-            "_fini",
-            "__do_global_dtors_aux",
-            "register_tm_clones",
-            "deregister_tm_clones",
-            "frame_dummy",
-            "__stack_chk_fail",
-        ):
+        # Don't rename known runtime/linker functions
+        if bare in self._SKIP_FUNCTIONS:
             return False
-        # Rename auto-generated names: fcn., sub_, func_, entry, or hex-heavy names
-        auto_patterns = (
-            name.startswith("fcn."),
-            name.startswith("fcn_"),
-            name.startswith("sub_"),
-            name.startswith("sub."),
-            name.startswith("func_"),
-            name.startswith("func."),
-        )
-        return any(auto_patterns)
+        # Don't rename compiler-internal names (double underscore prefix)
+        if bare.startswith("__"):
+            return False
+        return True
 
     def add_function_rename(self, old_name: str, new_name: str):
         self.function_renames[old_name] = new_name
@@ -770,10 +777,21 @@ class Reconstructor:
 
     def _do_variable_renaming(self, decompiled: Dict[str, Dict], rename_map: RenameMap):
         """Rename auto-generated variable names per-function via AI."""
-        # Only rename variables in functions that have auto-generated var names
+        # Only rename variables in functions that have auto-generated var names.
+        # Covers both radare2-native patterns (var_8h, local_20h, arg_8h) and
+        # Ghidra/pdg patterns (uVar1, iVar3, puVar5, uStack_20, auStack_18,
+        # iStack_c, param_1, unaff_retaddr).
         candidates = []
         var_pattern = re.compile(
-            r"\b(var_[0-9a-fA-F]+h?|local_[0-9a-fA-F]+h?|arg_[0-9a-fA-F]+h?)\b"
+            r"\b("
+            r"var_[0-9a-fA-F]+h?"           # radare2: var_8h, var_10h
+            r"|local_[0-9a-fA-F]+h?"         # radare2: local_20h
+            r"|arg_[0-9a-fA-F]+h?"           # radare2: arg_8h
+            r"|[ipufa]?[uia]?Var\d+"         # ghidra: uVar1, iVar3, puVar5, auVar2
+            r"|[ipufa]?[uia]?Stack_[0-9a-fA-F]+"  # ghidra: uStack_20, iStack_c, auStack_18
+            r"|param_\d+"                    # ghidra: param_1, param_2
+            r"|unaff_\w+"                    # ghidra: unaff_retaddr
+            r")\b"
         )
 
         for func_name, data in decompiled.items():
