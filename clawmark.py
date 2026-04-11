@@ -3,10 +3,9 @@ import sys
 import logging
 import argparse
 from typing import List, Dict, Optional
-from pathlib import Path
 from tqdm import tqdm
 import colorama
-from colorama import Fore, Back, Style
+from colorama import Fore, Style
 import json
 
 from database import BinaryDatabase
@@ -221,7 +220,7 @@ class ClawMarkAnalyzer:
             print(f"⚠️  Functions with vulnerabilities: {functions_with_vulns}")
             
             if sum(vuln_counts.values()) > 0:
-                print(f"\n🚨 VULNERABILITY SUMMARY:")
+                print("\n🚨 VULNERABILITY SUMMARY:")
                 if vuln_counts['HIGH'] > 0:
                     print(f"   {Fore.RED}🔴 HIGH: {vuln_counts['HIGH']}{Style.RESET_ALL}")
                 if vuln_counts['MEDIUM'] > 0:
@@ -238,7 +237,7 @@ class ClawMarkAnalyzer:
                     risky_functions.append((func['function_name'], high_risk_count))
             
             if risky_functions:
-                print(f"\n🎯 TOP RISKY FUNCTIONS:")
+                print("\n🎯 TOP RISKY FUNCTIONS:")
                 risky_functions.sort(key=lambda x: x[1], reverse=True)
                 for func_name, risk_count in risky_functions[:5]:
                     print(f"   {Fore.RED}• {func_name} ({risk_count} high-risk vulnerabilities){Style.RESET_ALL}")

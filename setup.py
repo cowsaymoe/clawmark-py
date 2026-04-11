@@ -3,7 +3,6 @@
 Setup script for ClawMark - AI-Powered Binary Reverse Engineering Tool
 """
 
-import os
 import sys
 import subprocess
 import platform

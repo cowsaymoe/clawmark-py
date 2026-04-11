@@ -7,7 +7,6 @@ import os
 import sys
 import tempfile
 import subprocess
-from pathlib import Path
 
 
 def create_test_c_program():
@@ -185,7 +184,7 @@ def main():
         print("   • Safe function should have no vulnerabilities")
         
         if os.path.exists('test_analysis_report.json'):
-            print(f"📄 Report saved: test_analysis_report.json")
+            print("📄 Report saved: test_analysis_report.json")
     else:
         print("\n❌ Test failed")
         sys.exit(1)

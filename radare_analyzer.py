@@ -1,8 +1,7 @@
 import r2pipe
-import json
 import hashlib
 import os
-from typing import Dict, List, Optional
+from typing import Dict, List
 import logging
 
 
