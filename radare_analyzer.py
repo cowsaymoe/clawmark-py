@@ -11,6 +11,7 @@ class RadareAnalyzer:
     def __init__(self):
         self.r2 = None
         self.logger = logging.getLogger(__name__)
+        self._decompiler_cmd = None  # cached decompiler command for session
 
     def open_binary(self, file_path: str) -> bool:
         """Open a binary file with radare2."""
@@ -146,6 +147,69 @@ class RadareAnalyzer:
                 f"Failed to get function details for {function_address}: {e}"
             )
             return {}
+
+    def decompile_function(self, function_address: str, decompiler: str = "auto") -> str:
+        """Decompile a function into C-like pseudocode.
+
+        Args:
+            function_address: Hex address of the function.
+            decompiler: Which decompiler to use. 'auto' tries pdg -> pdd -> pdc.
+                        Can also be 'pdc', 'pdd', or 'pdg' to force a specific one.
+        """
+        try:
+            self.r2.cmd(f"s {function_address}")
+
+            if decompiler != "auto":
+                return self.r2.cmd(decompiler) or ""
+
+            # Use cached decompiler if we already found one that works
+            if self._decompiler_cmd:
+                return self.r2.cmd(self._decompiler_cmd) or ""
+
+            # Try decompilers in preference order
+            for cmd in ["pdg", "pdd", "pdc"]:
+                try:
+                    result = self.r2.cmd(cmd)
+                    if result and not result.startswith("Invalid") and len(result.strip()) > 10:
+                        self._decompiler_cmd = cmd
+                        self.logger.info(f"Using decompiler: {cmd}")
+                        return result
+                except Exception:
+                    continue
+
+            # Final fallback - pdc is always available
+            self._decompiler_cmd = "pdc"
+            return self.r2.cmd("pdc") or ""
+
+        except Exception as e:
+            self.logger.error(f"Failed to decompile function at {function_address}: {e}")
+            return ""
+
+    def get_call_graph(self, functions: List[Dict]) -> Dict[str, List[str]]:
+        """Build a call graph adjacency list from function callrefs.
+
+        Returns dict mapping function name -> list of called function names.
+        """
+        call_graph = {}
+        try:
+            for func in functions:
+                address = func.get("address", "")
+                name = func.get("name", "")
+                self.r2.cmd(f"s {address}")
+                func_info = self.r2.cmdj("afij")
+                calls = []
+                if func_info and len(func_info) > 0:
+                    for ref in func_info[0].get("callrefs", []):
+                        ref_addr = hex(ref.get("addr", 0))
+                        # Find the function name for this address
+                        for f in functions:
+                            if f.get("address") == ref_addr:
+                                calls.append(f["name"])
+                                break
+                call_graph[name] = calls
+        except Exception as e:
+            self.logger.error(f"Failed to build call graph: {e}")
+        return call_graph
 
     def get_imports(self) -> List[Dict]:
         """Get imported functions."""

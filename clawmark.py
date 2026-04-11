@@ -11,6 +11,7 @@ import json
 from database import BinaryDatabase
 from radare_analyzer import RadareAnalyzer
 from ai_analyzer import AIAnalyzer
+from reconstructor import Reconstructor
 from dotenv import load_dotenv
 
 
@@ -280,6 +281,31 @@ class ClawMarkAnalyzer:
         except Exception as e:
             self.logger.error(f"Failed to display summary: {e}")
 
+    def reconstruct_binary(
+        self,
+        file_path: str,
+        output_dir: Optional[str] = None,
+        decompiler: str = "auto",
+        no_rename: bool = False,
+        single_file: bool = False,
+        force: bool = False,
+    ) -> bool:
+        """Reconstruct a binary into a SAST-scanner-friendly source project."""
+        if output_dir is None:
+            binary_name = os.path.splitext(os.path.basename(file_path))[0]
+            output_dir = f"{binary_name}_reconstructed"
+
+        reconstructor = Reconstructor(self.radare, self.ai_analyzer)
+        return reconstructor.run(
+            file_path=file_path,
+            output_dir=output_dir,
+            decompiler=decompiler,
+            no_rename=no_rename,
+            single_file=single_file,
+            force=force,
+            max_function_size=self.max_function_size,
+        )
+
     def export_report(self, binary_path: str, output_file: str = None):
         """Export analysis results to a JSON report."""
         try:
@@ -390,6 +416,9 @@ Examples:
   python clawmark.py analyze /path/to/binary.exe
   python clawmark.py analyze /path/to/binary.exe --force
   python clawmark.py export /path/to/binary.exe
+  python clawmark.py reconstruct /path/to/binary.exe
+  python clawmark.py reconstruct /path/to/binary.exe --output ./out/ --no-rename
+  python clawmark.py reconstruct /path/to/binary.exe --single-file --force
   python clawmark.py list
         """,
     )
@@ -421,6 +450,41 @@ Examples:
     list_parser = subparsers.add_parser("list", help="List analyzed binaries")
     list_parser.add_argument("--db", default=default_db, help="Database file path")
 
+    # Reconstruct command
+    recon_parser = subparsers.add_parser(
+        "reconstruct",
+        help="Decompile binary into SAST-scanner-friendly source project",
+    )
+    recon_parser.add_argument(
+        "binary_path", help="Path to the binary file to reconstruct"
+    )
+    recon_parser.add_argument(
+        "--output", "-o", help="Output directory (default: <binary>_reconstructed/)"
+    )
+    recon_parser.add_argument(
+        "--decompiler",
+        default="auto",
+        choices=["auto", "pdc", "pdd", "pdg"],
+        help="Radare2 decompiler to use (default: auto)",
+    )
+    recon_parser.add_argument(
+        "--no-rename",
+        action="store_true",
+        help="Skip AI renaming, output raw decompiled code",
+    )
+    recon_parser.add_argument(
+        "--single-file",
+        action="store_true",
+        help="Emit a single .c file instead of grouped source files",
+    )
+    recon_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite output directory if it exists",
+    )
+    recon_parser.add_argument("--db", default=default_db, help="Database file path")
+    recon_parser.add_argument("--hf-token", help="Hugging Face API token")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -440,6 +504,17 @@ Examples:
 
         elif args.command == "export":
             success = analyzer.export_report(args.binary_path, args.output)
+            sys.exit(0 if success else 1)
+
+        elif args.command == "reconstruct":
+            success = analyzer.reconstruct_binary(
+                file_path=args.binary_path,
+                output_dir=args.output,
+                decompiler=args.decompiler,
+                no_rename=args.no_rename,
+                single_file=args.single_file,
+                force=args.force,
+            )
             sys.exit(0 if success else 1)
 
         elif args.command == "list":

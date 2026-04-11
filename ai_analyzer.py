@@ -12,6 +12,33 @@ class AIAnalyzer:
 
     IDENTIFICATION_PROMPT = """Check the provided decompiled code for vulnerabilities. If you identify any, respond with a single 'YES'. If no vulnerabilities, respond with 'NO'. Do NOT include any other information."""
 
+    RENAME_FUNCTIONS_PROMPT = """You are a reverse engineering expert. Given decompiled binary functions with auto-generated names, suggest descriptive C function names based on what each function does.
+
+Rules:
+- Use snake_case naming convention (C style)
+- Names should describe the function's PURPOSE (e.g., "parse_http_header", "validate_user_input")
+- Keep names concise but descriptive (2-4 words)
+- Do NOT rename functions that already have meaningful names (e.g., "main")
+- Do NOT rename imported/library functions (printf, malloc, strcmp, etc.)
+- If a function's purpose is unclear, use a descriptive generic name like "process_data_block" rather than keeping the auto-generated name
+- Do NOT use C reserved keywords as names
+
+For each function, you receive: the auto-generated name and its decompiled C code.
+Return a JSON object with a "renames" key mapping old names to new names. Only include functions that should be renamed."""
+
+    RENAME_VARIABLES_PROMPT = """You are a reverse engineering expert. Given a decompiled C function, suggest descriptive names for auto-generated local variable names.
+
+Rules:
+- Rename variables like var_8h, var_10h, local_20h, arg_8h to descriptive names
+- Use snake_case naming convention
+- Base names on how the variable is used in context (e.g., var_8h used as a loop counter -> "i" or "loop_idx")
+- Do NOT rename function parameters that already have clear names
+- Do NOT rename standard types or well-known patterns
+- Do NOT use C reserved keywords as names
+- Keep names concise
+
+Return a JSON object with a "renames" key mapping old variable names to new names. Only include variables that should be renamed."""
+
     CLASSIFICATION_PROMPT = """You are a security analyst specializing in decompiled C and C++ code analysis. Your task is to thoroughly examine code for common and subtle security vulnerabilities. Follow these guidelines to detect potential issues:
 
 Memory Management Vulnerabilities:
@@ -319,6 +346,120 @@ Respond with a JSON object containing:
             self.logger.error(f"Consolidated AI analysis failed: {e}")
 
         return None
+
+    def rename_functions_batch(self, functions_data: List[Dict]) -> Dict[str, str]:
+        """Ask AI to suggest descriptive names for a batch of auto-named functions.
+
+        Args:
+            functions_data: List of dicts with 'name' and 'code' keys.
+
+        Returns:
+            Dict mapping old_name -> new_name for functions that should be renamed.
+        """
+        if not self.client or not functions_data:
+            return {}
+
+        try:
+            # Build the prompt with all functions in the batch
+            func_descriptions = []
+            for func in functions_data:
+                name = func.get("name", "")
+                code = func.get("code", "")[:1500]  # truncate per function
+                func_descriptions.append(f"### {name}\n```c\n{code}\n```")
+
+            prompt = f"""{self.RENAME_FUNCTIONS_PROMPT}
+
+Here are the functions to rename:
+
+{chr(10).join(func_descriptions)}"""
+
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "type": "object",
+                    "properties": {
+                        "renames": {
+                            "type": "object",
+                        }
+                    },
+                    "required": ["renames"],
+                },
+            }
+
+            response = self._call_api(
+                messages=[{"role": "user", "content": prompt}],
+                model=self.model_name,
+                max_tokens=2000,
+                temperature=0.3,
+                stream=False,
+                response_format=response_format,
+            )
+
+            if response:
+                raw = response.choices[0].message["content"].strip()
+                parsed = json.loads(raw)
+                renames = parsed.get("renames", {})
+                # Ensure all values are strings
+                return {str(k): str(v) for k, v in renames.items()}
+
+        except Exception as e:
+            self.logger.error(f"Function renaming batch failed: {e}")
+
+        return {}
+
+    def rename_variables(self, function_code: str, function_name: str) -> Dict[str, str]:
+        """Ask AI to suggest descriptive variable names for a single function.
+
+        Args:
+            function_code: The decompiled C code of the function.
+            function_name: The (possibly already renamed) function name.
+
+        Returns:
+            Dict mapping old_var_name -> new_var_name.
+        """
+        if not self.client or not function_code:
+            return {}
+
+        try:
+            prompt = f"""{self.RENAME_VARIABLES_PROMPT}
+
+Function: {function_name}
+```c
+{function_code[:2000]}
+```"""
+
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "type": "object",
+                    "properties": {
+                        "renames": {
+                            "type": "object",
+                        }
+                    },
+                    "required": ["renames"],
+                },
+            }
+
+            response = self._call_api(
+                messages=[{"role": "user", "content": prompt}],
+                model=self.model_name,
+                max_tokens=1500,
+                temperature=0.3,
+                stream=False,
+                response_format=response_format,
+            )
+
+            if response:
+                raw = response.choices[0].message["content"].strip()
+                parsed = json.loads(raw)
+                renames = parsed.get("renames", {})
+                return {str(k): str(v) for k, v in renames.items()}
+
+        except Exception as e:
+            self.logger.error(f"Variable renaming failed for {function_name}: {e}")
+
+        return {}
 
     def _identify_function_purpose(self, function_name: str, disassembly: str) -> str:
         """Identify the purpose of a function based on name and disassembly."""
