@@ -5,7 +5,6 @@ import requests
 from typing import Dict, List, Optional, Tuple
 import logging
 from huggingface_hub import InferenceClient
-from pydantic import BaseModel
 
 identification_prompt = """Check the provided decompiled code for vulnerabilities. If you identify any, respond with a single 'YES'. If no vulnerabilities, respond with 'NO'. Do NOT include any other information."""
 classification_prompt = """You are a security analyst specializing in decompiled C and C++ code analysis. Your task is to thoroughly examine code for common and subtle security vulnerabilities. Follow these guidelines to detect potential issues:
