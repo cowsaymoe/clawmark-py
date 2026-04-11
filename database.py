@@ -21,7 +21,7 @@ class BinaryDatabase:
         cursor = self._cursor()
 
         # Binary metadata table
-        cursor.execute('''
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS binaries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 file_path TEXT UNIQUE NOT NULL,
@@ -35,10 +35,10 @@ class BinaryDatabase:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 analysis_status TEXT DEFAULT 'pending'
             )
-        ''')
+        """)
 
         # Functions table
-        cursor.execute('''
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS functions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 binary_id INTEGER,
@@ -53,10 +53,10 @@ class BinaryDatabase:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (binary_id) REFERENCES binaries (id)
             )
-        ''')
+        """)
 
         # Vulnerabilities table
-        cursor.execute('''
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS vulnerabilities (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 function_id INTEGER,
@@ -68,7 +68,7 @@ class BinaryDatabase:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (function_id) REFERENCES functions (id)
             )
-        ''')
+        """)
 
         self._conn.commit()
 
@@ -81,99 +81,114 @@ class BinaryDatabase:
         cursor = self._cursor()
 
         # Check for existing binary at this path
-        cursor.execute('SELECT id FROM binaries WHERE file_path = ?', (file_path,))
+        cursor.execute("SELECT id FROM binaries WHERE file_path = ?", (file_path,))
         existing = cursor.fetchone()
 
         if existing:
             binary_id = existing[0]
             # Clean up old analysis data to prevent orphaned rows
-            cursor.execute('''
+            cursor.execute(
+                """
                 DELETE FROM vulnerabilities WHERE function_id IN (
                     SELECT id FROM functions WHERE binary_id = ?
                 )
-            ''', (binary_id,))
-            cursor.execute('DELETE FROM functions WHERE binary_id = ?', (binary_id,))
+            """,
+                (binary_id,),
+            )
+            cursor.execute("DELETE FROM functions WHERE binary_id = ?", (binary_id,))
             # Update existing record
-            cursor.execute('''
+            cursor.execute(
+                """
                 UPDATE binaries
                 SET file_name = ?, file_size = ?, file_hash = ?,
                     architecture = ?, format = ?, entry_point = ?,
                     main_function = ?, analysis_status = 'pending'
                 WHERE id = ?
-            ''', (
-                metadata.get('file_name', ''),
-                metadata.get('file_size', 0),
-                metadata.get('file_hash', ''),
-                metadata.get('architecture', ''),
-                metadata.get('format', ''),
-                metadata.get('entry_point', None),
-                metadata.get('main_function', None),
-                binary_id
-            ))
+            """,
+                (
+                    metadata.get("file_name", ""),
+                    metadata.get("file_size", 0),
+                    metadata.get("file_hash", ""),
+                    metadata.get("architecture", ""),
+                    metadata.get("format", ""),
+                    metadata.get("entry_point", None),
+                    metadata.get("main_function", None),
+                    binary_id,
+                ),
+            )
             self._conn.commit()
             return binary_id
         else:
-            cursor.execute('''
+            cursor.execute(
+                """
                 INSERT INTO binaries
                 (file_path, file_name, file_size, file_hash, architecture, format, entry_point, main_function)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                file_path,
-                metadata.get('file_name', ''),
-                metadata.get('file_size', 0),
-                metadata.get('file_hash', ''),
-                metadata.get('architecture', ''),
-                metadata.get('format', ''),
-                metadata.get('entry_point', None),
-                metadata.get('main_function', None)
-            ))
+            """,
+                (
+                    file_path,
+                    metadata.get("file_name", ""),
+                    metadata.get("file_size", 0),
+                    metadata.get("file_hash", ""),
+                    metadata.get("architecture", ""),
+                    metadata.get("format", ""),
+                    metadata.get("entry_point", None),
+                    metadata.get("main_function", None),
+                ),
+            )
             self._conn.commit()
             return cursor.lastrowid
 
     def add_function(self, binary_id: int, function_data: Dict) -> int:
         """Add a function to the database and return its ID."""
         cursor = self._cursor()
-        cursor.execute('''
+        cursor.execute(
+            """
             INSERT INTO functions
             (binary_id, function_name, address, size, disassembly, ai_analysis,
              function_purpose, security_vulnerabilities, confidence_score)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            binary_id,
-            function_data.get('name', ''),
-            function_data.get('address', ''),
-            function_data.get('size', 0),
-            function_data.get('disassembly', ''),
-            function_data.get('ai_analysis', ''),
-            function_data.get('purpose', ''),
-            json.dumps(function_data.get('vulnerabilities', [])),
-            function_data.get('confidence', 0.0)
-        ))
+        """,
+            (
+                binary_id,
+                function_data.get("name", ""),
+                function_data.get("address", ""),
+                function_data.get("size", 0),
+                function_data.get("disassembly", ""),
+                function_data.get("ai_analysis", ""),
+                function_data.get("purpose", ""),
+                json.dumps(function_data.get("vulnerabilities", [])),
+                function_data.get("confidence", 0.0),
+            ),
+        )
         self._conn.commit()
         return cursor.lastrowid
 
     def add_vulnerability(self, function_id: int, vuln_data: Dict) -> int:
         """Add a vulnerability to the database."""
         cursor = self._cursor()
-        cursor.execute('''
+        cursor.execute(
+            """
             INSERT INTO vulnerabilities
             (function_id, vulnerability_type, severity, description, recommendation, confidence_score)
             VALUES (?, ?, ?, ?, ?, ?)
-        ''', (
-            function_id,
-            vuln_data.get('type', ''),
-            vuln_data.get('severity', ''),
-            vuln_data.get('description', ''),
-            vuln_data.get('recommendation', ''),
-            vuln_data.get('confidence', 0.0)
-        ))
+        """,
+            (
+                function_id,
+                vuln_data.get("type", ""),
+                vuln_data.get("severity", ""),
+                vuln_data.get("description", ""),
+                vuln_data.get("recommendation", ""),
+                vuln_data.get("confidence", 0.0),
+            ),
+        )
         self._conn.commit()
         return cursor.lastrowid
 
     def get_binary_by_path(self, file_path: str) -> Optional[Dict]:
         """Get binary information by file path."""
         cursor = self._cursor()
-        cursor.execute('SELECT * FROM binaries WHERE file_path = ?', (file_path,))
+        cursor.execute("SELECT * FROM binaries WHERE file_path = ?", (file_path,))
         row = cursor.fetchone()
         if row:
             columns = [desc[0] for desc in cursor.description]
@@ -183,7 +198,7 @@ class BinaryDatabase:
     def get_functions_by_binary(self, binary_id: int) -> List[Dict]:
         """Get all functions for a binary."""
         cursor = self._cursor()
-        cursor.execute('SELECT * FROM functions WHERE binary_id = ?', (binary_id,))
+        cursor.execute("SELECT * FROM functions WHERE binary_id = ?", (binary_id,))
         rows = cursor.fetchall()
         columns = [desc[0] for desc in cursor.description]
         return [dict(zip(columns, row)) for row in rows]
@@ -192,8 +207,7 @@ class BinaryDatabase:
         """Update the analysis status of a binary."""
         cursor = self._cursor()
         cursor.execute(
-            'UPDATE binaries SET analysis_status = ? WHERE id = ?',
-            (status, binary_id)
+            "UPDATE binaries SET analysis_status = ? WHERE id = ?", (status, binary_id)
         )
         self._conn.commit()
 
@@ -201,8 +215,8 @@ class BinaryDatabase:
         """Update the main function of a binary."""
         cursor = self._cursor()
         cursor.execute(
-            'UPDATE binaries SET main_function = ? WHERE id = ?',
-            (main_function, binary_id)
+            "UPDATE binaries SET main_function = ? WHERE id = ?",
+            (main_function, binary_id),
         )
         self._conn.commit()
 
@@ -210,19 +224,18 @@ class BinaryDatabase:
         """Update the entry point of a binary."""
         cursor = self._cursor()
         cursor.execute(
-            'UPDATE binaries SET entry_point = ? WHERE id = ?',
-            (entry_point, binary_id)
+            "UPDATE binaries SET entry_point = ? WHERE id = ?", (entry_point, binary_id)
         )
         self._conn.commit()
 
     def list_binaries(self) -> List[Dict]:
         """List all binaries with their function counts."""
         cursor = self._cursor()
-        cursor.execute('''
+        cursor.execute("""
             SELECT file_path, file_name, analysis_status, created_at,
                    (SELECT COUNT(*) FROM functions WHERE binary_id = binaries.id) as func_count
             FROM binaries ORDER BY created_at DESC
-        ''')
+        """)
         rows = cursor.fetchall()
         columns = [desc[0] for desc in cursor.description]
         return [dict(zip(columns, row)) for row in rows]

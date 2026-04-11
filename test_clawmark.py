@@ -11,7 +11,7 @@ import subprocess
 
 def create_test_c_program():
     """Create a simple C program with vulnerabilities for testing."""
-    test_code = '''
+    test_code = """
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,7 +66,7 @@ int main(int argc, char *argv[]) {
     
     return 0;
 }
-'''
+"""
     return test_code
 
 
@@ -77,35 +77,51 @@ def compile_test_binary():
         temp_dir = tempfile.mkdtemp()
         source_file = os.path.join(temp_dir, "test_vulnerable.c")
         binary_file = os.path.join(temp_dir, "test_vulnerable.exe")
-        
+
         # Write source code
-        with open(source_file, 'w') as f:
+        with open(source_file, "w") as f:
             f.write(create_test_c_program())
-        
+
         # Try to compile with gcc
         try:
-            subprocess.run([
-                'gcc', '-o', binary_file, source_file, 
-                '-no-pie', '-fno-stack-protector'  # Make it more vulnerable
-            ], check=True, capture_output=True)
+            subprocess.run(
+                [
+                    "gcc",
+                    "-o",
+                    binary_file,
+                    source_file,
+                    "-no-pie",
+                    "-fno-stack-protector",  # Make it more vulnerable
+                ],
+                check=True,
+                capture_output=True,
+            )
             return binary_file
         except (subprocess.CalledProcessError, FileNotFoundError):
             pass
-        
+
         # Try with different compiler names
-        for compiler in ['cc', 'clang']:
+        for compiler in ["cc", "clang"]:
             try:
-                subprocess.run([
-                    compiler, '-o', binary_file, source_file,
-                    '-no-pie', '-fno-stack-protector'
-                ], check=True, capture_output=True)
+                subprocess.run(
+                    [
+                        compiler,
+                        "-o",
+                        binary_file,
+                        source_file,
+                        "-no-pie",
+                        "-fno-stack-protector",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
                 return binary_file
             except (subprocess.CalledProcessError, FileNotFoundError):
                 continue
-        
+
         print("❌ No C compiler found. Please install gcc, clang, or cc")
         return None
-        
+
     except Exception as e:
         print(f"❌ Failed to compile test binary: {e}")
         return None
@@ -115,34 +131,43 @@ def run_clawmark_test(binary_path):
     """Run ClawMark analysis on the test binary."""
     try:
         print("🧪 Running ClawMark analysis on test binary...")
-        
+
         # Run analysis
-        result = subprocess.run([
-            sys.executable, 'clawmark.py', 'analyze', binary_path
-        ], capture_output=False, text=True)
-        
+        result = subprocess.run(
+            [sys.executable, "clawmark.py", "analyze", binary_path],
+            capture_output=False,
+            text=True,
+        )
+
         if result.returncode == 0:
             print("✅ Analysis completed successfully")
-            
+
             # Export report
             print("📄 Exporting analysis report...")
-            subprocess.run([
-                sys.executable, 'clawmark.py', 'export', binary_path,
-                '--output', 'test_analysis_report.json'
-            ], capture_output=False)
-            
+            subprocess.run(
+                [
+                    sys.executable,
+                    "clawmark.py",
+                    "export",
+                    binary_path,
+                    "--output",
+                    "test_analysis_report.json",
+                ],
+                capture_output=False,
+            )
+
             # List binaries
             print("📋 Listing analyzed binaries...")
-            subprocess.run([
-                sys.executable, 'clawmark.py', 'list'
-            ], capture_output=False)
-            
+            subprocess.run(
+                [sys.executable, "clawmark.py", "list"], capture_output=False
+            )
+
         else:
             print("❌ Analysis failed")
             return False
-            
+
         return True
-        
+
     except Exception as e:
         print(f"❌ Test failed: {e}")
         return False
@@ -152,28 +177,30 @@ def main():
     """Main test function."""
     print("🧪 ClawMark Test Suite")
     print("=" * 40)
-    
+
     # Check if we're in the right directory
-    if not os.path.exists('clawmark.py'):
+    if not os.path.exists("clawmark.py"):
         print("❌ Please run this test from the ClawMark directory")
         sys.exit(1)
-    
+
     # Compile test binary
     print("🔨 Compiling test binary with vulnerabilities...")
     binary_path = compile_test_binary()
-    
+
     if not binary_path:
-        print("❌ Cannot create test binary. Please ensure you have a C compiler installed.")
+        print(
+            "❌ Cannot create test binary. Please ensure you have a C compiler installed."
+        )
         print("   On Ubuntu/Debian: sudo apt install gcc")
         print("   On macOS: xcode-select --install")
         print("   On Windows: Install MinGW or Visual Studio")
         sys.exit(1)
-    
+
     print(f"✅ Test binary created: {binary_path}")
-    
+
     # Run ClawMark test
     success = run_clawmark_test(binary_path)
-    
+
     if success:
         print("\n🎉 Test completed successfully!")
         print("📊 Expected findings:")
@@ -182,13 +209,13 @@ def main():
         print("   • Use-after-free in vulnerable_memory")
         print("   • Integer overflow in vulnerable_malloc")
         print("   • Safe function should have no vulnerabilities")
-        
-        if os.path.exists('test_analysis_report.json'):
+
+        if os.path.exists("test_analysis_report.json"):
             print("📄 Report saved: test_analysis_report.json")
     else:
         print("\n❌ Test failed")
         sys.exit(1)
-    
+
     # Cleanup
     try:
         os.remove(binary_path)
@@ -197,5 +224,5 @@ def main():
         pass
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

@@ -6,6 +6,7 @@ from typing import Dict, List, Optional
 import logging
 from huggingface_hub import InferenceClient
 
+
 class AIAnalyzer:
     """AI-powered code analysis using Hugging Face Inference API."""
 
@@ -56,77 +57,77 @@ Ignore the following:
 - Unconventional System Register Access:
 - Unused/Empty Functions"""
 
-
-    def __init__(self, model_name: Optional[str] = "meta-llama/Llama-4-Scout-17B-16E-Instruct", hf_token: Optional[str] = None):
+    def __init__(
+        self,
+        model_name: Optional[str] = "meta-llama/Llama-4-Scout-17B-16E-Instruct",
+        hf_token: Optional[str] = None,
+    ):
         self.model_name = model_name
         self.hf_token = hf_token
         self.logger = logging.getLogger(__name__)
-        self.api_timeout = int(os.getenv('API_TIMEOUT', '30'))
-        self.max_retries = int(os.getenv('MAX_RETRIES', '3'))
+        self.api_timeout = int(os.getenv("API_TIMEOUT", "30"))
+        self.max_retries = int(os.getenv("MAX_RETRIES", "3"))
 
-        self.client = InferenceClient(
-            token=hf_token,
-            provider='fireworks-ai',
-            timeout=self.api_timeout,
-        ) if hf_token else InferenceClient(timeout=self.api_timeout)
-        
+        self.client = (
+            InferenceClient(
+                token=hf_token,
+                provider="fireworks-ai",
+                timeout=self.api_timeout,
+            )
+            if hf_token
+            else InferenceClient(timeout=self.api_timeout)
+        )
+
         # Available models for code analysis
         self.available_models = [
             self.model_name,
             "meta-llama/Llama-4-Maverick-17B-128E-Instruct",
             "deepseek-ai/DeepSeek-R1",
         ]
-        
+
         # Verify model availability
         self._verify_model()
-        
+
         # Vulnerability patterns to look for
         self.vulnerability_patterns = {
-            'buffer_overflow': [
-                r'strcpy\s*\(',
-                r'strcat\s*\(',
-                r'sprintf\s*\(',
-                r'gets\s*\(',
-                r'scanf\s*\(',
-                r'memcpy\s*\(',
-                r'memmove\s*\('
+            "buffer_overflow": [
+                r"strcpy\s*\(",
+                r"strcat\s*\(",
+                r"sprintf\s*\(",
+                r"gets\s*\(",
+                r"scanf\s*\(",
+                r"memcpy\s*\(",
+                r"memmove\s*\(",
             ],
-            'format_string': [
-                r'printf\s*\([^,]*\)',
-                r'fprintf\s*\([^,]*,[^,]*\)',
-                r'sprintf\s*\([^,]*,[^,]*\)',
-                r'snprintf\s*\([^,]*,[^,]*,[^,]*\)'
+            "format_string": [
+                r"printf\s*\([^,]*\)",
+                r"fprintf\s*\([^,]*,[^,]*\)",
+                r"sprintf\s*\([^,]*,[^,]*\)",
+                r"snprintf\s*\([^,]*,[^,]*,[^,]*\)",
             ],
-            'integer_overflow': [
-                r'malloc\s*\([^)]*\*[^)]*\)',
-                r'calloc\s*\(',
-                r'realloc\s*\(',
-                r'alloca\s*\('
+            "integer_overflow": [
+                r"malloc\s*\([^)]*\*[^)]*\)",
+                r"calloc\s*\(",
+                r"realloc\s*\(",
+                r"alloca\s*\(",
             ],
-            'use_after_free': [
-                r'free\s*\(',
-                r'delete\s+',
-                r'delete\[\]'
+            "use_after_free": [r"free\s*\(", r"delete\s+", r"delete\[\]"],
+            "null_pointer": [r"->", r"\*\s*\w+", r"\[\s*\w+\s*\]"],
+            "race_condition": [
+                r"pthread_",
+                r"CreateThread",
+                r"mutex",
+                r"lock",
+                r"critical_section",
             ],
-            'null_pointer': [
-                r'->',
-                r'\*\s*\w+',
-                r'\[\s*\w+\s*\]'
+            "injection": [
+                r"system\s*\(",
+                r"exec\s*\(",
+                r"popen\s*\(",
+                r"CreateProcess",
             ],
-            'race_condition': [
-                r'pthread_',
-                r'CreateThread',
-                r'mutex',
-                r'lock',
-                r'critical_section'
-            ],
-            'injection': [
-                r'system\s*\(',
-                r'exec\s*\(',
-                r'popen\s*\(',
-                r'CreateProcess'
-            ]        }
-    
+        }
+
     def _call_api(self, **kwargs):
         """Call the inference API with retry and backoff."""
         last_error = None
@@ -136,8 +137,10 @@ Ignore the following:
             except Exception as e:
                 last_error = e
                 if attempt < self.max_retries - 1:
-                    wait = 2 ** attempt
-                    self.logger.warning(f"API call failed (attempt {attempt + 1}/{self.max_retries}), retrying in {wait}s: {e}")
+                    wait = 2**attempt
+                    self.logger.warning(
+                        f"API call failed (attempt {attempt + 1}/{self.max_retries}), retrying in {wait}s: {e}"
+                    )
                     time.sleep(wait)
         raise last_error
 
@@ -146,11 +149,9 @@ Ignore the following:
         try:
             # Test a simple inference call to verify model access
             test_response = self.client.chat.completions.create(
-                messages=[
-                    {"role": "user", "content": "Test connection to AI model."}
-                ], 
+                messages=[{"role": "user", "content": "Test connection to AI model."}],
                 model=self.model_name,
-                max_tokens=1
+                max_tokens=1,
             )
             self.logger.info(f"Successfully connected to model: {self.model_name}")
         except Exception as e:
@@ -161,33 +162,36 @@ Ignore the following:
                     try:
                         self.client.chat.completions.create(
                             messages=[
-                                {"role": "user", "content": "Test connection to AI model."}
+                                {
+                                    "role": "user",
+                                    "content": "Test connection to AI model.",
+                                }
                             ],
                             model=fallback_model,
-                            max_tokens=1
+                            max_tokens=1,
                         )
                         self.model_name = fallback_model
                         self.logger.info(f"Using fallback model: {fallback_model}")
                         return
                     except Exception:
                         continue
-            self.logger.error("No available models found. AI analysis will be disabled.")
+            self.logger.error(
+                "No available models found. AI analysis will be disabled."
+            )
             self.client = None
-    
+
     def set_model(self, model_name: str) -> bool:
         """Change the AI model to use for analysis."""
         if not self.client:
             self.logger.error("No inference client available")
             return False
-            
+
         try:
             # Test the new model
             test_response = self.client.chat.completions.create(
-                messages=[
-                    {"role": "user", "content": "Test connection to AI model."}
-                ], 
+                messages=[{"role": "user", "content": "Test connection to AI model."}],
                 model=model_name,
-                max_tokens=1
+                max_tokens=1,
             )
             self.model_name = model_name
             self.logger.info(f"Successfully switched to model: {model_name}")
@@ -195,11 +199,11 @@ Ignore the following:
         except Exception as e:
             self.logger.error(f"Failed to switch to model {model_name}: {e}")
             return False
-    
+
     def get_available_models(self) -> List[str]:
         """Get list of available models for code analysis."""
         return self.available_models.copy()
-    
+
     def get_current_model(self) -> str:
         """Get the currently used model name."""
         return self.model_name
@@ -210,8 +214,8 @@ Ignore the following:
         Makes a single consolidated API call when the client is available,
         falling back to pattern-based detection otherwise.
         """
-        disassembly = function_data.get('disassembly', '')
-        function_name = function_data.get('name', '')
+        disassembly = function_data.get("disassembly", "")
+        function_name = function_data.get("name", "")
 
         if self.client:
             result = self._analyze_function_consolidated(function_name, disassembly)
@@ -222,13 +226,15 @@ Ignore the following:
         purpose = self._identify_function_purpose(function_name, disassembly)
         vulnerabilities = self._detect_vulnerabilities(disassembly, function_name)
         return {
-            'purpose': purpose,
-            'vulnerabilities': vulnerabilities,
-            'ai_analysis': '',
-            'confidence': self._calculate_confidence(purpose, vulnerabilities, '')
+            "purpose": purpose,
+            "vulnerabilities": vulnerabilities,
+            "ai_analysis": "",
+            "confidence": self._calculate_confidence(purpose, vulnerabilities, ""),
         }
 
-    def _analyze_function_consolidated(self, function_name: str, disassembly: str) -> Optional[Dict]:
+    def _analyze_function_consolidated(
+        self, function_name: str, disassembly: str
+    ) -> Optional[Dict]:
         """Single API call that returns purpose, vulnerabilities, and analysis."""
         try:
             max_disasm_length = 2000
@@ -259,17 +265,30 @@ Respond with a JSON object containing:
                                 "type": "object",
                                 "properties": {
                                     "type": {"type": "string"},
-                                    "severity": {"type": "integer", "minimum": 0, "maximum": 10},
+                                    "severity": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "maximum": 10,
+                                    },
                                     "description": {"type": "string"},
-                                    "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0}
+                                    "confidence": {
+                                        "type": "number",
+                                        "minimum": 0.0,
+                                        "maximum": 1.0,
+                                    },
                                 },
-                                "required": ["type", "severity", "description", "confidence"]
-                            }
+                                "required": [
+                                    "type",
+                                    "severity",
+                                    "description",
+                                    "confidence",
+                                ],
+                            },
                         },
-                        "ai_analysis": {"type": "string"}
+                        "ai_analysis": {"type": "string"},
                     },
-                    "required": ["purpose", "vulnerabilities", "ai_analysis"]
-                }
+                    "required": ["purpose", "vulnerabilities", "ai_analysis"],
+                },
             }
 
             response = self._call_api(
@@ -278,154 +297,174 @@ Respond with a JSON object containing:
                 max_tokens=3000,
                 temperature=0.3,
                 stream=False,
-                response_format=response_format
+                response_format=response_format,
             )
 
             if response:
-                raw = response.choices[0].message['content'].strip()
+                raw = response.choices[0].message["content"].strip()
                 parsed = json.loads(raw)
-                purpose = parsed.get('purpose', 'Unknown')
-                vulnerabilities = parsed.get('vulnerabilities', [])
-                ai_analysis = parsed.get('ai_analysis', '')
+                purpose = parsed.get("purpose", "Unknown")
+                vulnerabilities = parsed.get("vulnerabilities", [])
+                ai_analysis = parsed.get("ai_analysis", "")
                 return {
-                    'purpose': purpose,
-                    'vulnerabilities': vulnerabilities,
-                    'ai_analysis': ai_analysis,
-                    'confidence': self._calculate_confidence(purpose, vulnerabilities, ai_analysis)
+                    "purpose": purpose,
+                    "vulnerabilities": vulnerabilities,
+                    "ai_analysis": ai_analysis,
+                    "confidence": self._calculate_confidence(
+                        purpose, vulnerabilities, ai_analysis
+                    ),
                 }
 
         except Exception as e:
             self.logger.error(f"Consolidated AI analysis failed: {e}")
 
         return None
-        
+
     def _identify_function_purpose(self, function_name: str, disassembly: str) -> str:
         """Identify the purpose of a function based on name and disassembly."""
         # Function name-based analysis
         name_patterns = {
-            'main': 'Main entry point',
-            'init': 'Initialization function',
-            'cleanup': 'Cleanup/finalization function',
-            'malloc|alloc': 'Memory allocation',
-            'free|dealloc': 'Memory deallocation',
-            'read|input': 'Input/reading function',
-            'write|output|print': 'Output/writing function',
-            'encrypt|decrypt|hash': 'Cryptographic function',
-            'auth|login|verify': 'Authentication function',
-            'parse|process': 'Data processing function',
-            'copy|move|transfer': 'Data transfer function',
-            'validate|check|verify': 'Validation function',
-            'create|new|construct': 'Constructor/creation function',
-            'destroy|delete|destruct': 'Destructor/deletion function',
-            'get|retrieve|fetch': 'Getter/retrieval function',
-            'set|store|save': 'Setter/storage function',
-            'compare|equals|match': 'Comparison function',
-            'convert|transform|format': 'Data conversion function',
-            'connect|bind|listen': 'Network function',
-            'thread|worker|task': 'Threading/concurrency function',
-            'callback|handler|event': 'Event handler function'
+            "main": "Main entry point",
+            "init": "Initialization function",
+            "cleanup": "Cleanup/finalization function",
+            "malloc|alloc": "Memory allocation",
+            "free|dealloc": "Memory deallocation",
+            "read|input": "Input/reading function",
+            "write|output|print": "Output/writing function",
+            "encrypt|decrypt|hash": "Cryptographic function",
+            "auth|login|verify": "Authentication function",
+            "parse|process": "Data processing function",
+            "copy|move|transfer": "Data transfer function",
+            "validate|check|verify": "Validation function",
+            "create|new|construct": "Constructor/creation function",
+            "destroy|delete|destruct": "Destructor/deletion function",
+            "get|retrieve|fetch": "Getter/retrieval function",
+            "set|store|save": "Setter/storage function",
+            "compare|equals|match": "Comparison function",
+            "convert|transform|format": "Data conversion function",
+            "connect|bind|listen": "Network function",
+            "thread|worker|task": "Threading/concurrency function",
+            "callback|handler|event": "Event handler function",
         }
-        
+
         for pattern, purpose in name_patterns.items():
             if re.search(pattern, function_name.lower()):
                 return purpose
-        
+
         # Disassembly-based analysis
-        if 'call' in disassembly.lower():
-            if any(func in disassembly.lower() for func in ['malloc', 'calloc', 'alloc']):
-                return 'Memory allocation function'
-            elif any(func in disassembly.lower() for func in ['free', 'delete']):
-                return 'Memory deallocation function'
-            elif any(func in disassembly.lower() for func in ['printf', 'puts', 'write']):
-                return 'Output function'
-            elif any(func in disassembly.lower() for func in ['scanf', 'gets', 'read']):
-                return 'Input function'
-            elif any(func in disassembly.lower() for func in ['strcmp', 'memcmp']):
-                return 'Comparison function'
-            elif any(func in disassembly.lower() for func in ['strcpy', 'memcpy', 'memmove']):
-                return 'Data copy function'
-        
+        if "call" in disassembly.lower():
+            if any(
+                func in disassembly.lower() for func in ["malloc", "calloc", "alloc"]
+            ):
+                return "Memory allocation function"
+            elif any(func in disassembly.lower() for func in ["free", "delete"]):
+                return "Memory deallocation function"
+            elif any(
+                func in disassembly.lower() for func in ["printf", "puts", "write"]
+            ):
+                return "Output function"
+            elif any(func in disassembly.lower() for func in ["scanf", "gets", "read"]):
+                return "Input function"
+            elif any(func in disassembly.lower() for func in ["strcmp", "memcmp"]):
+                return "Comparison function"
+            elif any(
+                func in disassembly.lower() for func in ["strcpy", "memcpy", "memmove"]
+            ):
+                return "Data copy function"
+
         # Check for loops (likely processing function)
-        if any(inst in disassembly.lower() for inst in ['loop', 'jmp', 'je', 'jne', 'jl', 'jg']):
-            return 'Processing/loop function'
-        
+        if any(
+            inst in disassembly.lower()
+            for inst in ["loop", "jmp", "je", "jne", "jl", "jg"]
+        ):
+            return "Processing/loop function"
+
         # Check for arithmetic operations
-        if any(inst in disassembly.lower() for inst in ['add', 'sub', 'mul', 'div', 'shl', 'shr']):
-            return 'Arithmetic/calculation function'
-        
-        return 'General purpose function'
-    
-    def _detect_vulnerabilities(self, disassembly: str, function_name: str) -> List[Dict]:
+        if any(
+            inst in disassembly.lower()
+            for inst in ["add", "sub", "mul", "div", "shl", "shr"]
+        ):
+            return "Arithmetic/calculation function"
+
+        return "General purpose function"
+
+    def _detect_vulnerabilities(
+        self, disassembly: str, function_name: str
+    ) -> List[Dict]:
         """Detect potential security vulnerabilities."""
         vulnerabilities = []
-        
+
         for vuln_type, patterns in self.vulnerability_patterns.items():
             for pattern in patterns:
                 matches = re.findall(pattern, disassembly, re.IGNORECASE)
                 if matches:
                     severity = self._determine_severity(vuln_type, len(matches))
                     vuln = {
-                        'type': vuln_type,
-                        'severity': severity,
-                        'description': self._get_vulnerability_description(vuln_type),
-                        'recommendation': self._get_vulnerability_recommendation(vuln_type),
-                        'matches': len(matches),
-                        'confidence': min(0.9, len(matches) * 0.3)
+                        "type": vuln_type,
+                        "severity": severity,
+                        "description": self._get_vulnerability_description(vuln_type),
+                        "recommendation": self._get_vulnerability_recommendation(
+                            vuln_type
+                        ),
+                        "matches": len(matches),
+                        "confidence": min(0.9, len(matches) * 0.3),
                     }
                     vulnerabilities.append(vuln)
-        
+
         return vulnerabilities
-    
+
     def _determine_severity(self, vuln_type: str, match_count: int) -> str:
         """Determine vulnerability severity."""
-        high_risk = ['buffer_overflow', 'injection', 'use_after_free']
-        medium_risk = ['format_string', 'integer_overflow', 'race_condition']
-        
+        high_risk = ["buffer_overflow", "injection", "use_after_free"]
+        medium_risk = ["format_string", "integer_overflow", "race_condition"]
+
         if vuln_type in high_risk:
-            return 'HIGH' if match_count > 1 else 'MEDIUM'
+            return "HIGH" if match_count > 1 else "MEDIUM"
         elif vuln_type in medium_risk:
-            return 'MEDIUM' if match_count > 2 else 'LOW'
+            return "MEDIUM" if match_count > 2 else "LOW"
         else:
-            return 'LOW'
-    
+            return "LOW"
+
     def _get_vulnerability_description(self, vuln_type: str) -> str:
         """Get description for vulnerability type."""
         descriptions = {
-            'buffer_overflow': 'Potential buffer overflow vulnerability due to unsafe string/memory operations',
-            'format_string': 'Format string vulnerability that could lead to information disclosure or code execution',
-            'integer_overflow': 'Integer overflow vulnerability in memory allocation that could lead to heap corruption',
-            'use_after_free': 'Use-after-free vulnerability that could lead to memory corruption',
-            'null_pointer': 'Potential null pointer dereference that could cause crashes',
-            'race_condition': 'Race condition vulnerability in multi-threaded code',
-            'injection': 'Command injection vulnerability that could allow arbitrary code execution'
+            "buffer_overflow": "Potential buffer overflow vulnerability due to unsafe string/memory operations",
+            "format_string": "Format string vulnerability that could lead to information disclosure or code execution",
+            "integer_overflow": "Integer overflow vulnerability in memory allocation that could lead to heap corruption",
+            "use_after_free": "Use-after-free vulnerability that could lead to memory corruption",
+            "null_pointer": "Potential null pointer dereference that could cause crashes",
+            "race_condition": "Race condition vulnerability in multi-threaded code",
+            "injection": "Command injection vulnerability that could allow arbitrary code execution",
         }
-        return descriptions.get(vuln_type, 'Unknown vulnerability type')
-    
+        return descriptions.get(vuln_type, "Unknown vulnerability type")
+
     def _get_vulnerability_recommendation(self, vuln_type: str) -> str:
         """Get recommendation for vulnerability type."""
         recommendations = {
-            'buffer_overflow': 'Use safe string functions like strncpy, strncat, snprintf instead of unsafe variants',
-            'format_string': 'Always use format strings with proper format specifiers, avoid user-controlled format strings',
-            'integer_overflow': 'Validate input sizes and use safe allocation patterns with overflow checks',
-            'use_after_free': 'Implement proper memory management, set pointers to NULL after freeing',
-            'null_pointer': 'Add null pointer checks before dereferencing pointers',
-            'race_condition': 'Use proper synchronization mechanisms like mutexes or atomic operations',
-            'injection': 'Sanitize inputs and use safe API calls instead of system() or exec() family functions'
+            "buffer_overflow": "Use safe string functions like strncpy, strncat, snprintf instead of unsafe variants",
+            "format_string": "Always use format strings with proper format specifiers, avoid user-controlled format strings",
+            "integer_overflow": "Validate input sizes and use safe allocation patterns with overflow checks",
+            "use_after_free": "Implement proper memory management, set pointers to NULL after freeing",
+            "null_pointer": "Add null pointer checks before dereferencing pointers",
+            "race_condition": "Use proper synchronization mechanisms like mutexes or atomic operations",
+            "injection": "Sanitize inputs and use safe API calls instead of system() or exec() family functions",
         }
-        return recommendations.get(vuln_type, 'Review code for security issues')
-    
-    def _calculate_confidence(self, purpose: str, vulnerabilities: List[Dict], ai_analysis: str) -> float:
+        return recommendations.get(vuln_type, "Review code for security issues")
+
+    def _calculate_confidence(
+        self, purpose: str, vulnerabilities: List[Dict], ai_analysis: str
+    ) -> float:
         """Calculate confidence score for the analysis."""
         confidence = 0.5  # Base confidence
-        
+
         # Increase confidence based on analysis completeness
-        if purpose and purpose != 'Unknown':
+        if purpose and purpose != "Unknown":
             confidence += 0.2
-        
+
         if vulnerabilities:
             confidence += 0.2
-        
+
         if ai_analysis and "failed" not in ai_analysis.lower():
             confidence += 0.1
-        
+
         return min(1.0, confidence)

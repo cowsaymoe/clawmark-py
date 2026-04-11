@@ -20,15 +20,15 @@ def check_python_version():
 def install_radare2():
     """Install radare2 if not present."""
     try:
-        subprocess.run(['r2', '-v'], capture_output=True, check=True)
+        subprocess.run(["r2", "-v"], capture_output=True, check=True)
         print("✅ radare2 is already installed")
         return True
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
-    
+
     print("🔧 Installing radare2...")
     system = platform.system().lower()
-    
+
     try:
         if system == "windows":
             print("📥 Please install radare2 manually:")
@@ -36,28 +36,32 @@ def install_radare2():
             print("   2. Extract and add to PATH")
             print("   3. Or use chocolatey: choco install radare2")
             return False
-            
+
         elif system == "darwin":  # macOS
-            subprocess.run(['brew', 'install', 'radare2'], check=True)
-            
+            subprocess.run(["brew", "install", "radare2"], check=True)
+
         elif system == "linux":
             # Try different package managers
             try:
-                subprocess.run(['apt-get', 'install', '-y', 'radare2'], check=True)
+                subprocess.run(["apt-get", "install", "-y", "radare2"], check=True)
             except subprocess.CalledProcessError:
                 try:
-                    subprocess.run(['yum', 'install', '-y', 'radare2'], check=True)
+                    subprocess.run(["yum", "install", "-y", "radare2"], check=True)
                 except subprocess.CalledProcessError:
                     try:
-                        subprocess.run(['pacman', '-S', '--noconfirm', 'radare2'], check=True)
+                        subprocess.run(
+                            ["pacman", "-S", "--noconfirm", "radare2"], check=True
+                        )
                     except subprocess.CalledProcessError:
                         print("❌ Could not install radare2 automatically")
-                        print("   Please install radare2 manually for your distribution")
+                        print(
+                            "   Please install radare2 manually for your distribution"
+                        )
                         return False
-        
+
         print("✅ radare2 installed successfully")
         return True
-        
+
     except subprocess.CalledProcessError:
         print("❌ Failed to install radare2")
         return False
@@ -66,14 +70,15 @@ def install_radare2():
 def install_python_dependencies():
     """Install Python dependencies."""
     print("📦 Installing Python dependencies...")
-    
+
     try:
-        subprocess.run([
-            sys.executable, '-m', 'pip', 'install', '-r', 'requirements.txt'
-        ], check=True)
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"],
+            check=True,
+        )
         print("✅ Python dependencies installed successfully")
         return True
-        
+
     except subprocess.CalledProcessError:
         print("❌ Failed to install Python dependencies")
         return False
@@ -81,16 +86,16 @@ def install_python_dependencies():
 
 def create_config_file():
     """Create configuration file."""
-    env_file = Path('.env')
-    example_file = Path('.env.example')
-    
+    env_file = Path(".env")
+    example_file = Path(".env.example")
+
     if not env_file.exists() and example_file.exists():
-        with open(example_file, 'r') as src:
+        with open(example_file, "r") as src:
             content = src.read()
-        
-        with open(env_file, 'w') as dst:
+
+        with open(env_file, "w") as dst:
             dst.write(content)
-        
+
         print("✅ Configuration file created (.env)")
         print("   💡 Edit .env to configure your settings")
     else:
@@ -100,10 +105,10 @@ def create_config_file():
 def verify_installation():
     """Verify that everything is installed correctly."""
     print("\n🔍 Verifying installation...")
-    
+
     # Check radare2
     try:
-        result = subprocess.run(['r2', '-v'], capture_output=True, text=True)
+        result = subprocess.run(["r2", "-v"], capture_output=True, text=True)
         if result.returncode == 0:
             print("✅ radare2 is working")
         else:
@@ -112,13 +117,18 @@ def verify_installation():
     except FileNotFoundError:
         print("❌ radare2 not found in PATH")
         return False
-    
+
     # Check Python modules
     required_modules = [
-        'r2pipe', 'huggingface_hub', 'sqlite3',
-        'requests', 'colorama', 'tqdm', 'dotenv'
+        "r2pipe",
+        "huggingface_hub",
+        "sqlite3",
+        "requests",
+        "colorama",
+        "tqdm",
+        "dotenv",
     ]
-    
+
     for module in required_modules:
         try:
             __import__(module)
@@ -126,7 +136,7 @@ def verify_installation():
         except ImportError:
             print(f"❌ {module} module not available")
             return False
-    
+
     return True
 
 
@@ -134,19 +144,19 @@ def main():
     """Main setup function."""
     print("🚀 ClawMark Setup")
     print("=" * 40)
-    
+
     # Check Python version
     check_python_version()
-    
+
     # Install radare2
     r2_success = install_radare2()
-    
+
     # Install Python dependencies
     py_success = install_python_dependencies()
-    
+
     # Create config file
     create_config_file()
-    
+
     # Verify installation
     if r2_success and py_success:
         if verify_installation():
@@ -163,5 +173,5 @@ def main():
         print("   Please check the errors above and try again")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
