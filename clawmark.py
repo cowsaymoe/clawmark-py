@@ -28,7 +28,8 @@ class ClawMarkAnalyzer:
             if not hf_token:
                 raise ValueError("Hugging Face token is required. Set it using the HUGGINGFACE_TOKEN environment variable.")
         self.ai_analyzer = AIAnalyzer(model_name=os.getenv('AI_MODEL'), hf_token=hf_token)
-        
+        self.max_function_size = int(os.getenv('MAX_FUNCTION_SIZE', '10000'))
+
         # Setup logging
         self.setup_logging()
         self.logger = logging.getLogger(__name__)
@@ -38,8 +39,9 @@ class ClawMarkAnalyzer:
     
     def setup_logging(self):
         """Setup logging configuration."""
+        log_level = os.getenv('LOG_LEVEL', 'INFO').upper()
         logging.basicConfig(
-            level=logging.INFO,
+            level=getattr(logging, log_level, logging.INFO),
             format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
             handlers=[
                 logging.FileHandler('clawmark.log'),
@@ -149,9 +151,14 @@ class ClawMarkAnalyzer:
     def _analyze_single_function(self, binary_id: int, func_info: Dict) -> bool:
         """Analyze a single function."""
         try:
+            # Skip oversized functions
+            if func_info.get('size', 0) > self.max_function_size:
+                self.logger.info(f"Skipping {func_info.get('name', 'unknown')}: size {func_info['size']} exceeds MAX_FUNCTION_SIZE ({self.max_function_size})")
+                return False
+
             # Get detailed function information including disassembly
             func_details = self.radare.get_function_details(func_info['address'])
-            
+
             if not func_details:
                 return False
             
@@ -351,22 +358,24 @@ Examples:
     
     subparsers = parser.add_subparsers(dest='command', help='Available commands')
     
+    default_db = os.getenv('DATABASE_PATH', 'binary_analysis.db')
+
     # Analyze command
     analyze_parser = subparsers.add_parser('analyze', help='Analyze a binary file')
     analyze_parser.add_argument('binary_path', help='Path to the binary file to analyze')
     analyze_parser.add_argument('--force', action='store_true', help='Force re-analysis of already analyzed binary')
-    analyze_parser.add_argument('--db', default='binary_analysis.db', help='Database file path')
+    analyze_parser.add_argument('--db', default=default_db, help='Database file path')
     analyze_parser.add_argument('--hf-token', help='Hugging Face API token')
-    
+
     # Export command
     export_parser = subparsers.add_parser('export', help='Export analysis results')
     export_parser.add_argument('binary_path', help='Path to the binary file')
     export_parser.add_argument('--output', help='Output file path')
-    export_parser.add_argument('--db', default='binary_analysis.db', help='Database file path')
-    
+    export_parser.add_argument('--db', default=default_db, help='Database file path')
+
     # List command
     list_parser = subparsers.add_parser('list', help='List analyzed binaries')
-    list_parser.add_argument('--db', default='binary_analysis.db', help='Database file path')
+    list_parser.add_argument('--db', default=default_db, help='Database file path')
     
     args = parser.parse_args()
     
