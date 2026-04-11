@@ -323,27 +323,25 @@ Provide a concise analysis focusing on purpose and functionality:"""
     
     def _detect_vulnerabilities_ai(self, disassembly: str, function_name: str) -> List[Dict]:
         """Detect potential security vulnerabilities."""
-        vulnerabilities = []
-        
         if not self.client:
-            return "AI analysis not available"
-        
+            return self._detect_vulnerabilities(disassembly, function_name)
+
         try:
             # Truncate disassembly to fit model context
             max_disasm_length = 2000  # Keep reasonable length for inference API
             truncated_disasm = disassembly[:max_disasm_length]
             if len(disassembly) > max_disasm_length:
                 truncated_disasm += "... [truncated]"
-            
+
             # Create a focused prompt for code analysis
-            prompt = f"""You are a security expert analyzing assembly code. Analyze this function for purpose and functionality. Give a concise description of its purpose.
+            prompt = f"""You are a security expert analyzing assembly code. Analyze this function for vulnerabilities.
 
 Function: {function_name}
 Assembly code:
 {truncated_disasm}
 
 Provide a list of possible CWE vulnerabilities and a brief description:"""
-            
+
 
             response_format = {
                 "type": "json_schema",
@@ -383,32 +381,30 @@ Provide a list of possible CWE vulnerabilities and a brief description:"""
                     "required": ["risk", "vulnerabilities"]
                 }
             }
-            
+
             # Use Hugging Face inference API
             response = self.client.chat.completions.create(
                 messages=[
                     {"role": "user", "content": prompt}
                 ],
                 model=self.model_name,
-                #max_tokens=200,
                 max_tokens=2000,
                 temperature=0.3,
                 stream=False,
                 response_format=response_format
             )
-            
+
             if response:
                 messages = response.choices
-                # combine all the responses if there are multiple
-                analysis = "\n".join([msg.message['content'].strip() for msg in messages])
-                print(f"AI Vulns: {analysis}")
+                raw = messages[0].message['content'].strip()
+                parsed = json.loads(raw)
+                vulns = parsed.get('vulnerabilities', [])
+                if vulns:
+                    return vulns
 
-                return analysis if analysis else self._identify_function_purpose(function_name, disassembly)
-            
         except Exception as e:
-            self.logger.error(f"AI analysis failed: {e}")
-            return f"AI analysis failed: {str(e)}"
-        
+            self.logger.error(f"AI vulnerability detection failed: {e}")
+
         return self._detect_vulnerabilities(disassembly, function_name)
     
     def _detect_vulnerabilities(self, disassembly: str, function_name: str) -> List[Dict]:
