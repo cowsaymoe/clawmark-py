@@ -285,39 +285,28 @@ class ClawMarkAnalyzer:
             self.logger.error(f"Failed to export report: {e}")
             return False
         
-    def get_entrypoint(self, entry_offset, functions) -> str | None:
-        """Get the entry point function name from the list of functions."""
-        if entry_offset is not None:
-                for func in functions:
-                    # Compare as int if possible, otherwise as string
-                    func_addr = func.get('offset', None)
-                    if func_addr is not None:
-                        try:
-                            if int(func_addr) == int(entry_offset):
-                                entry_point = func
-                                return entry_point
-                        except Exception:
-                            if str(func_addr) == str(entry_offset):
-                                entry_point = func
-                                return entry_point
+    def _find_function_by_offset(self, offset, functions: List[Dict]) -> Optional[Dict]:
+        """Find a function in the list by its offset address."""
+        if offset is None:
+            return None
+        for func in functions:
+            func_addr = func.get('offset')
+            if func_addr is not None:
+                try:
+                    if int(func_addr) == int(offset):
+                        return func
+                except (ValueError, TypeError):
+                    if str(func_addr) == str(offset):
+                        return func
         return None
-    
-    def get_main_function(self, main_offset, functions) -> str | None:
+
+    def get_entrypoint(self, entry_offset, functions) -> Optional[Dict]:
+        """Get the entry point function from the list of functions."""
+        return self._find_function_by_offset(entry_offset, functions)
+
+    def get_main_function(self, main_offset, functions) -> Optional[Dict]:
         """Get the main function from the list of functions."""
-        if main_offset is not None:
-                for func in functions:
-                    # Compare as int if possible, otherwise as string
-                    func_addr = func.get('offset', None)
-                    if func_addr is not None:
-                        try:
-                            if int(func_addr) == int(main_offset):
-                                main_function = func
-                                return main_function
-                        except Exception:
-                            if str(func_addr) == str(main_offset):
-                                main_function = func
-                                return main_function
-        return None
+        return self._find_function_by_offset(main_offset, functions)
 
     def list_analyzed_binaries(self):
         """List all analyzed binaries in the database."""
