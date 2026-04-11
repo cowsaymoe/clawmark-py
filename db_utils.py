@@ -57,38 +57,39 @@ def export_database_to_json(db_path: str, output_file: str):
 def clean_database(db_path: str, days_old: int = 30):
     """Clean old analysis results from database."""
     try:
+        cutoff = f'-{days_old} days'
         with sqlite3.connect(db_path) as conn:
             cursor = conn.cursor()
-            
+
             # Delete old binaries and cascade
             cursor.execute('''
-                DELETE FROM vulnerabilities 
+                DELETE FROM vulnerabilities
                 WHERE function_id IN (
                     SELECT f.id FROM functions f
                     JOIN binaries b ON f.binary_id = b.id
-                    WHERE datetime(b.created_at) < datetime('now', '-{} days')
+                    WHERE datetime(b.created_at) < datetime('now', ?)
                 )
-            '''.format(days_old))
-            
+            ''', (cutoff,))
+
             cursor.execute('''
-                DELETE FROM functions 
+                DELETE FROM functions
                 WHERE binary_id IN (
-                    SELECT id FROM binaries 
-                    WHERE datetime(created_at) < datetime('now', '-{} days')
+                    SELECT id FROM binaries
+                    WHERE datetime(created_at) < datetime('now', ?)
                 )
-            '''.format(days_old))
-            
+            ''', (cutoff,))
+
             cursor.execute('''
-                DELETE FROM binaries 
-                WHERE datetime(created_at) < datetime('now', '-{} days')
-            '''.format(days_old))
-            
+                DELETE FROM binaries
+                WHERE datetime(created_at) < datetime('now', ?)
+            ''', (cutoff,))
+
             changes = conn.total_changes
             conn.commit()
-        
+
         print(f"✅ Cleaned {changes} old records from database")
         return True
-        
+
     except Exception as e:
         print(f"❌ Cleanup failed: {e}")
         return False
