@@ -114,10 +114,7 @@ class RadareAnalyzer:
                 # Get cross-references
                 xrefs_to = self.r2.cmdj('axtj')  # Cross-references to
                 xrefs_from = self.r2.cmdj('axfj')  # Cross-references from
-                
-                # Get strings in function
-                strings = self.r2.cmdj('izj')  # All strings (we'll filter later)
-                
+
                 return {
                     'name': func.get('name', ''),
                     'address': hex(func.get('offset', 0)),
