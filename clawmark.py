@@ -28,11 +28,7 @@ class ClawMarkAnalyzer:
 
         # Build LLM provider from env config
         provider_name = os.getenv("AI_PROVIDER", "huggingface")
-        api_key = (
-            os.getenv("AI_API_KEY")
-            or hf_token
-            or os.getenv("HUGGINGFACE_TOKEN")
-        )
+        api_key = os.getenv("AI_API_KEY") or hf_token or os.getenv("HUGGINGFACE_TOKEN")
         base_url = os.getenv("AI_BASE_URL")
         timeout = int(os.getenv("API_TIMEOUT", "30"))
 

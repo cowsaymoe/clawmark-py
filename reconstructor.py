@@ -2,7 +2,7 @@ import os
 import re
 import shutil
 import logging
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Set
 from tqdm import tqdm
 from colorama import Fore, Style
 
@@ -12,48 +12,135 @@ from ai_analyzer import AIAnalyzer
 
 # C reserved keywords -- never allow these as renamed identifiers
 C_KEYWORDS = {
-    "auto", "break", "case", "char", "const", "continue", "default", "do",
-    "double", "else", "enum", "extern", "float", "for", "goto", "if",
-    "inline", "int", "long", "register", "restrict", "return", "short",
-    "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
-    "unsigned", "void", "volatile", "while", "_Bool", "_Complex", "_Imaginary",
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "_Bool",
+    "_Complex",
+    "_Imaginary",
 }
 
 # Map imported function names to their standard C headers
 IMPORT_TO_HEADER = {
-    "printf": "stdio.h", "fprintf": "stdio.h", "sprintf": "stdio.h",
-    "snprintf": "stdio.h", "puts": "stdio.h", "fputs": "stdio.h",
-    "putchar": "stdio.h", "getchar": "stdio.h", "gets": "stdio.h",
-    "fgets": "stdio.h", "fopen": "stdio.h", "fclose": "stdio.h",
-    "fread": "stdio.h", "fwrite": "stdio.h", "fseek": "stdio.h",
-    "ftell": "stdio.h", "rewind": "stdio.h", "scanf": "stdio.h",
-    "fscanf": "stdio.h", "sscanf": "stdio.h", "perror": "stdio.h",
-    "malloc": "stdlib.h", "calloc": "stdlib.h", "realloc": "stdlib.h",
-    "free": "stdlib.h", "exit": "stdlib.h", "abort": "stdlib.h",
-    "atoi": "stdlib.h", "atol": "stdlib.h", "atof": "stdlib.h",
-    "strtol": "stdlib.h", "strtoul": "stdlib.h", "system": "stdlib.h",
-    "getenv": "stdlib.h", "abs": "stdlib.h", "rand": "stdlib.h",
-    "srand": "stdlib.h", "qsort": "stdlib.h", "bsearch": "stdlib.h",
-    "strcpy": "string.h", "strncpy": "string.h", "strcat": "string.h",
-    "strncat": "string.h", "strcmp": "string.h", "strncmp": "string.h",
-    "strlen": "string.h", "strchr": "string.h", "strrchr": "string.h",
-    "strstr": "string.h", "memcpy": "string.h", "memmove": "string.h",
-    "memset": "string.h", "memcmp": "string.h", "strtok": "string.h",
+    "printf": "stdio.h",
+    "fprintf": "stdio.h",
+    "sprintf": "stdio.h",
+    "snprintf": "stdio.h",
+    "puts": "stdio.h",
+    "fputs": "stdio.h",
+    "putchar": "stdio.h",
+    "getchar": "stdio.h",
+    "gets": "stdio.h",
+    "fgets": "stdio.h",
+    "fopen": "stdio.h",
+    "fclose": "stdio.h",
+    "fread": "stdio.h",
+    "fwrite": "stdio.h",
+    "fseek": "stdio.h",
+    "ftell": "stdio.h",
+    "rewind": "stdio.h",
+    "scanf": "stdio.h",
+    "fscanf": "stdio.h",
+    "sscanf": "stdio.h",
+    "perror": "stdio.h",
+    "malloc": "stdlib.h",
+    "calloc": "stdlib.h",
+    "realloc": "stdlib.h",
+    "free": "stdlib.h",
+    "exit": "stdlib.h",
+    "abort": "stdlib.h",
+    "atoi": "stdlib.h",
+    "atol": "stdlib.h",
+    "atof": "stdlib.h",
+    "strtol": "stdlib.h",
+    "strtoul": "stdlib.h",
+    "system": "stdlib.h",
+    "getenv": "stdlib.h",
+    "abs": "stdlib.h",
+    "rand": "stdlib.h",
+    "srand": "stdlib.h",
+    "qsort": "stdlib.h",
+    "bsearch": "stdlib.h",
+    "strcpy": "string.h",
+    "strncpy": "string.h",
+    "strcat": "string.h",
+    "strncat": "string.h",
+    "strcmp": "string.h",
+    "strncmp": "string.h",
+    "strlen": "string.h",
+    "strchr": "string.h",
+    "strrchr": "string.h",
+    "strstr": "string.h",
+    "memcpy": "string.h",
+    "memmove": "string.h",
+    "memset": "string.h",
+    "memcmp": "string.h",
+    "strtok": "string.h",
     "strdup": "string.h",
-    "open": "fcntl.h", "close": "unistd.h", "read": "unistd.h",
-    "write": "unistd.h", "lseek": "unistd.h", "fork": "unistd.h",
-    "execve": "unistd.h", "pipe": "unistd.h", "dup": "unistd.h",
-    "dup2": "unistd.h", "sleep": "unistd.h", "getpid": "unistd.h",
-    "socket": "sys/socket.h", "connect": "sys/socket.h",
-    "bind": "sys/socket.h", "listen": "sys/socket.h",
-    "accept": "sys/socket.h", "send": "sys/socket.h",
-    "recv": "sys/socket.h", "setsockopt": "sys/socket.h",
-    "pthread_create": "pthread.h", "pthread_join": "pthread.h",
-    "pthread_mutex_lock": "pthread.h", "pthread_mutex_unlock": "pthread.h",
-    "mmap": "sys/mman.h", "munmap": "sys/mman.h",
-    "signal": "signal.h", "raise": "signal.h",
-    "time": "time.h", "clock": "time.h", "difftime": "time.h",
-    "localtime": "time.h", "strftime": "time.h",
+    "open": "fcntl.h",
+    "close": "unistd.h",
+    "read": "unistd.h",
+    "write": "unistd.h",
+    "lseek": "unistd.h",
+    "fork": "unistd.h",
+    "execve": "unistd.h",
+    "pipe": "unistd.h",
+    "dup": "unistd.h",
+    "dup2": "unistd.h",
+    "sleep": "unistd.h",
+    "getpid": "unistd.h",
+    "socket": "sys/socket.h",
+    "connect": "sys/socket.h",
+    "bind": "sys/socket.h",
+    "listen": "sys/socket.h",
+    "accept": "sys/socket.h",
+    "send": "sys/socket.h",
+    "recv": "sys/socket.h",
+    "setsockopt": "sys/socket.h",
+    "pthread_create": "pthread.h",
+    "pthread_join": "pthread.h",
+    "pthread_mutex_lock": "pthread.h",
+    "pthread_mutex_unlock": "pthread.h",
+    "mmap": "sys/mman.h",
+    "munmap": "sys/mman.h",
+    "signal": "signal.h",
+    "raise": "signal.h",
+    "time": "time.h",
+    "clock": "time.h",
+    "difftime": "time.h",
+    "localtime": "time.h",
+    "strftime": "time.h",
 }
 
 
@@ -78,7 +165,7 @@ class RenameMap:
         """Remove radare2 import prefixes like sym.imp. from a name."""
         for prefix in ("sym.imp.", "sym.", "reloc.", "imp."):
             if name.startswith(prefix):
-                return name[len(prefix):]
+                return name[len(prefix) :]
         return name
 
     def should_rename_function(self, name: str) -> bool:
@@ -87,16 +174,29 @@ class RenameMap:
         # Don't rename imports, main, or already-meaningful names
         if bare in self._known_imports:
             return False
-        if bare in ("main", "_start", "__libc_start_main", "__libc_csu_init",
-                     "__libc_csu_fini", "_init", "_fini", "__do_global_dtors_aux",
-                     "register_tm_clones", "deregister_tm_clones",
-                     "frame_dummy", "__stack_chk_fail"):
+        if bare in (
+            "main",
+            "_start",
+            "__libc_start_main",
+            "__libc_csu_init",
+            "__libc_csu_fini",
+            "_init",
+            "_fini",
+            "__do_global_dtors_aux",
+            "register_tm_clones",
+            "deregister_tm_clones",
+            "frame_dummy",
+            "__stack_chk_fail",
+        ):
             return False
         # Rename auto-generated names: fcn., sub_, func_, entry, or hex-heavy names
         auto_patterns = (
-            name.startswith("fcn."), name.startswith("fcn_"),
-            name.startswith("sub_"), name.startswith("sub."),
-            name.startswith("func_"), name.startswith("func."),
+            name.startswith("fcn."),
+            name.startswith("fcn_"),
+            name.startswith("sub_"),
+            name.startswith("sub."),
+            name.startswith("func_"),
+            name.startswith("func."),
         )
         return any(auto_patterns)
 
@@ -113,7 +213,7 @@ class RenameMap:
 
         for old_name, new_name in self.function_renames.items():
             # Sanitize: only allow valid C identifiers
-            sanitized = re.sub(r'[^a-zA-Z0-9_]', '_', new_name)
+            sanitized = re.sub(r"[^a-zA-Z0-9_]", "_", new_name)
             if not sanitized or sanitized[0].isdigit():
                 sanitized = "func_" + sanitized
 
@@ -144,7 +244,7 @@ class RenameMap:
         )
         for old_name, new_name in sorted_renames:
             # Use word boundaries; escape the old name for regex safety
-            pattern = r'\b' + re.escape(old_name) + r'\b'
+            pattern = r"\b" + re.escape(old_name) + r"\b"
             code = re.sub(pattern, new_name, code)
         return code
 
@@ -154,34 +254,32 @@ class RenameMap:
         if not var_map:
             return code
 
-        sorted_renames = sorted(
-            var_map.items(), key=lambda x: len(x[0]), reverse=True
-        )
+        sorted_renames = sorted(var_map.items(), key=lambda x: len(x[0]), reverse=True)
         for old_var, new_var in sorted_renames:
-            pattern = r'\b' + re.escape(old_var) + r'\b'
+            pattern = r"\b" + re.escape(old_var) + r"\b"
             code = re.sub(pattern, new_var, code)
         return code
 
 
 def clean_decompiler_output(code: str) -> str:
     """Clean up radare2 decompiler artifacts to produce cleaner C code."""
-    lines = code.split('\n')
+    lines = code.split("\n")
     cleaned = []
     for line in lines:
         # Remove radare2 address annotations like "0x00401234  "
-        line = re.sub(r'^\s*0x[0-9a-fA-F]+\s*', '', line)
+        line = re.sub(r"^\s*0x[0-9a-fA-F]+\s*", "", line)
         # Strip sym.imp. prefixes -> bare function names
-        line = re.sub(r'\bsym\.imp\.(\w+)', r'\1', line)
+        line = re.sub(r"\bsym\.imp\.(\w+)", r"\1", line)
         # Strip sym. prefixes for internal symbols
-        line = re.sub(r'\bsym\.(\w+)', r'\1', line)
+        line = re.sub(r"\bsym\.(\w+)", r"\1", line)
         # Strip obj. prefixes for data objects
-        line = re.sub(r'\bobj\.(\w+)', r'\1', line)
+        line = re.sub(r"\bobj\.(\w+)", r"\1", line)
         # Strip str. prefixes for string references
-        line = re.sub(r'\bstr\.(\w+)', r'"\1"', line)
+        line = re.sub(r"\bstr\.(\w+)", r'"\1"', line)
         # Remove radare2 inline comments that aren't C-style
-        line = re.sub(r'\s*;\s*0x[0-9a-fA-F]+\s*$', '', line)
+        line = re.sub(r"\s*;\s*0x[0-9a-fA-F]+\s*$", "", line)
         cleaned.append(line)
-    return '\n'.join(cleaned)
+    return "\n".join(cleaned)
 
 
 class ProjectWriter:
@@ -258,7 +356,7 @@ class ProjectWriter:
             remaining.sort(key=lambda f: decompiled.get(f, {}).get("address", "0x0"))
             chunk_size = max(1, len(remaining) // 10)
             for i in range(0, len(remaining), chunk_size):
-                chunk = remaining[i:i + chunk_size]
+                chunk = remaining[i : i + chunk_size]
                 groups[f"module_{i // chunk_size + 1}.c"] = chunk
         else:
             # Assign each component to a file
@@ -274,7 +372,7 @@ class ProjectWriter:
                             prominent = renamed
                             break
                     # Sanitize filename
-                    file_name = re.sub(r'[^a-zA-Z0-9_]', '_', prominent)
+                    file_name = re.sub(r"[^a-zA-Z0-9_]", "_", prominent)
                     if file_name in groups:
                         file_name = f"module_{module_idx}"
                     groups[f"{file_name}.c"] = comp
@@ -321,8 +419,8 @@ class ProjectWriter:
             f.write(header_content)
 
         source_lines = [
-            f'/* Reconstructed from: {self.binary_info.get("file_name", "unknown")} */',
-            f'/* Architecture: {self.binary_info.get("architecture", "unknown")} */',
+            f"/* Reconstructed from: {self.binary_info.get('file_name', 'unknown')} */",
+            f"/* Architecture: {self.binary_info.get('architecture', 'unknown')} */",
             "",
             '#include "reconstructed.h"',
             "",
@@ -362,8 +460,8 @@ class ProjectWriter:
         # Write each source file
         for filename, func_names in groups.items():
             source_lines = [
-                f'/* Reconstructed from: {self.binary_info.get("file_name", "unknown")} */',
-                f'/* Architecture: {self.binary_info.get("architecture", "unknown")} */',
+                f"/* Reconstructed from: {self.binary_info.get('file_name', 'unknown')} */",
+                f"/* Architecture: {self.binary_info.get('architecture', 'unknown')} */",
                 "",
                 '#include "../include/types.h"',
                 '#include "../include/functions.h"',
@@ -388,8 +486,9 @@ class ProjectWriter:
         imports: List[Dict],
     ) -> str:
         """Generate a header file with function prototypes."""
-        guard = re.sub(r'[^A-Z0-9]', '_',
-                       self.binary_info.get("file_name", "BINARY").upper())
+        guard = re.sub(
+            r"[^A-Z0-9]", "_", self.binary_info.get("file_name", "BINARY").upper()
+        )
         guard = f"{guard}_FUNCTIONS_H"
 
         lines = [
@@ -398,7 +497,7 @@ class ProjectWriter:
             "",
             '#include "types.h"',
             "",
-            f'/* Reconstructed function prototypes for: {self.binary_info.get("file_name", "unknown")} */',
+            f"/* Reconstructed function prototypes for: {self.binary_info.get('file_name', 'unknown')} */",
             "",
         ]
 
@@ -433,21 +532,23 @@ class ProjectWriter:
         for header in sorted(needed_headers):
             lines.append(f"#include <{header}>")
 
-        lines.extend([
-            "",
-            "/* Common type aliases used by decompilers */",
-            "typedef unsigned char  uint8;",
-            "typedef unsigned short uint16;",
-            "typedef unsigned int   uint32;",
-            "typedef unsigned long long uint64;",
-            "typedef signed char    int8;",
-            "typedef short          int16;",
-            "typedef int            int32;",
-            "typedef long long      int64;",
-            "",
-            "#endif /* TYPES_H */",
-            "",
-        ])
+        lines.extend(
+            [
+                "",
+                "/* Common type aliases used by decompilers */",
+                "typedef unsigned char  uint8;",
+                "typedef unsigned short uint16;",
+                "typedef unsigned int   uint32;",
+                "typedef unsigned long long uint64;",
+                "typedef signed char    int8;",
+                "typedef short          int16;",
+                "typedef int            int32;",
+                "typedef long long      int64;",
+                "",
+                "#endif /* TYPES_H */",
+                "",
+            ]
+        )
         return "\n".join(lines)
 
     def _write_makefile(self, groups: Dict[str, List[str]]):
@@ -464,16 +565,20 @@ class ProjectWriter:
         source_files = " ".join(
             f"src/{f}" if "/" not in f else f for f in groups.keys()
         )
-        lines.extend([
-            f"SOURCES = {source_files}",
-            "",
-            "all:",
-            "\t@echo 'This project is reconstructed from a binary and is not meant to compile.'",
-            "\t@echo 'Use a SAST scanner to analyze the source files.'",
-            "",
-        ])
+        lines.extend(
+            [
+                f"SOURCES = {source_files}",
+                "",
+                "all:",
+                "\t@echo 'This project is reconstructed from a binary and is not meant to compile.'",
+                "\t@echo 'Use a SAST scanner to analyze the source files.'",
+                "",
+            ]
+        )
 
-        with open(os.path.join(self.output_dir, "Makefile"), "w", encoding="utf-8") as f:
+        with open(
+            os.path.join(self.output_dir, "Makefile"), "w", encoding="utf-8"
+        ) as f:
             f.write("\n".join(lines))
 
 
@@ -578,13 +683,12 @@ class Reconstructor:
                     "info": func,
                 }
 
-            print(
-                f"  Decompiled {len(decompiled)} functions "
-                f"(skipped {skipped})"
-            )
+            print(f"  Decompiled {len(decompiled)} functions (skipped {skipped})")
 
             if not decompiled:
-                print(f"{Fore.YELLOW}No functions could be decompiled.{Style.RESET_ALL}")
+                print(
+                    f"{Fore.YELLOW}No functions could be decompiled.{Style.RESET_ALL}"
+                )
                 return False
 
             # Step 4: Build call graph
@@ -599,7 +703,9 @@ class Reconstructor:
                 self._do_function_renaming(decompiled, rename_map)
                 self._do_variable_renaming(decompiled, rename_map)
             else:
-                print(f"{Fore.YELLOW}Skipping AI renaming (--no-rename){Style.RESET_ALL}")
+                print(
+                    f"{Fore.YELLOW}Skipping AI renaming (--no-rename){Style.RESET_ALL}"
+                )
 
             # Step 6: Apply all renames and produce final code
             for func_name, data in decompiled.items():
@@ -640,7 +746,7 @@ class Reconstructor:
                 to_rename.append({"name": func_name, "code": data["code"]})
 
         if not to_rename:
-            print(f"  No auto-generated function names to rename.")
+            print("  No auto-generated function names to rename.")
             return
 
         print(
@@ -649,9 +755,10 @@ class Reconstructor:
 
         # Process in batches of 12
         batch_size = 12
-        for i in tqdm(range(0, len(to_rename), batch_size),
-                      desc="Function renaming", unit="batch"):
-            batch = to_rename[i:i + batch_size]
+        for i in tqdm(
+            range(0, len(to_rename), batch_size), desc="Function renaming", unit="batch"
+        ):
+            batch = to_rename[i : i + batch_size]
             try:
                 renames = self.ai.rename_functions_batch(batch)
                 for old_name, new_name in renames.items():
@@ -666,7 +773,9 @@ class Reconstructor:
         """Rename auto-generated variable names per-function via AI."""
         # Only rename variables in functions that have auto-generated var names
         candidates = []
-        var_pattern = re.compile(r'\b(var_[0-9a-fA-F]+h?|local_[0-9a-fA-F]+h?|arg_[0-9a-fA-F]+h?)\b')
+        var_pattern = re.compile(
+            r"\b(var_[0-9a-fA-F]+h?|local_[0-9a-fA-F]+h?|arg_[0-9a-fA-F]+h?)\b"
+        )
 
         for func_name, data in decompiled.items():
             code = data["code"]
@@ -676,7 +785,7 @@ class Reconstructor:
                 candidates.append((func_name, code))
 
         if not candidates:
-            print(f"  No auto-generated variables to rename.")
+            print("  No auto-generated variables to rename.")
             return
 
         print(
@@ -690,12 +799,13 @@ class Reconstructor:
                 if var_renames:
                     # Filter out any renames that would create C keyword conflicts
                     safe_renames = {
-                        k: v for k, v in var_renames.items()
-                        if v not in C_KEYWORDS
+                        k: v for k, v in var_renames.items() if v not in C_KEYWORDS
                     }
                     rename_map.add_variable_renames(func_name, safe_renames)
             except Exception as e:
                 self.logger.warning(f"Variable rename failed for {func_name}: {e}")
 
         total_var_renames = sum(len(v) for v in rename_map.variable_renames.values())
-        print(f"  Renamed {total_var_renames} variables across {len(rename_map.variable_renames)} functions")
+        print(
+            f"  Renamed {total_var_renames} variables across {len(rename_map.variable_renames)} functions"
+        )

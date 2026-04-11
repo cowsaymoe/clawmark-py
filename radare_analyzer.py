@@ -148,7 +148,9 @@ class RadareAnalyzer:
             )
             return {}
 
-    def decompile_function(self, function_address: str, decompiler: str = "auto") -> str:
+    def decompile_function(
+        self, function_address: str, decompiler: str = "auto"
+    ) -> str:
         """Decompile a function into C-like pseudocode.
 
         Args:
@@ -170,7 +172,11 @@ class RadareAnalyzer:
             for cmd in ["pdg", "pdd", "pdc"]:
                 try:
                     result = self.r2.cmd(cmd)
-                    if result and not result.startswith("Invalid") and len(result.strip()) > 10:
+                    if (
+                        result
+                        and not result.startswith("Invalid")
+                        and len(result.strip()) > 10
+                    ):
                         self._decompiler_cmd = cmd
                         self.logger.info(f"Using decompiler: {cmd}")
                         return result
@@ -182,7 +188,9 @@ class RadareAnalyzer:
             return self.r2.cmd("pdc") or ""
 
         except Exception as e:
-            self.logger.error(f"Failed to decompile function at {function_address}: {e}")
+            self.logger.error(
+                f"Failed to decompile function at {function_address}: {e}"
+            )
             return ""
 
     def get_call_graph(self, functions: List[Dict]) -> Dict[str, List[str]]:

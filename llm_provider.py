@@ -8,7 +8,6 @@ Supports multiple backends behind a unified chat() interface:
   - openai-compatible  (Any OpenAI-compatible endpoint)
 """
 
-import json
 import logging
 from typing import Dict, List, Optional
 
@@ -52,8 +51,12 @@ class LLMProvider:
 class HuggingFaceProvider(LLMProvider):
     """HuggingFace Inference API (via fireworks-ai or other providers)."""
 
-    def __init__(self, api_key: Optional[str] = None, provider: str = "fireworks-ai",
-                 timeout: int = 30):
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        provider: str = "fireworks-ai",
+        timeout: int = 30,
+    ):
         from huggingface_hub import InferenceClient
 
         self.client = (
@@ -62,8 +65,9 @@ class HuggingFaceProvider(LLMProvider):
             else InferenceClient(timeout=timeout)
         )
 
-    def chat(self, messages, model, max_tokens=3000, temperature=0.3,
-             response_format=None):
+    def chat(
+        self, messages, model, max_tokens=3000, temperature=0.3, response_format=None
+    ):
         kwargs = dict(
             messages=messages,
             model=model,
@@ -81,8 +85,7 @@ class HuggingFaceProvider(LLMProvider):
 class OpenAIProvider(LLMProvider):
     """OpenAI API (GPT-4o, GPT-4, etc.)."""
 
-    def __init__(self, api_key: str, base_url: Optional[str] = None,
-                 timeout: int = 30):
+    def __init__(self, api_key: str, base_url: Optional[str] = None, timeout: int = 30):
         try:
             from openai import OpenAI
         except ImportError:
@@ -95,8 +98,9 @@ class OpenAIProvider(LLMProvider):
             kwargs["base_url"] = base_url
         self.client = OpenAI(**kwargs)
 
-    def chat(self, messages, model, max_tokens=3000, temperature=0.3,
-             response_format=None):
+    def chat(
+        self, messages, model, max_tokens=3000, temperature=0.3, response_format=None
+    ):
         kwargs = dict(
             messages=messages,
             model=model,
@@ -141,8 +145,9 @@ class AnthropicProvider(LLMProvider):
             )
         self.client = Anthropic(api_key=api_key, timeout=timeout)
 
-    def chat(self, messages, model, max_tokens=3000, temperature=0.3,
-             response_format=None):
+    def chat(
+        self, messages, model, max_tokens=3000, temperature=0.3, response_format=None
+    ):
         # Anthropic uses a different message format: system is a top-level param,
         # not a message role. Extract system messages if present.
         system_parts = []
@@ -199,8 +204,7 @@ class AnthropicProvider(LLMProvider):
 class OllamaProvider(LLMProvider):
     """Local Ollama instance (OpenAI-compatible API)."""
 
-    def __init__(self, base_url: str = "http://localhost:11434/v1",
-                 timeout: int = 120):
+    def __init__(self, base_url: str = "http://localhost:11434/v1", timeout: int = 120):
         try:
             from openai import OpenAI
         except ImportError:
@@ -214,8 +218,9 @@ class OllamaProvider(LLMProvider):
             timeout=timeout,
         )
 
-    def chat(self, messages, model, max_tokens=3000, temperature=0.3,
-             response_format=None):
+    def chat(
+        self, messages, model, max_tokens=3000, temperature=0.3, response_format=None
+    ):
         kwargs = dict(
             messages=messages,
             model=model,
@@ -243,8 +248,9 @@ class OpenAICompatibleProvider(LLMProvider):
             )
         self.client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
 
-    def chat(self, messages, model, max_tokens=3000, temperature=0.3,
-             response_format=None):
+    def chat(
+        self, messages, model, max_tokens=3000, temperature=0.3, response_format=None
+    ):
         kwargs = dict(
             messages=messages,
             model=model,

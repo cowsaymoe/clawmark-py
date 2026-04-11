@@ -102,7 +102,8 @@ Ignore the following:
             self.provider = provider
         else:
             self.provider = create_provider(
-                "huggingface", api_key=hf_token,
+                "huggingface",
+                api_key=hf_token,
                 timeout=int(os.getenv("API_TIMEOUT", "30")),
             )
 
@@ -379,7 +380,9 @@ Here are the functions to rename:
 
         return {}
 
-    def rename_variables(self, function_code: str, function_name: str) -> Dict[str, str]:
+    def rename_variables(
+        self, function_code: str, function_name: str
+    ) -> Dict[str, str]:
         """Ask AI to suggest descriptive variable names for a single function.
 
         Args:
