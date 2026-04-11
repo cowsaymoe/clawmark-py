@@ -220,7 +220,7 @@ def main():
     try:
         os.remove(binary_path)
         print("🧹 Cleaned up test binary")
-    except:
+    except OSError:
         pass
 
 

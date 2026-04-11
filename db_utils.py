@@ -14,7 +14,7 @@ from database import BinaryDatabase
 def export_database_to_json(db_path: str, output_file: str):
     """Export entire database to JSON format."""
     try:
-        db = BinaryDatabase(db_path)
+        BinaryDatabase(db_path)
 
         with sqlite3.connect(db_path) as conn:
             conn.row_factory = sqlite3.Row
@@ -183,10 +183,10 @@ def main():
     )
 
     # Vacuum command
-    vacuum_parser = subparsers.add_parser("vacuum", help="Vacuum database")
+    subparsers.add_parser("vacuum", help="Vacuum database")
 
     # Stats command
-    stats_parser = subparsers.add_parser("stats", help="Show database statistics")
+    subparsers.add_parser("stats", help="Show database statistics")
 
     args = parser.parse_args()
 

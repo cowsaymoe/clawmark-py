@@ -471,7 +471,6 @@ class ProjectWriter:
                 data = decompiled.get(func_name, {})
                 code = data.get("renamed_code", data.get("code", ""))
                 original_addr = data.get("address", "unknown")
-                renamed = rename_map.function_renames.get(func_name, func_name)
                 source_lines.append(f"/* Original: {func_name} @ {original_addr} */")
                 source_lines.append(code)
                 source_lines.append("")
