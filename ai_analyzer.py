@@ -2,8 +2,7 @@ import os
 import re
 import json
 import time
-import requests
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 import logging
 from huggingface_hub import InferenceClient
 
