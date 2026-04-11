@@ -311,34 +311,25 @@ class ClawMarkAnalyzer:
     def list_analyzed_binaries(self):
         """List all analyzed binaries in the database."""
         try:
-            import sqlite3
-            with sqlite3.connect(self.db.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute('''
-                    SELECT file_path, file_name, analysis_status, created_at,
-                           (SELECT COUNT(*) FROM functions WHERE binary_id = binaries.id) as func_count
-                    FROM binaries ORDER BY created_at DESC
-                ''')
-                
-                results = cursor.fetchall()
-                
-                if not results:
-                    print(f"{Fore.YELLOW}📭 No binaries found in database{Style.RESET_ALL}")
-                    return
-                
-                print(f"{Fore.CYAN}📚 ANALYZED BINARIES{Style.RESET_ALL}")
-                print("=" * 80)
-                
-                for row in results:
-                    file_path, file_name, status, created_at, func_count = row
-                    status_color = Fore.GREEN if status == 'completed' else Fore.YELLOW
-                    print(f"{status_color}• {file_name}{Style.RESET_ALL}")
-                    print(f"  📁 Path: {file_path}")
-                    print(f"  📊 Status: {status}")
-                    print(f"  🔧 Functions: {func_count}")
-                    print(f"  📅 Analyzed: {created_at}")
-                    print()
-                    
+            results = self.db.list_binaries()
+
+            if not results:
+                print(f"{Fore.YELLOW}📭 No binaries found in database{Style.RESET_ALL}")
+                return
+
+            print(f"{Fore.CYAN}📚 ANALYZED BINARIES{Style.RESET_ALL}")
+            print("=" * 80)
+
+            for row in results:
+                status = row['analysis_status']
+                status_color = Fore.GREEN if status == 'completed' else Fore.YELLOW
+                print(f"{status_color}• {row['file_name']}{Style.RESET_ALL}")
+                print(f"  📁 Path: {row['file_path']}")
+                print(f"  📊 Status: {status}")
+                print(f"  🔧 Functions: {row['func_count']}")
+                print(f"  📅 Analyzed: {row['created_at']}")
+                print()
+
         except Exception as e:
             self.logger.error(f"Failed to list binaries: {e}")
 

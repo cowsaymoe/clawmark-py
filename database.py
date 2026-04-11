@@ -210,7 +210,20 @@ class BinaryDatabase:
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(
-                'UPDATE binaries SET entry_point = ? WHERE id = ?', 
+                'UPDATE binaries SET entry_point = ? WHERE id = ?',
                 (entry_point, binary_id)
             )
             conn.commit()
+
+    def list_binaries(self) -> List[Dict]:
+        """List all binaries with their function counts."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT file_path, file_name, analysis_status, created_at,
+                       (SELECT COUNT(*) FROM functions WHERE binary_id = binaries.id) as func_count
+                FROM binaries ORDER BY created_at DESC
+            ''')
+            rows = cursor.fetchall()
+            columns = [desc[0] for desc in cursor.description]
+            return [dict(zip(columns, row)) for row in rows]
