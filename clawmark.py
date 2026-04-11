@@ -355,8 +355,8 @@ class ClawMarkAnalyzer:
 
 
 def main():
-    load_dotenv()
     """Main entry point."""
+    load_dotenv()
     parser = argparse.ArgumentParser(
         description="ClawMark - AI-Powered Binary Reverse Engineering Tool",
         formatter_class=argparse.RawDescriptionHelpFormatter,
