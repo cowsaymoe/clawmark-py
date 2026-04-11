@@ -4,11 +4,12 @@ import json
 import time
 from typing import Dict, List, Optional
 import logging
-from huggingface_hub import InferenceClient
+
+from llm_provider import LLMProvider, create_provider
 
 
 class AIAnalyzer:
-    """AI-powered code analysis using Hugging Face Inference API."""
+    """AI-powered code analysis using LLM providers."""
 
     IDENTIFICATION_PROMPT = """Check the provided decompiled code for vulnerabilities. If you identify any, respond with a single 'YES'. If no vulnerabilities, respond with 'NO'. Do NOT include any other information."""
 
@@ -87,30 +88,23 @@ Ignore the following:
     def __init__(
         self,
         model_name: Optional[str] = "meta-llama/Llama-4-Scout-17B-16E-Instruct",
+        provider: Optional[LLMProvider] = None,
+        # Legacy parameters for backward compatibility
         hf_token: Optional[str] = None,
     ):
         self.model_name = model_name
-        self.hf_token = hf_token
         self.logger = logging.getLogger(__name__)
-        self.api_timeout = int(os.getenv("API_TIMEOUT", "30"))
         self.max_retries = int(os.getenv("MAX_RETRIES", "3"))
 
-        self.client = (
-            InferenceClient(
-                token=hf_token,
-                provider="fireworks-ai",
-                timeout=self.api_timeout,
+        # Use the provided provider, or fall back to creating a HuggingFace
+        # provider from hf_token for backward compatibility.
+        if provider is not None:
+            self.provider = provider
+        else:
+            self.provider = create_provider(
+                "huggingface", api_key=hf_token,
+                timeout=int(os.getenv("API_TIMEOUT", "30")),
             )
-            if hf_token
-            else InferenceClient(timeout=self.api_timeout)
-        )
-
-        # Available models for code analysis
-        self.available_models = [
-            self.model_name,
-            "meta-llama/Llama-4-Maverick-17B-128E-Instruct",
-            "deepseek-ai/DeepSeek-R1",
-        ]
 
         # Verify model availability
         self._verify_model()
@@ -155,12 +149,19 @@ Ignore the following:
             ],
         }
 
-    def _call_api(self, **kwargs):
-        """Call the inference API with retry and backoff."""
+    def _call_api(self, **kwargs) -> str:
+        """Call the LLM provider with retry and backoff.
+
+        Accepts the same keyword arguments as LLMProvider.chat():
+            messages, model, max_tokens, temperature, response_format.
+
+        Returns:
+            The model's text response.
+        """
         last_error = None
         for attempt in range(self.max_retries):
             try:
-                return self.client.chat.completions.create(**kwargs)
+                return self.provider.chat(**kwargs)
             except Exception as e:
                 last_error = e
                 if attempt < self.max_retries - 1:
@@ -174,49 +175,28 @@ Ignore the following:
     def _verify_model(self):
         """Verify that the selected model is available for inference."""
         try:
-            # Test a simple inference call to verify model access
-            test_response = self.client.chat.completions.create(
-                messages=[{"role": "user", "content": "Test connection to AI model."}],
+            self.provider.chat(
+                messages=[{"role": "user", "content": "Test connection."}],
                 model=self.model_name,
                 max_tokens=1,
             )
             self.logger.info(f"Successfully connected to model: {self.model_name}")
         except Exception as e:
             self.logger.warning(f"Failed to connect to {self.model_name}: {e}")
-            # Try fallback models
-            for fallback_model in self.available_models:
-                if fallback_model != self.model_name:
-                    try:
-                        self.client.chat.completions.create(
-                            messages=[
-                                {
-                                    "role": "user",
-                                    "content": "Test connection to AI model.",
-                                }
-                            ],
-                            model=fallback_model,
-                            max_tokens=1,
-                        )
-                        self.model_name = fallback_model
-                        self.logger.info(f"Using fallback model: {fallback_model}")
-                        return
-                    except Exception:
-                        continue
             self.logger.error(
-                "No available models found. AI analysis will be disabled."
+                "Model verification failed. AI analysis will be disabled."
             )
-            self.client = None
+            self.provider = None
 
     def set_model(self, model_name: str) -> bool:
         """Change the AI model to use for analysis."""
-        if not self.client:
-            self.logger.error("No inference client available")
+        if not self.provider:
+            self.logger.error("No LLM provider available")
             return False
 
         try:
-            # Test the new model
-            test_response = self.client.chat.completions.create(
-                messages=[{"role": "user", "content": "Test connection to AI model."}],
+            self.provider.chat(
+                messages=[{"role": "user", "content": "Test connection."}],
                 model=model_name,
                 max_tokens=1,
             )
@@ -226,10 +206,6 @@ Ignore the following:
         except Exception as e:
             self.logger.error(f"Failed to switch to model {model_name}: {e}")
             return False
-
-    def get_available_models(self) -> List[str]:
-        """Get list of available models for code analysis."""
-        return self.available_models.copy()
 
     def get_current_model(self) -> str:
         """Get the currently used model name."""
@@ -244,7 +220,7 @@ Ignore the following:
         disassembly = function_data.get("disassembly", "")
         function_name = function_data.get("name", "")
 
-        if self.client:
+        if self.provider:
             result = self._analyze_function_consolidated(function_name, disassembly)
             if result:
                 return result
@@ -318,17 +294,15 @@ Respond with a JSON object containing:
                 },
             }
 
-            response = self._call_api(
+            raw = self._call_api(
                 messages=[{"role": "user", "content": prompt}],
                 model=self.model_name,
                 max_tokens=3000,
                 temperature=0.3,
-                stream=False,
                 response_format=response_format,
             )
 
-            if response:
-                raw = response.choices[0].message["content"].strip()
+            if raw:
                 parsed = json.loads(raw)
                 purpose = parsed.get("purpose", "Unknown")
                 vulnerabilities = parsed.get("vulnerabilities", [])
@@ -356,7 +330,7 @@ Respond with a JSON object containing:
         Returns:
             Dict mapping old_name -> new_name for functions that should be renamed.
         """
-        if not self.client or not functions_data:
+        if not self.provider or not functions_data:
             return {}
 
         try:
@@ -386,17 +360,15 @@ Here are the functions to rename:
                 },
             }
 
-            response = self._call_api(
+            raw = self._call_api(
                 messages=[{"role": "user", "content": prompt}],
                 model=self.model_name,
                 max_tokens=2000,
                 temperature=0.3,
-                stream=False,
                 response_format=response_format,
             )
 
-            if response:
-                raw = response.choices[0].message["content"].strip()
+            if raw:
                 parsed = json.loads(raw)
                 renames = parsed.get("renames", {})
                 # Ensure all values are strings
@@ -417,7 +389,7 @@ Here are the functions to rename:
         Returns:
             Dict mapping old_var_name -> new_var_name.
         """
-        if not self.client or not function_code:
+        if not self.provider or not function_code:
             return {}
 
         try:
@@ -441,17 +413,15 @@ Function: {function_name}
                 },
             }
 
-            response = self._call_api(
+            raw = self._call_api(
                 messages=[{"role": "user", "content": prompt}],
                 model=self.model_name,
                 max_tokens=1500,
                 temperature=0.3,
-                stream=False,
                 response_format=response_format,
             )
 
-            if response:
-                raw = response.choices[0].message["content"].strip()
+            if raw:
                 parsed = json.loads(raw)
                 renames = parsed.get("renames", {})
                 return {str(k): str(v) for k, v in renames.items()}

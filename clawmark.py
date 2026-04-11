@@ -11,6 +11,7 @@ import json
 from database import BinaryDatabase
 from radare_analyzer import RadareAnalyzer
 from ai_analyzer import AIAnalyzer
+from llm_provider import create_provider
 from reconstructor import Reconstructor
 from dotenv import load_dotenv
 
@@ -23,17 +24,30 @@ class ClawMarkAnalyzer:
     ):
         self.db = BinaryDatabase(db_path)
         self.radare = RadareAnalyzer()
-        # if hf_token is None, it will be fetched from environment variable
-        if hf_token is None:
-            hf_token = os.getenv("HUGGINGFACE_TOKEN")
-            if not hf_token:
-                raise ValueError(
-                    "Hugging Face token is required. Set it using the HUGGINGFACE_TOKEN environment variable."
-                )
-        self.ai_analyzer = AIAnalyzer(
-            model_name=os.getenv("AI_MODEL"), hf_token=hf_token
-        )
         self.max_function_size = int(os.getenv("MAX_FUNCTION_SIZE", "10000"))
+
+        # Build LLM provider from env config
+        provider_name = os.getenv("AI_PROVIDER", "huggingface")
+        api_key = (
+            os.getenv("AI_API_KEY")
+            or hf_token
+            or os.getenv("HUGGINGFACE_TOKEN")
+        )
+        base_url = os.getenv("AI_BASE_URL")
+        timeout = int(os.getenv("API_TIMEOUT", "30"))
+
+        if not api_key and provider_name in ("huggingface", "openai", "anthropic"):
+            raise ValueError(
+                "An API key is required. Set AI_API_KEY (or HUGGINGFACE_TOKEN "
+                "for the huggingface provider) in your .env file."
+            )
+
+        provider = create_provider(
+            provider_name, api_key=api_key, base_url=base_url, timeout=timeout
+        )
+        self.ai_analyzer = AIAnalyzer(
+            model_name=os.getenv("AI_MODEL"), provider=provider
+        )
 
         # Setup logging
         self.setup_logging()
