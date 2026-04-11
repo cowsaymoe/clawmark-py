@@ -204,36 +204,99 @@ class AIAnalyzer:
         return self.model_name
 
     def analyze_function(self, function_data: Dict) -> Dict:
-        """Analyze a function for purpose and vulnerabilities."""
+        """Analyze a function for purpose and vulnerabilities.
+
+        Makes a single consolidated API call when the client is available,
+        falling back to pattern-based detection otherwise.
+        """
+        disassembly = function_data.get('disassembly', '')
+        function_name = function_data.get('name', '')
+
+        if self.client:
+            result = self._analyze_function_consolidated(function_name, disassembly)
+            if result:
+                return result
+
+        # Fallback to pattern-based analysis
+        purpose = self._identify_function_purpose(function_name, disassembly)
+        vulnerabilities = self._detect_vulnerabilities(disassembly, function_name)
+        return {
+            'purpose': purpose,
+            'vulnerabilities': vulnerabilities,
+            'ai_analysis': '',
+            'confidence': self._calculate_confidence(purpose, vulnerabilities, '')
+        }
+
+    def _analyze_function_consolidated(self, function_name: str, disassembly: str) -> Optional[Dict]:
+        """Single API call that returns purpose, vulnerabilities, and analysis."""
         try:
-            disassembly = function_data.get('disassembly', '')
-            function_name = function_data.get('name', '')
-            
-            # Analyze function purpose
-            purpose = self._identify_function_purpose_ai(function_name, disassembly)
-            
-            # Analyze for vulnerabilities
-            vulnerabilities = self._detect_vulnerabilities_ai(disassembly, function_name)
-              # Generate AI analysis if client is available
-            ai_analysis = ""
-            if self.client:
-                ai_analysis = self._generate_ai_analysis(function_name, disassembly)
-            
-            return {
-                'purpose': purpose,
-                'vulnerabilities': vulnerabilities,
-                'ai_analysis': ai_analysis,
-                'confidence': self._calculate_confidence(purpose, vulnerabilities, ai_analysis)
+            max_disasm_length = 2000
+            truncated_disasm = disassembly[:max_disasm_length]
+            if len(disassembly) > max_disasm_length:
+                truncated_disasm += "... [truncated]"
+
+            prompt = f"""{classification_prompt}
+
+Function: {function_name}
+Assembly code:
+{truncated_disasm}
+
+Respond with a JSON object containing:
+1. "purpose": a one-line description of what this function does
+2. "vulnerabilities": an array of objects, each with "type" (string), "severity" (integer 0-10), "description" (string), "confidence" (float 0.0-1.0)
+3. "ai_analysis": a detailed security analysis as a string"""
+
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "type": "object",
+                    "properties": {
+                        "purpose": {"type": "string"},
+                        "vulnerabilities": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "type": {"type": "string"},
+                                    "severity": {"type": "integer", "minimum": 0, "maximum": 10},
+                                    "description": {"type": "string"},
+                                    "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0}
+                                },
+                                "required": ["type", "severity", "description", "confidence"]
+                            }
+                        },
+                        "ai_analysis": {"type": "string"}
+                    },
+                    "required": ["purpose", "vulnerabilities", "ai_analysis"]
+                }
             }
-            
+
+            response = self._call_api(
+                messages=[{"role": "user", "content": prompt}],
+                model=self.model_name,
+                max_tokens=3000,
+                temperature=0.3,
+                stream=False,
+                response_format=response_format
+            )
+
+            if response:
+                raw = response.choices[0].message['content'].strip()
+                parsed = json.loads(raw)
+                purpose = parsed.get('purpose', 'Unknown')
+                vulnerabilities = parsed.get('vulnerabilities', [])
+                ai_analysis = parsed.get('ai_analysis', '')
+                return {
+                    'purpose': purpose,
+                    'vulnerabilities': vulnerabilities,
+                    'ai_analysis': ai_analysis,
+                    'confidence': self._calculate_confidence(purpose, vulnerabilities, ai_analysis)
+                }
+
         except Exception as e:
-            self.logger.error(f"Failed to analyze function: {e}")
-            return {
-                'purpose': 'Unknown',
-                'vulnerabilities': [],
-                'ai_analysis': f"Analysis failed: {str(e)}",
-                'confidence': 0.0
-            }
+            self.logger.error(f"Consolidated AI analysis failed: {e}")
+
+        return None
         
     def _identify_function_purpose_ai(self, function_name: str, disassembly: str) -> str:
         """Identify the purpose of a function using AI analysis."""
