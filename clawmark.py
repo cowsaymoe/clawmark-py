@@ -109,11 +109,11 @@ class ClawMarkAnalyzer:
             main_function = self.get_main_function(main_function_addr, functions)
             
             print(f"{Fore.YELLOW}🔍 Main Function: {main_function.get('name', 'Unknown') if main_function else 'Not found'}{Style.RESET_ALL}")
-            if main_function.get('name', None):
-                self.db.update_main_function(binary_id, main_function.get('name', None))
+            if main_function and main_function.get('name'):
+                self.db.update_main_function(binary_id, main_function['name'])
             print(f"{Fore.YELLOW}🔍 Entry Point Function: {entry_point.get('name', 'Unknown') if entry_point else 'Not found'}{Style.RESET_ALL}")
-            if entry_point.get('name', None):
-                self.db.update_entry_point(binary_id, entry_point.get('name', None))
+            if entry_point and entry_point.get('name'):
+                self.db.update_entry_point(binary_id, entry_point['name'])
 
                 
             # Analyze each function
