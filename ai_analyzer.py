@@ -5,6 +5,7 @@ import requests
 from typing import Dict, List, Optional, Tuple
 import logging
 from huggingface_hub import InferenceClient
+from pydantic import BaseModel
 
 identification_prompt = """Check the provided decompiled code for vulnerabilities. If you identify any, respond with a single 'YES'. If no vulnerabilities, respond with 'NO'. Do NOT include any other information."""
 classification_prompt = """You are a security analyst specializing in decompiled C and C++ code analysis. Your task is to thoroughly examine code for common and subtle security vulnerabilities. Follow these guidelines to detect potential issues:
@@ -134,12 +135,11 @@ class AIAnalyzer:
             self.logger.info(f"Successfully connected to model: {self.model_name}")
         except Exception as e:
             self.logger.warning(f"Failed to connect to {self.model_name}: {e}")
-            raise e
             # Try fallback models
             for fallback_model in self.available_models:
                 if fallback_model != self.model_name:
                     try:
-                        test_response = self.client.chat.completions.create(
+                        self.client.chat.completions.create(
                             messages=[
                                 {"role": "user", "content": "Test connection to AI model."}
                             ],
@@ -149,7 +149,7 @@ class AIAnalyzer:
                         self.model_name = fallback_model
                         self.logger.info(f"Using fallback model: {fallback_model}")
                         return
-                    except:
+                    except Exception:
                         continue
             self.logger.error("No available models found. AI analysis will be disabled.")
             self.client = None
@@ -194,7 +194,7 @@ class AIAnalyzer:
             purpose = self._identify_function_purpose_ai(function_name, disassembly)
             
             # Analyze for vulnerabilities
-            vulnerabilities = self._detect_vulnerabilities(disassembly, function_name)
+            vulnerabilities = self._detect_vulnerabilities_ai(disassembly, function_name)
               # Generate AI analysis if client is available
             ai_analysis = ""
             if self.client:
@@ -244,8 +244,12 @@ Provide a concise analysis focusing on purpose and functionality:"""
                 ],
                 model=self.model_name,
                 #max_tokens=200,
+                max_tokens=2000,
                 temperature=0.3,
-                stream=False
+                stream=False,
+                response_format={
+                    "type": "text",
+                }
             )
             
             if response:
@@ -316,6 +320,96 @@ Provide a concise analysis focusing on purpose and functionality:"""
             return 'Arithmetic/calculation function'
         
         return 'General purpose function'
+    
+    def _detect_vulnerabilities_ai(self, disassembly: str, function_name: str) -> List[Dict]:
+        """Detect potential security vulnerabilities."""
+        vulnerabilities = []
+        
+        if not self.client:
+            return "AI analysis not available"
+        
+        try:
+            # Truncate disassembly to fit model context
+            max_disasm_length = 2000  # Keep reasonable length for inference API
+            truncated_disasm = disassembly[:max_disasm_length]
+            if len(disassembly) > max_disasm_length:
+                truncated_disasm += "... [truncated]"
+            
+            # Create a focused prompt for code analysis
+            prompt = f"""You are a security expert analyzing assembly code. Analyze this function for purpose and functionality. Give a concise description of its purpose.
+
+Function: {function_name}
+Assembly code:
+{truncated_disasm}
+
+Provide a list of possible CWE vulnerabilities and a brief description:"""
+            
+
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "type": "object",
+                    "properties": {
+                        "risk": {
+                            "type": "integer",
+                            "description": "Risk level of the function (1-5)",
+                            "minimum": 1,
+                            "maximum": 5
+                        },
+                        "vulnerabilities": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "type": {"type": "string", "description": "Type of vulnerability"},
+                                    "severity": {
+                                        "type": "integer",
+                                        "description": "Severity level of the vulnerability (0-10)",
+                                        "minimum": 0,
+                                        "maximum": 10
+                                    },
+                                    "description": {"type": "string", "description": "Description of the vulnerability"},
+                                    "confidence": {
+                                        "type": "number",
+                                        "description": "Confidence level of the vulnerability detection (0.0-1.0)",
+                                        "minimum": 0.0,
+                                        "maximum": 1.0
+                                    }
+                                },
+                                "required": ["type", "severity", "description", "confidence"]
+                            }
+                        }
+                    },
+                    "required": ["risk", "vulnerabilities"]
+                }
+            }
+            
+            # Use Hugging Face inference API
+            response = self.client.chat.completions.create(
+                messages=[
+                    {"role": "user", "content": prompt}
+                ],
+                model=self.model_name,
+                #max_tokens=200,
+                max_tokens=2000,
+                temperature=0.3,
+                stream=False,
+                response_format=response_format
+            )
+            
+            if response:
+                messages = response.choices
+                # combine all the responses if there are multiple
+                analysis = "\n".join([msg.message['content'].strip() for msg in messages])
+                print(f"AI Vulns: {analysis}")
+
+                return analysis if analysis else self._identify_function_purpose(function_name, disassembly)
+            
+        except Exception as e:
+            self.logger.error(f"AI analysis failed: {e}")
+            return f"AI analysis failed: {str(e)}"
+        
+        return self._detect_vulnerabilities(disassembly, function_name)
     
     def _detect_vulnerabilities(self, disassembly: str, function_name: str) -> List[Dict]:
         """Detect potential security vulnerabilities."""
@@ -408,9 +502,12 @@ Provide a concise analysis focusing on security implications:"""
                     {"role": "user", "content": prompt}
                 ],
                 model=self.model_name,
-                #max_tokens=200,
+                max_tokens=2000,
                 temperature=0.3,
-                stream=False
+                stream=False,
+                response_format={
+                    "type": "text",
+                }
             )
             
             if response:
