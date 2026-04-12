@@ -202,7 +202,11 @@ class AnthropicProvider(LLMProvider):
 
 
 class OllamaProvider(LLMProvider):
-    """Local Ollama instance (OpenAI-compatible API)."""
+    """Local Ollama instance (OpenAI-compatible API).
+
+    Uses streaming by default so that slow local models don't hit the
+    read-timeout while generating long responses.
+    """
 
     def __init__(self, base_url: str = "http://localhost:11434/v1", timeout: int = 120):
         try:
@@ -226,17 +230,28 @@ class OllamaProvider(LLMProvider):
             model=model,
             max_tokens=max_tokens,
             temperature=temperature,
+            stream=True,
         )
         # Ollama supports {"type": "json_object"} for JSON mode
         if response_format:
             kwargs["response_format"] = {"type": "json_object"}
 
-        response = self.client.chat.completions.create(**kwargs)
-        return response.choices[0].message.content.strip()
+        # Stream the response so the timeout applies per-chunk, not to the
+        # entire generation.  This prevents read-timeouts on slow local models.
+        stream = self.client.chat.completions.create(**kwargs)
+        chunks = []
+        for chunk in stream:
+            delta = chunk.choices[0].delta
+            if delta.content:
+                chunks.append(delta.content)
+        return "".join(chunks).strip()
 
 
 class OpenAICompatibleProvider(LLMProvider):
-    """Any OpenAI-compatible endpoint (vLLM, LM Studio, Together AI, etc.)."""
+    """Any OpenAI-compatible endpoint (vLLM, LM Studio, Together AI, etc.).
+
+    Uses streaming by default (same rationale as OllamaProvider).
+    """
 
     def __init__(self, api_key: str, base_url: str, timeout: int = 30):
         try:
@@ -256,13 +271,19 @@ class OpenAICompatibleProvider(LLMProvider):
             model=model,
             max_tokens=max_tokens,
             temperature=temperature,
+            stream=True,
         )
         # Try json_object mode -- most compatible option
         if response_format:
             kwargs["response_format"] = {"type": "json_object"}
 
-        response = self.client.chat.completions.create(**kwargs)
-        return response.choices[0].message.content.strip()
+        stream = self.client.chat.completions.create(**kwargs)
+        chunks = []
+        for chunk in stream:
+            delta = chunk.choices[0].delta
+            if delta.content:
+                chunks.append(delta.content)
+        return "".join(chunks).strip()
 
 
 def create_provider(

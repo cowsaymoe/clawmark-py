@@ -269,24 +269,106 @@ class RenameMap:
 
 
 def clean_decompiler_output(code: str) -> str:
-    """Clean up radare2 decompiler artifacts to produce cleaner C code."""
+    """Clean up radare2 / Ghidra decompiler artifacts to produce cleaner C code.
+
+    The goal is output that reads as close to hand-written C as possible so
+    that SAST scanners and human reviewers can work with it directly.
+    """
     lines = code.split("\n")
-    cleaned = []
+    cleaned: List[str] = []
     for line in lines:
-        # Remove radare2 address annotations like "0x00401234  "
-        line = re.sub(r"^\s*0x[0-9a-fA-F]+\s*", "", line)
-        # Strip sym.imp. prefixes -> bare function names
+        # ── Drop pure-noise lines ──────────────────────────────────────
+        stripped = line.strip()
+
+        # Remove radare2 section annotations ("// [06] -r-x section size …")
+        if re.match(r"^//\s*\[\d+\]", stripped):
+            continue
+        # Remove Ghidra/r2 WARNING comments that leak decompiler internals
+        if stripped.startswith("// WARNING:"):
+            continue
+
+        # ── Symbol prefix cleanup ──────────────────────────────────────
+        # sym.imp.printf  →  printf
         line = re.sub(r"\bsym\.imp\.(\w+)", r"\1", line)
-        # Strip sym. prefixes for internal symbols
+        # sym._init  →  _init
         line = re.sub(r"\bsym\.(\w+)", r"\1", line)
-        # Strip obj. prefixes for data objects
+        # loc.imp.__register_frame_info → __register_frame_info
+        line = re.sub(r"\bloc\.imp\.(\w+)", r"\1", line)
+        line = re.sub(r"\bloc\.(\w+)", r"\1", line)
+        # reloc. prefixes
+        line = re.sub(r"\breloc\.(\w+)", r"\1", line)
+        # obj. prefixes for data objects
         line = re.sub(r"\bobj\.(\w+)", r"\1", line)
-        # Strip str. prefixes for string references
-        line = re.sub(r"\bstr\.(\w+)", r'"\1"', line)
-        # Remove radare2 inline comments that aren't C-style
+        # str. prefixes → C string literals (handle dots/underscores in name)
+        line = re.sub(r"\bstr\.([\w.]+)", _str_ref_to_literal, line)
+
+        # ── Address / hex annotations ──────────────────────────────────
+        # Leading address annotations "0x00401234  code…"
+        line = re.sub(r"^\s*0x[0-9a-fA-F]+\s+", "", line)
+        # Trailing r2 address comments  ";  0x401234"
         line = re.sub(r"\s*;\s*0x[0-9a-fA-F]+\s*$", "", line)
+
+        # ── Minor cosmetic fixes ───────────────────────────────────────
+        # Collapse " + -" into " - " (artifact of negative offsets)
+        line = line.replace(" + -", " - ")
+
         cleaned.append(line)
+
     return "\n".join(cleaned)
+
+
+def _str_ref_to_literal(m: re.Match) -> str:
+    """Convert a ``str.XXX`` reference into a C string literal.
+
+    Radare2 encodes special characters in string flag names:
+    dots → ``.``, underscores → ``_``, etc.  This reverses the most
+    common encodings to produce a readable literal.
+    """
+    raw = m.group(1)
+    # Radare2 replaces spaces with underscores and dots with dots
+    readable = raw.replace("_", " ").replace(".", " ")
+    # Escape for C
+    readable = readable.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{readable}"'
+
+
+def _topo_sort_functions(
+    func_names: List[str], call_graph: Dict[str, List[str]]
+) -> List[str]:
+    """Topological sort so callees are defined before callers within a file.
+
+    Falls back to the original order for any cycle.
+    """
+    name_set = set(func_names)
+    # Build in-file adjacency: caller → callees that are in the same file
+    adj: Dict[str, List[str]] = {n: [] for n in func_names}
+    in_degree: Dict[str, int] = {n: 0 for n in func_names}
+
+    for caller in func_names:
+        for callee in call_graph.get(caller, []):
+            if callee in name_set and callee != caller:
+                adj[caller].append(callee)
+                in_degree[callee] = in_degree.get(callee, 0) + 1
+
+    # Kahn's algorithm — we want callees (in_degree == 0) first
+    queue = [n for n in func_names if in_degree.get(n, 0) == 0]
+    ordered: List[str] = []
+    while queue:
+        node = queue.pop(0)
+        ordered.append(node)
+        for callee in adj.get(node, []):
+            in_degree[callee] -= 1
+            if in_degree[callee] == 0:
+                queue.append(callee)
+
+    # If there's a cycle, append anything we missed in original order
+    if len(ordered) < len(func_names):
+        remaining = [n for n in func_names if n not in set(ordered)]
+        ordered.extend(remaining)
+
+    # Reverse: we want callees printed first (leaves first)
+    ordered.reverse()
+    return ordered
 
 
 class ProjectWriter:
@@ -399,16 +481,44 @@ class ProjectWriter:
         rename_map: RenameMap,
         imports: List[Dict],
         single_file: bool = False,
+        strings: List[Dict] = None,
+        data_objects: List[Dict] = None,
+        detected_types: List[str] = None,
+        exports: List[Dict] = None,
+        signatures: Dict[str, str] = None,
+        call_graph: Dict[str, List[str]] = None,
     ):
         """Write the full project structure to disk."""
         os.makedirs(self.output_dir, exist_ok=True)
 
-        if single_file:
-            self._write_single_file(decompiled, rename_map, imports)
-        else:
-            self._write_multi_file(groups, decompiled, rename_map, imports)
+        common = dict(
+            strings=strings,
+            data_objects=data_objects,
+            detected_types=detected_types,
+            exports=exports,
+            signatures=signatures,
+            call_graph=call_graph,
+        )
 
-        self._write_makefile(groups if not single_file else {"reconstructed.c": []})
+        if single_file:
+            self._write_single_file(
+                decompiled,
+                rename_map,
+                imports,
+                **common,
+            )
+        else:
+            self._write_multi_file(
+                groups,
+                decompiled,
+                rename_map,
+                imports,
+                **common,
+            )
+
+        has_globals = bool(strings or data_objects)
+        effective_groups = groups if not single_file else {"reconstructed.c": []}
+        self._write_build_files(effective_groups, has_globals=has_globals)
         self.logger.info(f"Project written to {self.output_dir}")
 
     def _write_single_file(
@@ -416,13 +526,32 @@ class ProjectWriter:
         decompiled: Dict[str, Dict],
         rename_map: RenameMap,
         imports: List[Dict],
+        strings: List[Dict] = None,
+        data_objects: List[Dict] = None,
+        detected_types: List[str] = None,
+        exports: List[Dict] = None,
+        signatures: Dict[str, str] = None,
+        call_graph: Dict[str, List[str]] = None,
     ):
         """Write all functions into a single .c and .h file."""
         header_path = os.path.join(self.output_dir, "reconstructed.h")
         source_path = os.path.join(self.output_dir, "reconstructed.c")
 
-        header_content = self._generate_header(decompiled, rename_map, imports)
+        # Header combines types + function prototypes
+        types_content = self._generate_types_header(
+            imports,
+            detected_types=detected_types,
+            exports=exports,
+        )
+        header_content = self._generate_header(
+            decompiled,
+            rename_map,
+            imports,
+            signatures=signatures,
+        )
         with open(header_path, "w", encoding="utf-8") as f:
+            f.write(types_content)
+            f.write("\n")
             f.write(header_content)
 
         source_lines = [
@@ -432,7 +561,16 @@ class ProjectWriter:
             '#include "reconstructed.h"',
             "",
         ]
-        for func_name, data in decompiled.items():
+
+        # String constants
+        source_lines.extend(self._generate_string_constants(strings))
+        # Data objects / tables
+        source_lines.extend(self._generate_data_objects(data_objects))
+
+        # Functions in topological order
+        ordered = _topo_sort_functions(list(decompiled.keys()), call_graph or {})
+        for func_name in ordered:
+            data = decompiled.get(func_name, {})
             code = data.get("renamed_code", data.get("code", ""))
             original_addr = data.get("address", "unknown")
             source_lines.append(f"/* Original: {func_name} @ {original_addr} */")
@@ -448,6 +586,12 @@ class ProjectWriter:
         decompiled: Dict[str, Dict],
         rename_map: RenameMap,
         imports: List[Dict],
+        strings: List[Dict] = None,
+        data_objects: List[Dict] = None,
+        detected_types: List[str] = None,
+        exports: List[Dict] = None,
+        signatures: Dict[str, str] = None,
+        call_graph: Dict[str, List[str]] = None,
     ):
         """Write grouped .c files and header files."""
         include_dir = os.path.join(self.output_dir, "include")
@@ -455,26 +599,66 @@ class ProjectWriter:
         os.makedirs(include_dir, exist_ok=True)
         os.makedirs(src_dir, exist_ok=True)
 
-        # Write types.h and functions.h
-        header_content = self._generate_header(decompiled, rename_map, imports)
-        with open(os.path.join(include_dir, "functions.h"), "w", encoding="utf-8") as f:
-            f.write(header_content)
-
-        types_content = self._generate_types_header(imports)
+        # Write types.h (includes, type aliases, structs, import externs)
+        types_content = self._generate_types_header(
+            imports,
+            detected_types=detected_types,
+            exports=exports,
+        )
         with open(os.path.join(include_dir, "types.h"), "w", encoding="utf-8") as f:
             f.write(types_content)
 
+        # Write functions.h (forward declarations for all decompiled functions)
+        header_content = self._generate_header(
+            decompiled,
+            rename_map,
+            imports,
+            signatures=signatures,
+        )
+        with open(os.path.join(include_dir, "functions.h"), "w", encoding="utf-8") as f:
+            f.write(header_content)
+
+        # Write globals.h + globals.c (string constants and data objects)
+        has_globals = strings or data_objects
+        if has_globals:
+            globals_h = self._generate_globals_header(strings, data_objects)
+            with open(
+                os.path.join(include_dir, "globals.h"), "w", encoding="utf-8"
+            ) as f:
+                f.write(globals_h)
+
+            globals_lines = [
+                f"/* Reconstructed from: {self.binary_info.get('file_name', 'unknown')} */",
+                "/* Global string constants and data objects */",
+                "",
+                '#include "../include/types.h"',
+                '#include "../include/globals.h"',
+                "",
+            ]
+            globals_lines.extend(self._generate_string_constants(strings))
+            globals_lines.extend(self._generate_data_objects(data_objects))
+
+            with open(os.path.join(src_dir, "globals.c"), "w", encoding="utf-8") as f:
+                f.write("\n".join(globals_lines))
+
         # Write each source file
         for filename, func_names in groups.items():
+            # Topological-sort functions within the file so callees come
+            # before callers, reducing the need for forward declarations.
+            ordered = _topo_sort_functions(func_names, call_graph or {})
+
             source_lines = [
                 f"/* Reconstructed from: {self.binary_info.get('file_name', 'unknown')} */",
                 f"/* Architecture: {self.binary_info.get('architecture', 'unknown')} */",
                 "",
                 '#include "../include/types.h"',
                 '#include "../include/functions.h"',
-                "",
             ]
-            for func_name in func_names:
+            if has_globals:
+                source_lines.append('#include "../include/globals.h"')
+            source_lines.append("")
+
+            for func_name in ordered:
                 data = decompiled.get(func_name, {})
                 code = data.get("renamed_code", data.get("code", ""))
                 original_addr = data.get("address", "unknown")
@@ -490,8 +674,10 @@ class ProjectWriter:
         decompiled: Dict[str, Dict],
         rename_map: RenameMap,
         imports: List[Dict],
+        signatures: Dict[str, str] = None,
     ) -> str:
         """Generate a header file with function prototypes."""
+        signatures = signatures or {}
         guard = re.sub(
             r"[^A-Z0-9]", "_", self.binary_info.get("file_name", "BINARY").upper()
         )
@@ -511,20 +697,47 @@ class ProjectWriter:
             data = decompiled[func_name]
             renamed = rename_map.function_renames.get(func_name, func_name)
             address = data.get("address", "unknown")
-            lines.append(f"/* {address} */ void {renamed}(void);")
+
+            # Prefer radare2-recovered signature, fall back to code parsing
+            r2_sig = signatures.get(func_name, "")
+            if r2_sig:
+                proto = self._apply_rename_to_signature(r2_sig, renamed)
+            else:
+                proto = self._extract_prototype(
+                    data.get("renamed_code", data.get("code", "")), renamed
+                )
+            lines.append(f"/* {address} */ {proto};")
 
         lines.extend(["", f"#endif /* {guard} */", ""])
         return "\n".join(lines)
 
-    def _generate_types_header(self, imports: List[Dict]) -> str:
-        """Generate types.h with standard includes based on detected imports."""
+    @staticmethod
+    def _apply_rename_to_signature(sig: str, display_name: str) -> str:
+        """Replace the function name inside a radare2 signature with the renamed version."""
+        # Signature looks like "int fcn.00001234(int arg1, char *arg2)"
+        m = re.match(r"^([\w][\w\s\*]*?)\s+\w[\w.]*\s*(\(.*\))$", sig)
+        if m:
+            return f"{m.group(1).strip()} {display_name}{m.group(2)}"
+        return f"void {display_name}(void)"
+
+    def _generate_types_header(
+        self,
+        imports: List[Dict],
+        detected_types: List[str] = None,
+        exports: List[Dict] = None,
+    ) -> str:
+        """Generate types.h with standard includes, type aliases, detected structs,
+        and extern declarations for imported library functions."""
+        detected_types = detected_types or []
+        exports = exports or []
+
         lines = [
             "#ifndef TYPES_H",
             "#define TYPES_H",
             "",
         ]
 
-        # Determine which headers are needed from imports
+        # ── Standard library includes ──────────────────────────────────
         needed_headers: Set[str] = set()
         for imp in imports:
             bare_name = RenameMap._strip_import_prefix(imp.get("name", ""))
@@ -533,59 +746,387 @@ class ProjectWriter:
                 needed_headers.add(header)
 
         # Always include these basics
-        needed_headers.update({"stdint.h", "stddef.h"})
+        needed_headers.update({"stdint.h", "stddef.h", "stdbool.h"})
 
         for header in sorted(needed_headers):
             lines.append(f"#include <{header}>")
 
+        # ── Decompiler type aliases ────────────────────────────────────
         lines.extend(
             [
                 "",
                 "/* Common type aliases used by decompilers */",
-                "typedef unsigned char  uint8;",
-                "typedef unsigned short uint16;",
-                "typedef unsigned int   uint32;",
+                "typedef unsigned char      uint8;",
+                "typedef unsigned short     uint16;",
+                "typedef unsigned int       uint32;",
                 "typedef unsigned long long uint64;",
-                "typedef signed char    int8;",
-                "typedef short          int16;",
-                "typedef int            int32;",
-                "typedef long long      int64;",
-                "",
-                "#endif /* TYPES_H */",
+                "typedef signed char        int8;",
+                "typedef short              int16;",
+                "typedef int                int32;",
+                "typedef long long          int64;",
+                "typedef unsigned char      uchar;",
+                "typedef unsigned int       uint;",
+                "typedef unsigned long      ulong;",
+                "typedef int                bool_t;",
+                "typedef void*              pointer;",
+                "typedef void               code;       /* Ghidra function-pointer target */",
+                "typedef unsigned char      byte;",
+                "typedef unsigned char      undefined;",
+                "typedef unsigned short     undefined2;",
+                "typedef unsigned int       undefined4;",
+                "typedef unsigned long long undefined8;",
                 "",
             ]
         )
+
+        # ── Struct / enum / typedef from radare2 type recovery ─────────
+        if detected_types:
+            lines.append("/* Types recovered from binary analysis */")
+            lines.append("")
+            for typedef in detected_types:
+                # Skip built-in / trivial types already covered above
+                if any(
+                    typedef.strip().startswith(k)
+                    for k in ("typedef int ", "typedef char ", "typedef unsigned ")
+                ):
+                    continue
+                lines.append(typedef)
+                if not typedef.endswith(";"):
+                    lines.append(";")
+                lines.append("")
+
+        # ── Extern declarations for imported functions ─────────────────
+        import_names_seen: Set[str] = set()
+        import_decls = []
+        for imp in imports:
+            bare = RenameMap._strip_import_prefix(imp.get("name", ""))
+            if bare in import_names_seen or not bare:
+                continue
+            import_names_seen.add(bare)
+            import_decls.append(f"extern void {bare}();")
+
+        if import_decls:
+            lines.append("/* Imported library functions */")
+            for decl in sorted(import_decls):
+                lines.append(decl)
+            lines.append("")
+
+        # ── Export markers (shared library public API) ─────────────────
+        if exports:
+            export_names = {e.get("name", "") for e in exports if e.get("name")}
+            if export_names:
+                lines.append("/* Exported symbols (public API) */")
+                lines.append("#ifndef EXPORT")
+                lines.append('#define EXPORT __attribute__((visibility("default")))')
+                lines.append("#endif")
+                lines.append("")
+
+        lines.extend(["#endif /* TYPES_H */", ""])
         return "\n".join(lines)
 
-    def _write_makefile(self, groups: Dict[str, List[str]]):
-        """Write a stub Makefile for SAST tool discovery."""
+    def _generate_globals_header(
+        self,
+        strings: List[Dict] = None,
+        data_objects: List[Dict] = None,
+    ) -> str:
+        """Generate globals.h with extern declarations for string constants
+        and data objects so other source files can reference them."""
         lines = [
-            "# Auto-generated Makefile for SAST scanner compatibility",
-            f"# Reconstructed from: {self.binary_info.get('file_name', 'unknown')}",
+            "#ifndef GLOBALS_H",
+            "#define GLOBALS_H",
             "",
-            "CC = gcc",
-            "CFLAGS = -Wall -Wextra",
+            '#include "types.h"',
             "",
         ]
 
-        source_files = " ".join(
-            f"src/{f}" if "/" not in f else f for f in groups.keys()
+        # Extern declarations for string constants
+        if strings:
+            seen_names: Set[str] = set()
+            for i, s in enumerate(strings):
+                value = s.get("string", "")
+                if not value or len(value) < 2:
+                    continue
+                safe_name = self._make_string_varname(value, i, seen_names)
+                lines.append(f"extern const char {safe_name}[];")
+            lines.append("")
+
+        # Extern declarations for data objects
+        if data_objects:
+            for obj in data_objects:
+                name = obj.get("name", "")
+                size = obj.get("size", 0)
+                c_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+                if c_name and c_name[0].isdigit():
+                    c_name = f"data_{c_name}"
+                if not c_name or size <= 0:
+                    continue
+                lines.append(f"extern const uint8_t {c_name}[];")
+            lines.append("")
+
+        lines.extend(["#endif /* GLOBALS_H */", ""])
+        return "\n".join(lines)
+
+    @staticmethod
+    def _extract_prototype(code: str, display_name: str) -> str:
+        """Try to extract a function prototype from decompiled code.
+
+        Looks for the first line matching `return_type name(params)` before
+        the opening brace.  Falls back to `void display_name(void)`.
+        """
+        # Match patterns like: int32_t func_name(int param1, char *param2)
+        # or: void func_name(void)
+        proto_re = re.compile(
+            r"^[ \t]*([\w][\w\s\*]*?)\s+"  # return type
+            r"(\w+)"  # function name
+            r"\s*(\([^)]*\))",  # parameter list
+            re.MULTILINE,
         )
-        lines.extend(
+        for m in proto_re.finditer(code):
+            ret_type = m.group(1).strip()
+            params = m.group(3).strip()
+            # Skip if this matched a function call inside the body
+            # (heuristic: return type should be a type keyword or contain *)
+            if ret_type and not ret_type.startswith("//"):
+                return f"{ret_type} {display_name}{params}"
+        return f"void {display_name}(void)"
+
+    @staticmethod
+    def _make_string_varname(value: str, index: int, seen: Set[str]) -> str:
+        """Build a unique, readable C variable name from a string's content."""
+        # For URLs, use just the path component for a readable name
+        text = value
+        if "://" in text:
+            # "http://linksys.com/jnap/diagnostics/GetPingStatus" → "GetPingStatus"
+            path = text.rsplit("/", 1)[-1]
+            if path:
+                text = path
+
+        # Sanitise to valid C identifier — keep up to 60 chars for readability
+        safe = re.sub(r"[^a-zA-Z0-9]", "_", text[:60]).strip("_")
+        if not safe or safe[0].isdigit():
+            safe = f"s_{safe}"
+        safe = f"str_{safe}"
+
+        # Deduplicate
+        if safe in seen:
+            safe = f"{safe}_{index}"
+        seen.add(safe)
+        return safe
+
+    @staticmethod
+    def _generate_string_constants(strings: List[Dict] = None) -> List[str]:
+        """Generate C string constant declarations from binary strings."""
+        if not strings:
+            return []
+
+        lines = [
+            "/* ===== String Constants ===== */",
+            "/* Extracted from binary data sections */",
+            "",
+        ]
+
+        seen_names: Set[str] = set()
+        for i, s in enumerate(strings):
+            value = s.get("string", "")
+            if not value or len(value) < 2:
+                continue
+
+            addr = s.get("vaddr", s.get("paddr", 0))
+            section = s.get("section", "")
+            length = s.get("length", len(value))
+
+            safe_name = ProjectWriter._make_string_varname(value, i, seen_names)
+
+            # Escape the string value for C
+            c_escaped = (
+                value.replace("\\", "\\\\")
+                .replace('"', '\\"')
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+                .replace("\t", "\\t")
+                .replace("\0", "\\0")
+            )
+
+            lines.append(f"/* {hex(addr)} [{section}] len={length} */")
+            lines.append(f'const char {safe_name}[] = "{c_escaped}";')
+            lines.append("")
+
+        if len(lines) > 3:  # more than just the header
+            lines.append("")
+        return lines
+
+    @staticmethod
+    def _generate_data_objects(data_objects: List[Dict] = None) -> List[str]:
+        """Generate C representations of global data objects and tables."""
+        if not data_objects:
+            return []
+
+        lines = [
+            "/* ===== Data Objects / Descriptor Tables ===== */",
+            "/* Global data symbols extracted from binary */",
+            "",
+        ]
+
+        for obj in data_objects:
+            name = obj.get("name", "unknown")
+            addr = obj.get("address", "0x0")
+            size = obj.get("size", 0)
+            section = obj.get("section", "")
+            hex_bytes = obj.get("hex_bytes", "")
+
+            # Clean the symbol name for C
+            c_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+            if c_name and c_name[0].isdigit():
+                c_name = f"data_{c_name}"
+
+            lines.append(f"/* {addr} [{section}] size={size} */")
+
+            if not hex_bytes:
+                lines.append(f"uint8_t {c_name}[{size}]; /* no data read */")
+                lines.append("")
+                continue
+
+            # Convert hex string to byte array initializer
+            byte_values = []
+            clean_hex = hex_bytes.replace(" ", "").replace("\n", "")
+            for j in range(0, len(clean_hex), 2):
+                byte_hex = clean_hex[j : j + 2]
+                if len(byte_hex) == 2:
+                    byte_values.append(f"0x{byte_hex}")
+
+            if not byte_values:
+                lines.append(f"uint8_t {c_name}[{size}]; /* empty */")
+                lines.append("")
+                continue
+
+            # Format as a C byte array, 16 bytes per line
+            lines.append(f"const uint8_t {c_name}[{len(byte_values)}] = {{")
+            for k in range(0, len(byte_values), 16):
+                chunk = byte_values[k : k + 16]
+                prefix = "    "
+                suffix = "," if k + 16 < len(byte_values) else ""
+                lines.append(f"{prefix}{', '.join(chunk)}{suffix}")
+            lines.append("};")
+
+            # If the data looks like it could be a string, add a comment
+            try:
+                raw_bytes = bytes.fromhex(clean_hex)
+                if all(32 <= b < 127 or b == 0 for b in raw_bytes):
+                    printable = raw_bytes.split(b"\x00")[0].decode(
+                        "ascii", errors="replace"
+                    )
+                    if len(printable) >= 4:
+                        lines.append(f'/* Possible string: "{printable}" */')
+            except (ValueError, UnicodeDecodeError):
+                pass
+
+            lines.append("")
+
+        return lines
+
+    def _write_build_files(
+        self,
+        groups: Dict[str, List[str]],
+        has_globals: bool = False,
+    ):
+        """Write Makefile and CMakeLists.txt that look like a real C project.
+
+        The build files list every source file so SAST scanners that rely on
+        build-system discovery (CodeQL, Coverity, Semgrep) will pick them up.
+        """
+        binary_name = re.sub(
+            r"[^a-zA-Z0-9_]",
+            "_",
+            os.path.splitext(self.binary_info.get("file_name", "binary"))[0],
+        )
+
+        source_files = [f"src/{f}" for f in groups.keys()]
+        if has_globals:
+            source_files.insert(0, "src/globals.c")
+
+        # ── Makefile ───────────────────────────────────────────────────
+        file_name = self.binary_info.get("file_name", "")
+        is_shared = any(
+            file_name.endswith(ext)
+            for ext in (".so", ".dll", ".dylib")
+        ) or ".so." in file_name
+
+        mk = [
+            f"# Makefile — reconstructed from {self.binary_info.get('file_name', 'unknown')}",
+            f"# Architecture: {self.binary_info.get('architecture', 'unknown')}",
+            "",
+            "CC      ?= gcc",
+        ]
+        if is_shared:
+            mk.append("CFLAGS  ?= -Wall -Wextra -fPIC -Iinclude")
+            mk.append(f"TARGET  = {binary_name}.so")
+        else:
+            mk.append("CFLAGS  ?= -Wall -Wextra -Iinclude")
+            mk.append(f"TARGET  = {binary_name}")
+        mk.append("")
+        mk.append("SOURCES = \\")
+        for i, sf in enumerate(source_files):
+            end = " \\" if i < len(source_files) - 1 else ""
+            mk.append(f"\t{sf}{end}")
+        mk.extend(
             [
-                f"SOURCES = {source_files}",
                 "",
-                "all:",
-                "\t@echo 'This project is reconstructed from a binary and is not meant to compile.'",
-                "\t@echo 'Use a SAST scanner to analyze the source files.'",
+                "OBJECTS = $(SOURCES:.c=.o)",
+                "",
+                "all: $(TARGET)",
+                "",
+                "$(TARGET): $(OBJECTS)",
+                "\t$(CC) $(CFLAGS) -shared -o $@ $^"
+                if is_shared
+                else "\t$(CC) $(CFLAGS) -o $@ $^",
+                "",
+                "%.o: %.c",
+                "\t$(CC) $(CFLAGS) -c -o $@ $<",
+                "",
+                "clean:",
+                "\trm -f $(OBJECTS) $(TARGET)",
+                "",
+                ".PHONY: all clean",
                 "",
             ]
         )
-
         with open(
             os.path.join(self.output_dir, "Makefile"), "w", encoding="utf-8"
         ) as f:
-            f.write("\n".join(lines))
+            f.write("\n".join(mk))
+
+        # ── CMakeLists.txt ─────────────────────────────────────────────
+        file_name = self.binary_info.get("file_name", "")
+        is_shared = any(
+            file_name.endswith(ext)
+            for ext in (".so", ".dll", ".dylib")
+        ) or ".so." in file_name
+
+        cmake = [
+            "cmake_minimum_required(VERSION 3.10)",
+            f"project({binary_name} C)",
+            "",
+            "set(CMAKE_C_STANDARD 11)",
+            "",
+            "include_directories(include)",
+            "",
+        ]
+        if is_shared:
+            cmake.append("add_library(${PROJECT_NAME} SHARED")
+        else:
+            cmake.append("add_executable(${PROJECT_NAME}")
+        for sf in source_files:
+            cmake.append(f"    {sf}")
+        cmake.extend(
+            [
+                ")",
+                "",
+            ]
+        )
+        with open(
+            os.path.join(self.output_dir, "CMakeLists.txt"), "w", encoding="utf-8"
+        ) as f:
+            f.write("\n".join(cmake))
 
 
 class Reconstructor:
@@ -629,8 +1170,8 @@ class Reconstructor:
 
             print(f"{Fore.CYAN}Reconstructing: {file_path}{Style.RESET_ALL}")
 
-            # Step 1: Open binary and extract metadata
-            if not self.radare.open_binary(file_path):
+            # ── Step 1: Open binary with deep analysis ─────────────────
+            if not self.radare.open_binary(file_path, deep=True):
                 self.logger.error("Failed to open binary with radare2")
                 return False
 
@@ -642,7 +1183,7 @@ class Reconstructor:
             print(f"  Architecture: {binary_info.get('architecture', 'unknown')}")
             print(f"  Format: {binary_info.get('format', 'unknown')}")
 
-            # Step 2: Get functions and imports
+            # ── Step 2: Extract all binary metadata ────────────────────
             functions = self.radare.get_functions_list()
             if not functions:
                 print(f"{Fore.YELLOW}No functions found in binary.{Style.RESET_ALL}")
@@ -650,10 +1191,33 @@ class Reconstructor:
 
             imports = self.radare.get_imports()
             import_names = [imp.get("name", "") for imp in imports]
+            exports = self.radare.get_exports()
+            strings = self.radare.get_strings()
+            data_symbols = self.radare.get_data_symbols()
+            sections = self.radare.get_sections()
+            detected_types = self.radare.get_detected_types()
 
-            print(f"  Found {len(functions)} functions, {len(imports)} imports")
+            print(
+                f"  Found {len(functions)} functions, {len(imports)} imports, "
+                f"{len(exports)} exports"
+            )
+            print(f"  Found {len(strings)} strings, {len(data_symbols)} data symbols")
+            if detected_types:
+                print(f"  Recovered {len(detected_types)} type definitions")
 
-            # Step 3: Decompile all functions
+            # ── Step 3: Collect function signatures ────────────────────
+            print(f"{Fore.BLUE}Extracting function signatures...{Style.RESET_ALL}")
+            signatures: Dict[str, str] = {}
+            for func in functions:
+                name = func.get("name", "")
+                address = func.get("address", "")
+                sig = self.radare.get_function_signature(address)
+                if sig:
+                    signatures[name] = sig
+
+            print(f"  Recovered {len(signatures)} function signatures")
+
+            # ── Step 4: Decompile all functions ────────────────────────
             print(f"{Fore.BLUE}Decompiling functions...{Style.RESET_ALL}")
             decompiled: Dict[str, Dict] = {}
             skipped = 0
@@ -697,11 +1261,11 @@ class Reconstructor:
                 )
                 return False
 
-            # Step 4: Build call graph
+            # ── Step 5: Build call graph ───────────────────────────────
             print(f"{Fore.BLUE}Building call graph...{Style.RESET_ALL}")
             call_graph = self.radare.get_call_graph(functions)
 
-            # Step 5: AI renaming
+            # ── Step 6: AI renaming ────────────────────────────────────
             rename_map = RenameMap()
             rename_map.set_imports(import_names)
 
@@ -713,27 +1277,53 @@ class Reconstructor:
                     f"{Fore.YELLOW}Skipping AI renaming (--no-rename){Style.RESET_ALL}"
                 )
 
-            # Step 6: Apply all renames and produce final code
+            # ── Step 7: Apply all renames and produce final code ───────
             for func_name, data in decompiled.items():
                 code = data["code"]
                 code = rename_map.apply_function_renames(code)
                 code = rename_map.apply_variable_renames(code, func_name)
                 data["renamed_code"] = code
 
-            # Step 7: Write project files
+            # ── Step 8: Read data for data symbols ─────────────────────
+            data_objects = self._extract_data_objects(data_symbols, sections)
+
+            # ── Step 9: Write project files ────────────────────────────
             print(f"{Fore.BLUE}Writing project files...{Style.RESET_ALL}")
             writer = ProjectWriter(output_dir, binary_info)
             groups = writer.compute_groups(decompiled, call_graph, rename_map)
-            writer.write_project(groups, decompiled, rename_map, imports, single_file)
+            writer.write_project(
+                groups,
+                decompiled,
+                rename_map,
+                imports,
+                single_file,
+                strings=strings,
+                data_objects=data_objects,
+                detected_types=detected_types,
+                exports=exports,
+                signatures=signatures,
+                call_graph=call_graph,
+            )
 
-            # Step 8: Summary
-            file_count = len(groups) + 2 if not single_file else 2  # +headers
+            # ── Step 10: Summary ───────────────────────────────────────
+            # headers + source files + globals.c if present + CMakeLists + Makefile
+            has_globals = bool(strings or data_objects)
+            file_count = len(groups) + 3  # types.h + functions.h + Makefile
+            if not single_file:
+                file_count += 1  # CMakeLists.txt
+            if has_globals:
+                file_count += 2  # globals.h + globals.c
             renamed_count = len(rename_map.function_renames)
+
             print(f"\n{Fore.GREEN}Reconstruction complete!{Style.RESET_ALL}")
             print(f"  Output: {output_dir}")
             print(f"  Functions decompiled: {len(decompiled)}")
             print(f"  Functions renamed: {renamed_count}")
-            print(f"  Source files written: {file_count}")
+            print(f"  Strings extracted: {len(strings)}")
+            print(f"  Data objects extracted: {len(data_objects)}")
+            if detected_types:
+                print(f"  Types recovered: {len(detected_types)}")
+            print(f"  Files written: {file_count}")
 
             return True
 
@@ -784,13 +1374,13 @@ class Reconstructor:
         candidates = []
         var_pattern = re.compile(
             r"\b("
-            r"var_[0-9a-fA-F]+h?"           # radare2: var_8h, var_10h
-            r"|local_[0-9a-fA-F]+h?"         # radare2: local_20h
-            r"|arg_[0-9a-fA-F]+h?"           # radare2: arg_8h
-            r"|[ipufa]?[uia]?Var\d+"         # ghidra: uVar1, iVar3, puVar5, auVar2
+            r"var_[0-9a-fA-F]+h?"  # radare2: var_8h, var_10h
+            r"|local_[0-9a-fA-F]+h?"  # radare2: local_20h
+            r"|arg_[0-9a-fA-F]+h?"  # radare2: arg_8h
+            r"|[ipufa]?[uia]?Var\d+"  # ghidra: uVar1, iVar3, puVar5, auVar2
             r"|[ipufa]?[uia]?Stack_[0-9a-fA-F]+"  # ghidra: uStack_20, iStack_c, auStack_18
-            r"|param_\d+"                    # ghidra: param_1, param_2
-            r"|unaff_\w+"                    # ghidra: unaff_retaddr
+            r"|param_\d+"  # ghidra: param_1, param_2
+            r"|unaff_\w+"  # ghidra: unaff_retaddr
             r")\b"
         )
 
@@ -826,3 +1416,50 @@ class Reconstructor:
         print(
             f"  Renamed {total_var_renames} variables across {len(rename_map.variable_renames)} functions"
         )
+
+    def _extract_data_objects(
+        self, data_symbols: List[Dict], sections: List[Dict]
+    ) -> List[Dict]:
+        """Extract data objects (globals, tables) by reading their bytes from the binary.
+
+        Returns a list of dicts with keys: name, address, size, section, hex_bytes.
+        """
+        if not data_symbols:
+            return []
+
+        # Build section lookup by address range
+        section_map = {}
+        for sec in sections:
+            start = sec.get("vaddr", sec.get("paddr", 0))
+            size = sec.get("vsize", sec.get("size", 0))
+            section_map[(start, start + size)] = sec.get("name", "")
+
+        def section_for(addr):
+            for (lo, hi), name in section_map.items():
+                if lo <= addr < hi:
+                    return name
+            return ""
+
+        results = []
+        for sym in data_symbols:
+            name = sym.get("name", "")
+            addr = sym.get("vaddr", sym.get("paddr", 0))
+            size = sym.get("size", 0)
+            if size <= 0 or size > 65536:
+                continue
+            # Skip unnamed or trivially small symbols
+            if not name or name.startswith("_"):
+                continue
+
+            hex_bytes = self.radare.read_bytes_at(hex(addr), size)
+            results.append(
+                {
+                    "name": name,
+                    "address": hex(addr),
+                    "size": size,
+                    "section": section_for(addr),
+                    "hex_bytes": hex_bytes.strip(),
+                }
+            )
+
+        return results

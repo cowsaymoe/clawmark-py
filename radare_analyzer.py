@@ -13,8 +13,15 @@ class RadareAnalyzer:
         self.logger = logging.getLogger(__name__)
         self._decompiler_cmd = None  # cached decompiler command for session
 
-    def open_binary(self, file_path: str) -> bool:
-        """Open a binary file with radare2."""
+    def open_binary(self, file_path: str, deep: bool = False) -> bool:
+        """Open a binary file with radare2.
+
+        Args:
+            file_path: Path to the binary.
+            deep: When True, run extended analysis (aaaa) plus type
+                  recovery passes. Slower but produces better type
+                  information for reconstruction.
+        """
         try:
             if self.r2:
                 self.r2.quit()
@@ -22,8 +29,12 @@ class RadareAnalyzer:
             # Open binary with analysis
             self.r2 = r2pipe.open(file_path, flags=["-2"])
 
-            # Run basic analysis
-            self.r2.cmd("aaa")  # Analyze all
+            if deep:
+                self.r2.cmd("aaaa")  # Full analysis with experimental passes
+                self.r2.cmd("afta")  # Type matching for function arguments
+                self.r2.cmd("aaft")  # Recover function types from callees
+            else:
+                self.r2.cmd("aaa")  # Standard analysis
             return True
 
         except Exception as e:
@@ -235,6 +246,140 @@ class RadareAnalyzer:
             return strings or []
         except Exception as e:
             self.logger.error(f"Failed to get strings: {e}")
+            return []
+
+    def get_data_symbols(self) -> List[Dict]:
+        """Get global data symbols (objects, tables, etc.)."""
+        try:
+            symbols = self.r2.cmdj("isj")  # Get symbols as JSON
+            if not symbols:
+                return []
+            # Filter to data-type symbols (exclude functions/imports)
+            data_syms = []
+            for sym in symbols:
+                sym_type = sym.get("type", "").lower()
+                if sym_type in ("obj", "object"):
+                    data_syms.append(sym)
+            return data_syms
+        except Exception as e:
+            self.logger.error(f"Failed to get data symbols: {e}")
+            return []
+
+    def get_sections(self) -> List[Dict]:
+        """Get binary sections metadata."""
+        try:
+            sections = self.r2.cmdj("iSj")  # Get sections as JSON
+            return sections or []
+        except Exception as e:
+            self.logger.error(f"Failed to get sections: {e}")
+            return []
+
+    def read_bytes_at(self, address: str, size: int) -> str:
+        """Read hex bytes at a given address. Returns hex string."""
+        try:
+            self.r2.cmd(f"s {address}")
+            return self.r2.cmd(f"p8 {size}") or ""
+        except Exception as e:
+            self.logger.error(f"Failed to read bytes at {address}: {e}")
+            return ""
+
+    def get_flags_in_range(self, address: int, size: int) -> List[Dict]:
+        """Get flags/labels within an address range (useful for table entries)."""
+        try:
+            flags = self.r2.cmdj(f"fj @ {address}") or []
+            return [f for f in flags if address <= f.get("offset", 0) < address + size]
+        except Exception as e:
+            self.logger.error(f"Failed to get flags: {e}")
+            return []
+
+    def get_exports(self) -> List[Dict]:
+        """Get exported symbols (the public API for shared libraries)."""
+        try:
+            exports = self.r2.cmdj("iEj")
+            return exports or []
+        except Exception as e:
+            self.logger.error(f"Failed to get exports: {e}")
+            return []
+
+    def get_function_signature(self, function_address: str) -> str:
+        """Get the type signature radare2 inferred for a function.
+
+        Returns a C-style signature string like ``int main(int argc, char **argv)``
+        or an empty string when unavailable.
+        """
+        try:
+            self.r2.cmd(f"s {function_address}")
+            sig = self.r2.cmd("afs").strip()
+            # radare2 returns the raw name; discard if it looks bogus
+            if sig and "(" in sig and not sig.startswith("?"):
+                return sig
+            return ""
+        except Exception as e:
+            self.logger.error(f"Failed to get signature at {function_address}: {e}")
+            return ""
+
+    # Radare2 built-in ELF / format types that are not part of the actual
+    # binary's source code.  These would bloat the output with hundreds of
+    # irrelevant lines, so we skip them.
+    _BUILTIN_TYPE_PREFIXES = (
+        "elf_", "Elf32_", "Elf64_", "pe_", "PE_", "mach0_", "macho_",
+        "coff_", "dex_", "elf ", "Elf32 ", "Elf64 ",
+    )
+
+    def get_detected_types(self) -> List[str]:
+        """Return type definitions (structs, enums, typedefs) that radare2 knows.
+
+        Each entry is a C type-definition string (e.g. ``struct foo { int x; };``).
+        Radare2 built-in format types (ELF, PE, …) are filtered out.
+        """
+        try:
+            # 'tc' prints all types in C syntax
+            raw = self.r2.cmd("tc") or ""
+            # Split into individual definitions (each starts at column 0)
+            defs: List[str] = []
+            current: List[str] = []
+            for line in raw.splitlines():
+                if line and not line[0].isspace() and current:
+                    defs.append("\n".join(current))
+                    current = [line]
+                else:
+                    current.append(line)
+            if current:
+                defs.append("\n".join(current))
+
+            results = []
+            for d in defs:
+                d = d.strip()
+                if len(d) <= 5:
+                    continue
+
+                # Skip radare2 built-in format types
+                # The first line looks like "enum elf_class {" or "struct Elf32_Ehdr {"
+                first_line = d.split("\n", 1)[0]
+                # Extract the type name (second token after enum/struct/typedef/union)
+                tokens = first_line.split()
+                type_name = tokens[1] if len(tokens) >= 2 else ""
+                if any(type_name.startswith(p) for p in self._BUILTIN_TYPE_PREFIXES):
+                    continue
+
+                # Fix missing closing brace: radare2's tc sometimes emits
+                # "enum foo {\n  ...\n;" instead of "enum foo {\n  ...\n};"
+                if "{" in d and "}" not in d and d.rstrip().endswith(";"):
+                    d = d.rstrip().rstrip(";") + "\n};"
+
+                results.append(d)
+            return results
+        except Exception as e:
+            self.logger.error(f"Failed to get detected types: {e}")
+            return []
+
+    def get_relocations(self) -> List[Dict]:
+        """Get relocation entries (dynamic linking fixups)."""
+        try:
+            relocs = self.r2.cmdj("irj")
+            return relocs or []
+        except Exception as e:
+            self.logger.error(f"Failed to get relocations: {e}")
             return []
 
     def close(self):

@@ -164,7 +164,9 @@ Ignore the following:
         for msg in messages:
             self.logger.debug(
                 "REQUEST [model=%s] role=%s content=\n%s",
-                kwargs.get("model", "?"), msg.get("role", "?"), msg.get("content", ""),
+                kwargs.get("model", "?"),
+                msg.get("role", "?"),
+                msg.get("content", ""),
             )
 
         last_error = None
@@ -174,7 +176,9 @@ Ignore the following:
                 result = self.provider.chat(**kwargs)
                 elapsed = time.time() - start
                 self.logger.debug(
-                    "RESPONSE [%.1fs] content=\n%s", elapsed, result,
+                    "RESPONSE [%.1fs] content=\n%s",
+                    elapsed,
+                    result,
                 )
                 return result
             except Exception as e:
@@ -182,7 +186,10 @@ Ignore the following:
                 last_error = e
                 self.logger.debug(
                     "ERROR [%.1fs] attempt=%d/%d error=%s",
-                    elapsed, attempt + 1, self.max_retries, e,
+                    elapsed,
+                    attempt + 1,
+                    self.max_retries,
+                    e,
                 )
                 if attempt < self.max_retries - 1:
                     wait = 2**attempt
