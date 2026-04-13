@@ -40,6 +40,42 @@ Rules:
 
 Return a JSON object with a "renames" key mapping old variable names to new names. Only include variables that should be renamed."""
 
+    REWRITE_FUNCTION_PROMPT = """You are an expert reverse engineer reconstructing C source code from a decompiled binary.  Rewrite the function below as clean, idiomatic C that reads as if a human wrote it.
+
+Rules — follow these strictly:
+- PRESERVE the exact semantics.  Do not add, remove, or change any logic.
+- Replace raw pointer-offset arithmetic (e.g. *(ptr + 0x10)) with struct field access when the pattern is clear.  Invent a reasonable struct name and field names.
+- Replace obvious magic-number constants with descriptive #define macros or enum values.
+- Use standard C types (int, char *, void *, size_t, bool …) instead of decompiler aliases (undefined4, uint, uchar, int32_t) where the intent is obvious.
+- Fix the function signature: infer return type and parameter types from how values are used, returned, or passed to known library calls.
+- Add a SHORT one-line comment before the function describing its purpose.
+- Add brief inline comments ONLY where the logic is genuinely non-obvious.
+- Remove dead code, redundant returns, and decompiler artifacts.
+- If you cannot confidently determine a type or name, keep the original.
+- Do NOT invent functionality that is not in the original code.
+
+Return a JSON object with exactly these keys:
+  "code"      – the rewritten C function (string)
+  "signature" – the C prototype, e.g. "int handle_ping(struct context *ctx)"
+  "defines"   – array of #define lines you introduced (strings), empty array if none
+  "structs"   – array of struct/enum/typedef definitions you inferred (C code strings), empty array if none"""
+
+    INFER_TYPES_PROMPT = """You are an expert reverse engineer.  Given samples of decompiled C functions from the same binary, infer struct, enum, and typedef definitions that the original source code likely contained.
+
+Look for:
+- Multiple functions accessing the same base pointer at consistent offsets → struct definition
+- Switch/case on integer constants or repeated comparisons → enum definition
+- Repeated cast patterns → typedef
+- Known API patterns from the binary's imports and strings
+
+Rules:
+- Only propose types you are confident about — do not guess.
+- Use descriptive field and type names based on context.
+- Include a short comment on each struct/field explaining what it represents.
+
+Return a JSON object with:
+  "types" – array of C type-definition strings (each a complete struct, enum, or typedef)"""
+
     CLASSIFICATION_PROMPT = """You are a security analyst specializing in decompiled C and C++ code analysis. Your task is to thoroughly examine code for common and subtle security vulnerabilities. Follow these guidelines to detect potential issues:
 
 Memory Management Vulnerabilities:
@@ -348,11 +384,14 @@ Respond with a JSON object containing:
 
         return None
 
-    def rename_functions_batch(self, functions_data: List[Dict]) -> Dict[str, str]:
+    def rename_functions_batch(
+        self, functions_data: List[Dict], context: str = ""
+    ) -> Dict[str, str]:
         """Ask AI to suggest descriptive names for a batch of auto-named functions.
 
         Args:
             functions_data: List of dicts with 'name' and 'code' keys.
+            context: Optional binary context summary.
 
         Returns:
             Dict mapping old_name -> new_name for functions that should be renamed.
@@ -368,8 +407,12 @@ Respond with a JSON object containing:
                 code = func.get("code", "")[:1500]  # truncate per function
                 func_descriptions.append(f"### {name}\n```c\n{code}\n```")
 
-            prompt = f"""{self.RENAME_FUNCTIONS_PROMPT}
+            ctx_block = ""
+            if context:
+                ctx_block = f"\nBinary context:\n{context}\n"
 
+            prompt = f"""{self.RENAME_FUNCTIONS_PROMPT}
+{ctx_block}
 Here are the functions to rename:
 
 {chr(10).join(func_descriptions)}"""
@@ -407,13 +450,14 @@ Here are the functions to rename:
         return {}
 
     def rename_variables(
-        self, function_code: str, function_name: str
+        self, function_code: str, function_name: str, context: str = ""
     ) -> Dict[str, str]:
         """Ask AI to suggest descriptive variable names for a single function.
 
         Args:
             function_code: The decompiled C code of the function.
             function_name: The (possibly already renamed) function name.
+            context: Optional binary context summary.
 
         Returns:
             Dict mapping old_var_name -> new_var_name.
@@ -422,8 +466,12 @@ Here are the functions to rename:
             return {}
 
         try:
-            prompt = f"""{self.RENAME_VARIABLES_PROMPT}
+            ctx_block = ""
+            if context:
+                ctx_block = f"\nBinary context:\n{context}\n"
 
+            prompt = f"""{self.RENAME_VARIABLES_PROMPT}
+{ctx_block}
 Function: {function_name}
 ```c
 {function_code[:2000]}
@@ -459,6 +507,149 @@ Function: {function_name}
             self.logger.error(f"Variable renaming failed for {function_name}: {e}")
 
         return {}
+
+    def rewrite_function(
+        self,
+        code: str,
+        function_name: str,
+        context: str = "",
+    ) -> Optional[Dict]:
+        """Ask the AI to rewrite a decompiled function as clean, idiomatic C.
+
+        Args:
+            code: The decompiled (and possibly already renamed) C code.
+            function_name: Display name of the function.
+            context: A short summary of the binary (name, arch, strings, imports).
+
+        Returns:
+            Dict with keys ``code``, ``signature``, ``defines``, ``structs``
+            or *None* on failure.
+        """
+        if not self.provider or not code:
+            return None
+
+        try:
+            ctx_block = ""
+            if context:
+                ctx_block = f"\nBinary context:\n{context}\n"
+
+            prompt = f"""{self.REWRITE_FUNCTION_PROMPT}
+{ctx_block}
+Function name: {function_name}
+```c
+{code[:3000]}
+```"""
+
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string"},
+                        "signature": {"type": "string"},
+                        "defines": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "structs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": ["code", "signature", "defines", "structs"],
+                },
+            }
+
+            raw = self._call_api(
+                messages=[{"role": "user", "content": prompt}],
+                model=self.model_name,
+                max_tokens=4000,
+                temperature=0.2,
+                response_format=response_format,
+            )
+
+            if raw:
+                parsed = json.loads(raw)
+                # Sanity-check: the rewritten code must contain a brace (function body)
+                rewritten = parsed.get("code", "")
+                if "{" in rewritten and "}" in rewritten:
+                    return parsed
+                self.logger.warning(
+                    f"AI rewrite for {function_name} returned code without braces, discarding"
+                )
+
+        except Exception as e:
+            self.logger.error(f"Function rewrite failed for {function_name}: {e}")
+
+        return None
+
+    def infer_types(
+        self,
+        function_samples: List[str],
+        context: str = "",
+    ) -> List[str]:
+        """Ask the AI to infer struct/enum/typedef definitions from decompiled code.
+
+        Args:
+            function_samples: List of decompiled function code strings.
+            context: Binary context summary.
+
+        Returns:
+            List of C type-definition strings.
+        """
+        if not self.provider or not function_samples:
+            return []
+
+        try:
+            # Build a combined snippet, truncated to fit context window
+            combined = ""
+            budget = 6000
+            for sample in function_samples:
+                if len(combined) + len(sample) > budget:
+                    break
+                combined += sample + "\n\n"
+
+            ctx_block = ""
+            if context:
+                ctx_block = f"\nBinary context:\n{context}\n"
+
+            prompt = f"""{self.INFER_TYPES_PROMPT}
+{ctx_block}
+Decompiled function samples:
+```c
+{combined}
+```"""
+
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "type": "object",
+                    "properties": {
+                        "types": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": ["types"],
+                },
+            }
+
+            raw = self._call_api(
+                messages=[{"role": "user", "content": prompt}],
+                model=self.model_name,
+                max_tokens=3000,
+                temperature=0.2,
+                response_format=response_format,
+            )
+
+            if raw:
+                parsed = json.loads(raw)
+                return [str(t) for t in parsed.get("types", []) if t]
+
+        except Exception as e:
+            self.logger.error(f"Type inference failed: {e}")
+
+        return []
 
     def _identify_function_purpose(self, function_name: str, disassembly: str) -> str:
         """Identify the purpose of a function based on name and disassembly."""

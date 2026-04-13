@@ -487,6 +487,7 @@ class ProjectWriter:
         exports: List[Dict] = None,
         signatures: Dict[str, str] = None,
         call_graph: Dict[str, List[str]] = None,
+        ai_defines: List[str] = None,
     ):
         """Write the full project structure to disk."""
         os.makedirs(self.output_dir, exist_ok=True)
@@ -498,6 +499,7 @@ class ProjectWriter:
             exports=exports,
             signatures=signatures,
             call_graph=call_graph,
+            ai_defines=ai_defines,
         )
 
         if single_file:
@@ -532,6 +534,7 @@ class ProjectWriter:
         exports: List[Dict] = None,
         signatures: Dict[str, str] = None,
         call_graph: Dict[str, List[str]] = None,
+        ai_defines: List[str] = None,
     ):
         """Write all functions into a single .c and .h file."""
         header_path = os.path.join(self.output_dir, "reconstructed.h")
@@ -542,6 +545,7 @@ class ProjectWriter:
             imports,
             detected_types=detected_types,
             exports=exports,
+            ai_defines=ai_defines,
         )
         header_content = self._generate_header(
             decompiled,
@@ -592,6 +596,7 @@ class ProjectWriter:
         exports: List[Dict] = None,
         signatures: Dict[str, str] = None,
         call_graph: Dict[str, List[str]] = None,
+        ai_defines: List[str] = None,
     ):
         """Write grouped .c files and header files."""
         include_dir = os.path.join(self.output_dir, "include")
@@ -604,6 +609,7 @@ class ProjectWriter:
             imports,
             detected_types=detected_types,
             exports=exports,
+            ai_defines=ai_defines,
         )
         with open(os.path.join(include_dir, "types.h"), "w", encoding="utf-8") as f:
             f.write(types_content)
@@ -725,9 +731,10 @@ class ProjectWriter:
         imports: List[Dict],
         detected_types: List[str] = None,
         exports: List[Dict] = None,
+        ai_defines: List[str] = None,
     ) -> str:
         """Generate types.h with standard includes, type aliases, detected structs,
-        and extern declarations for imported library functions."""
+        #define macros, and extern declarations for imported library functions."""
         detected_types = detected_types or []
         exports = exports or []
 
@@ -779,7 +786,14 @@ class ProjectWriter:
             ]
         )
 
-        # ── Struct / enum / typedef from radare2 type recovery ─────────
+        # ── #define macros inferred by AI ──────────────────────────────
+        if ai_defines:
+            lines.append("/* Constants inferred during reconstruction */")
+            for d in ai_defines:
+                lines.append(d)
+            lines.append("")
+
+        # ── Struct / enum / typedef from radare2 + AI type recovery ────
         if detected_types:
             lines.append("/* Types recovered from binary analysis */")
             lines.append("")
@@ -1143,6 +1157,7 @@ class Reconstructor:
         output_dir: str,
         decompiler: str = "auto",
         no_rename: bool = False,
+        no_rewrite: bool = False,
         single_file: bool = False,
         force: bool = False,
         max_function_size: int = 10000,
@@ -1265,13 +1280,19 @@ class Reconstructor:
             print(f"{Fore.BLUE}Building call graph...{Style.RESET_ALL}")
             call_graph = self.radare.get_call_graph(functions)
 
+            # ── Step 5.5: Build binary context for AI prompts ──────────
+            func_names = list(decompiled.keys())
+            context = self._build_context(
+                binary_info, imports, exports, strings, func_names,
+            )
+
             # ── Step 6: AI renaming ────────────────────────────────────
             rename_map = RenameMap()
             rename_map.set_imports(import_names)
 
             if not no_rename:
-                self._do_function_renaming(decompiled, rename_map)
-                self._do_variable_renaming(decompiled, rename_map)
+                self._do_function_renaming(decompiled, rename_map, context=context)
+                self._do_variable_renaming(decompiled, rename_map, context=context)
             else:
                 print(
                     f"{Fore.YELLOW}Skipping AI renaming (--no-rename){Style.RESET_ALL}"
@@ -1283,6 +1304,28 @@ class Reconstructor:
                 code = rename_map.apply_function_renames(code)
                 code = rename_map.apply_variable_renames(code, func_name)
                 data["renamed_code"] = code
+
+            # ── Step 7.5: AI code rewrite ──────────────────────────────
+            ai_defines: List[str] = []
+            ai_structs: List[str] = []
+            if not no_rewrite:
+                ai_defines, ai_structs = self._do_code_rewrite(decompiled, context)
+            else:
+                print(
+                    f"{Fore.YELLOW}Skipping AI rewrite (--no-rewrite){Style.RESET_ALL}"
+                )
+
+            # ── Step 7.6: AI type inference ────────────────────────────
+            if not no_rewrite:
+                ai_types = self._do_type_inference(decompiled, context)
+            else:
+                ai_types = []
+
+            # Merge AI-inferred types with radare2-detected types
+            all_types = list(detected_types)
+            for t in ai_structs + ai_types:
+                if t and t not in all_types:
+                    all_types.append(t)
 
             # ── Step 8: Read data for data symbols ─────────────────────
             data_objects = self._extract_data_objects(data_symbols, sections)
@@ -1299,10 +1342,11 @@ class Reconstructor:
                 single_file,
                 strings=strings,
                 data_objects=data_objects,
-                detected_types=detected_types,
+                detected_types=all_types,
                 exports=exports,
                 signatures=signatures,
                 call_graph=call_graph,
+                ai_defines=ai_defines,
             )
 
             # ── Step 10: Summary ───────────────────────────────────────
@@ -1319,10 +1363,14 @@ class Reconstructor:
             print(f"  Output: {output_dir}")
             print(f"  Functions decompiled: {len(decompiled)}")
             print(f"  Functions renamed: {renamed_count}")
+            if not no_rewrite:
+                print(f"  Functions rewritten by AI: {len(decompiled)}")
             print(f"  Strings extracted: {len(strings)}")
             print(f"  Data objects extracted: {len(data_objects)}")
-            if detected_types:
-                print(f"  Types recovered: {len(detected_types)}")
+            if all_types:
+                print(f"  Types recovered: {len(all_types)}")
+            if ai_defines:
+                print(f"  #define macros inferred: {len(ai_defines)}")
             print(f"  Files written: {file_count}")
 
             return True
@@ -1333,7 +1381,9 @@ class Reconstructor:
         finally:
             self.radare.close()
 
-    def _do_function_renaming(self, decompiled: Dict[str, Dict], rename_map: RenameMap):
+    def _do_function_renaming(
+        self, decompiled: Dict[str, Dict], rename_map: RenameMap, context: str = ""
+    ):
         """Batch-rename auto-generated function names via AI."""
         # Collect functions that need renaming
         to_rename = []
@@ -1356,7 +1406,7 @@ class Reconstructor:
         ):
             batch = to_rename[i : i + batch_size]
             try:
-                renames = self.ai.rename_functions_batch(batch)
+                renames = self.ai.rename_functions_batch(batch, context=context)
                 for old_name, new_name in renames.items():
                     rename_map.add_function_rename(old_name, new_name)
             except Exception as e:
@@ -1365,7 +1415,9 @@ class Reconstructor:
         rename_map.resolve_conflicts()
         print(f"  Renamed {len(rename_map.function_renames)} functions")
 
-    def _do_variable_renaming(self, decompiled: Dict[str, Dict], rename_map: RenameMap):
+    def _do_variable_renaming(
+        self, decompiled: Dict[str, Dict], rename_map: RenameMap, context: str = ""
+    ):
         """Rename auto-generated variable names per-function via AI."""
         # Only rename variables in functions that have auto-generated var names.
         # Covers both radare2-native patterns (var_8h, local_20h, arg_8h) and
@@ -1402,7 +1454,7 @@ class Reconstructor:
         for func_name, code in tqdm(candidates, desc="Variable renaming", unit="func"):
             try:
                 display_name = rename_map.function_renames.get(func_name, func_name)
-                var_renames = self.ai.rename_variables(code, display_name)
+                var_renames = self.ai.rename_variables(code, display_name, context=context)
                 if var_renames:
                     # Filter out any renames that would create C keyword conflicts
                     safe_renames = {
@@ -1463,3 +1515,140 @@ class Reconstructor:
             )
 
         return results
+
+    @staticmethod
+    def _build_context(
+        binary_info: Dict,
+        imports: List[Dict],
+        exports: List[Dict],
+        strings: List[Dict],
+        func_names: List[str],
+    ) -> str:
+        """Build a compact context summary that is prepended to every AI prompt.
+
+        Gives the LLM crucial information about what the binary does so it can
+        make informed naming, typing, and rewriting decisions.
+        """
+        name = binary_info.get("file_name", "unknown")
+        arch = binary_info.get("architecture", "unknown")
+        fmt = binary_info.get("format", "unknown")
+
+        lines = [f"Binary: {name} ({arch}, {fmt})"]
+
+        # Imports (deduplicated, bare names)
+        bare_imports = sorted(
+            {RenameMap._strip_import_prefix(i.get("name", "")) for i in imports}
+            - {""}
+        )
+        if bare_imports:
+            lines.append(f"Imports: {', '.join(bare_imports[:40])}")
+
+        # Exports
+        export_names = sorted(
+            {e.get("name", "") for e in exports} - {""}
+        )
+        if export_names:
+            lines.append(f"Exports: {', '.join(export_names[:40])}")
+
+        # Strings — pick the most informative (longer ones, skip tiny ones)
+        str_values = [
+            s.get("string", "")
+            for s in strings
+            if len(s.get("string", "")) >= 4
+        ]
+        # Sort by length descending, take top 50
+        str_values.sort(key=len, reverse=True)
+        if str_values:
+            sample = str_values[:50]
+            lines.append(f"Strings (sample): {', '.join(repr(s) for s in sample)}")
+
+        # Function names
+        if func_names:
+            lines.append(f"Functions ({len(func_names)}): {', '.join(func_names[:60])}")
+
+        return "\n".join(lines)
+
+    def _do_code_rewrite(
+        self,
+        decompiled: Dict[str, Dict],
+        context: str,
+    ):
+        """AI-powered rewrite of each decompiled function into clean C.
+
+        Mutates decompiled[name]["renamed_code"] in place with the rewritten
+        version.  Also collects any struct definitions and #defines the AI
+        inferred and returns them.
+        """
+        # Only rewrite functions with substantial code (skip tiny thunks)
+        candidates = [
+            (name, data)
+            for name, data in decompiled.items()
+            if data.get("size", 0) >= 32
+            and len(data.get("renamed_code", data.get("code", ""))) > 60
+        ]
+
+        if not candidates:
+            print("  No functions eligible for AI rewrite.")
+            return [], []
+
+        print(
+            f"{Fore.BLUE}Rewriting {len(candidates)} functions via AI...{Style.RESET_ALL}"
+        )
+
+        all_defines: List[str] = []
+        all_structs: List[str] = []
+
+        for func_name, data in tqdm(candidates, desc="AI rewrite", unit="func"):
+            code = data.get("renamed_code", data.get("code", ""))
+            display_name = func_name
+            # Use the renamed name if we have one
+            for old, new in getattr(self, "_last_rename_map", {}).items():
+                if old == func_name:
+                    display_name = new
+                    break
+
+            result = self.ai.rewrite_function(code, display_name, context)
+            if result:
+                rewritten = result.get("code", "")
+                if rewritten:
+                    data["renamed_code"] = rewritten
+                all_defines.extend(result.get("defines", []))
+                all_structs.extend(result.get("structs", []))
+
+        # Deduplicate
+        all_defines = list(dict.fromkeys(all_defines))
+        all_structs = list(dict.fromkeys(all_structs))
+
+        print(f"  Rewrote {len(candidates)} functions")
+        if all_structs:
+            print(f"  AI inferred {len(all_structs)} type definitions")
+        if all_defines:
+            print(f"  AI suggested {len(all_defines)} #define macros")
+
+        return all_defines, all_structs
+
+    def _do_type_inference(
+        self,
+        decompiled: Dict[str, Dict],
+        context: str,
+    ) -> List[str]:
+        """Ask the AI to infer struct/enum/typedef definitions from all decompiled code."""
+        # Collect function code samples — prioritise larger functions
+        samples = []
+        for _name, data in sorted(
+            decompiled.items(),
+            key=lambda kv: kv[1].get("size", 0),
+            reverse=True,
+        ):
+            code = data.get("renamed_code", data.get("code", ""))
+            if len(code) > 60:
+                samples.append(code)
+
+        if not samples:
+            return []
+
+        print(f"{Fore.BLUE}Inferring types from decompiled code...{Style.RESET_ALL}")
+        types = self.ai.infer_types(samples, context)
+        if types:
+            print(f"  AI inferred {len(types)} type definitions")
+        return types

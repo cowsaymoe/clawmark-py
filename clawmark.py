@@ -297,6 +297,7 @@ class ClawMarkAnalyzer:
         output_dir: Optional[str] = None,
         decompiler: str = "auto",
         no_rename: bool = False,
+        no_rewrite: bool = False,
         single_file: bool = False,
         force: bool = False,
     ) -> bool:
@@ -311,6 +312,7 @@ class ClawMarkAnalyzer:
             output_dir=output_dir,
             decompiler=decompiler,
             no_rename=no_rename,
+            no_rewrite=no_rewrite,
             single_file=single_file,
             force=force,
             max_function_size=self.max_function_size,
@@ -483,6 +485,11 @@ Examples:
         help="Skip AI renaming, output raw decompiled code",
     )
     recon_parser.add_argument(
+        "--no-rewrite",
+        action="store_true",
+        help="Skip AI code rewrite and type inference (faster, lower quality)",
+    )
+    recon_parser.add_argument(
         "--single-file",
         action="store_true",
         help="Emit a single .c file instead of grouped source files",
@@ -522,6 +529,7 @@ Examples:
                 output_dir=args.output,
                 decompiler=args.decompiler,
                 no_rename=args.no_rename,
+                no_rewrite=args.no_rewrite,
                 single_file=args.single_file,
                 force=args.force,
             )
