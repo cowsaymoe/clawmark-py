@@ -159,6 +159,11 @@ class RadareAnalyzer:
             )
             return {}
 
+    @property
+    def active_decompiler(self) -> str:
+        """The decompiler command in use, or 'none' before one has been chosen."""
+        return self._decompiler_cmd or "none"
+
     def decompile_function(
         self, function_address: str, decompiler: str = "auto"
     ) -> str:
@@ -173,6 +178,8 @@ class RadareAnalyzer:
             self.r2.cmd(f"s {function_address}")
 
             if decompiler != "auto":
+                # Record it so active_decompiler reports what was really used.
+                self._decompiler_cmd = decompiler
                 return self.r2.cmd(decompiler) or ""
 
             # Use cached decompiler if we already found one that works
@@ -248,6 +255,49 @@ class RadareAnalyzer:
             self.logger.error(f"Failed to get strings: {e}")
             return []
 
+    def get_string_flag_map(self) -> Dict[str, str]:
+        """Map radare2 string flag names to the string contents they point at.
+
+        The decompiler refers to string data by flag name (``str.Hello_world``),
+        but that name is a lossy encoding: spaces and punctuation collapse to
+        underscores and apostrophes vanish entirely, so it cannot be decoded
+        back into the original text.  Joining the flag table to the string table
+        on address recovers the real content.
+
+        Returns a dict like ``{"str.Hello_world": "Hello, world!"}``.
+        """
+        try:
+            by_addr = {}
+            for s in self.get_strings():
+                addr = s.get("vaddr", s.get("paddr"))
+                value = s.get("string")
+                if addr is not None and value is not None:
+                    by_addr[addr] = value
+
+            if not by_addr:
+                return {}
+
+            flags = self.r2.cmdj("fj") or []
+            flag_map: Dict[str, str] = {}
+            for flag in flags:
+                name = flag.get("name", "")
+                if not name.startswith("str."):
+                    continue
+                offset = flag.get("offset")
+                value = by_addr.get(offset)
+                if value is None and offset is not None:
+                    # Analysis can create str. flags for addresses the binary's
+                    # string table does not list.  Read those straight from the
+                    # file so the map stays complete — callers must never have
+                    # to invent contents for a reference they cannot resolve.
+                    value = self.read_string_at(offset)
+                if value:
+                    flag_map[name] = value
+            return flag_map
+        except Exception as e:
+            self.logger.error(f"Failed to build string flag map: {e}")
+            return {}
+
     def get_data_symbols(self) -> List[Dict]:
         """Get global data symbols (objects, tables, etc.)."""
         try:
@@ -273,6 +323,15 @@ class RadareAnalyzer:
         except Exception as e:
             self.logger.error(f"Failed to get sections: {e}")
             return []
+
+    def read_string_at(self, address: int) -> str:
+        """Read a NUL-terminated string at an address. Empty string if there is none."""
+        try:
+            self.r2.cmd(f"s {address}")
+            return (self.r2.cmd("psz") or "").rstrip("\n")
+        except Exception as e:
+            self.logger.error(f"Failed to read string at {address}: {e}")
+            return ""
 
     def read_bytes_at(self, address: str, size: int) -> str:
         """Read hex bytes at a given address. Returns hex string."""
@@ -322,8 +381,18 @@ class RadareAnalyzer:
     # binary's source code.  These would bloat the output with hundreds of
     # irrelevant lines, so we skip them.
     _BUILTIN_TYPE_PREFIXES = (
-        "elf_", "Elf32_", "Elf64_", "pe_", "PE_", "mach0_", "macho_",
-        "coff_", "dex_", "elf ", "Elf32 ", "Elf64 ",
+        "elf_",
+        "Elf32_",
+        "Elf64_",
+        "pe_",
+        "PE_",
+        "mach0_",
+        "macho_",
+        "coff_",
+        "dex_",
+        "elf ",
+        "Elf32 ",
+        "Elf64 ",
     )
 
     def get_detected_types(self) -> List[str]:

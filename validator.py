@@ -1,0 +1,241 @@
+"""Syntax validation for reconstructed C projects.
+
+Reconstructed code is never going to be clean C — it comes out of a decompiler,
+not a compiler — so the point of this module is not to prove correctness. It is
+to answer one question the rest of the pipeline depends on: *can a SAST scanner
+parse this?*
+
+That distinction drives the whole design. A SAST scanner builds its call graph
+and data-flow model from a parse tree. A file that fails to parse contributes
+nothing, silently. A file that parses but has type errors is still fully
+analyzable. So diagnostics are split into those two buckets and only the first
+is treated as a coverage problem.
+
+Validation is compile-only (``-fsyntax-only``). Nothing is linked, and nothing
+is ever executed.
+"""
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+# Compilers tried in order. Both accept -fsyntax-only and the same diagnostic
+# format, so either works.
+_CANDIDATE_COMPILERS = ("gcc", "clang", "cc")
+
+# Decompiled code routinely trips these, and they are recoverable: the parser
+# still produces a usable tree.
+_PARSE_ERROR_PATTERNS = re.compile(
+    r"expected |stray |unterminated |invalid preprocessing|"
+    r"unknown type name|missing binary operator|"
+    r"declaration specifiers|before ['‘]",
+)
+
+# "-std=gnu17" matters: under C23 rules an empty parameter list "()" means
+# "(void)", which turns every unprototyped extern we emit for an unknown import
+# into a spurious argument-count error.
+_COMPILER_FLAGS = ("-std=gnu17", "-fsyntax-only", "-w")
+
+_DIAGNOSTIC_RE = re.compile(
+    r"^(?P<file>[^:]+):(?P<line>\d+):\d+:\s*error:\s*(?P<message>.*)$"
+)
+
+
+class CompilerNotFound(RuntimeError):
+    """No C compiler is available, so parseability cannot be checked at all."""
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    """A single compiler error against a reconstructed source file."""
+
+    file: str
+    line: int
+    message: str
+    blocks_parsing: bool
+
+
+@dataclass(frozen=True)
+class ValidationReport:
+    """The outcome of syntax-checking every source file in a project."""
+
+    compiler: str
+    files_checked: int
+    diagnostics: Tuple[Diagnostic, ...]
+
+    @property
+    def parse_errors(self) -> List[Diagnostic]:
+        """Errors that stop a file from parsing, and therefore cost scan coverage."""
+        return [d for d in self.diagnostics if d.blocks_parsing]
+
+    @property
+    def type_errors(self) -> List[Diagnostic]:
+        """Errors that leave the file parseable — expected in decompiled code."""
+        return [d for d in self.diagnostics if not d.blocks_parsing]
+
+    @property
+    def is_parseable(self) -> bool:
+        """True when every source file produced a usable parse tree."""
+        return not self.parse_errors
+
+    @property
+    def files_with_parse_errors(self) -> List[str]:
+        return sorted({d.file for d in self.parse_errors})
+
+
+def find_c_compiler() -> Optional[str]:
+    """Return the first available C compiler, or None if there is none."""
+    for candidate in _CANDIDATE_COMPILERS:
+        path = shutil.which(candidate)
+        if path:
+            return path
+    return None
+
+
+def _collect_sources(project_dir: str) -> Tuple[List[str], str]:
+    """Find the project's .c files and the include directory they expect.
+
+    Handles both layouts ProjectWriter emits: ``src/`` + ``include/`` for a
+    multi-file project, and bare ``.c`` files at the root for ``--single-file``.
+    """
+    src_dir = os.path.join(project_dir, "src")
+    include_dir = os.path.join(project_dir, "include")
+
+    if os.path.isdir(src_dir):
+        search_dir = src_dir
+    else:
+        search_dir = project_dir
+
+    sources = sorted(
+        os.path.join(search_dir, name)
+        for name in os.listdir(search_dir)
+        if name.endswith(".c")
+    )
+    return sources, include_dir if os.path.isdir(include_dir) else project_dir
+
+
+def validate_project(project_dir: str) -> ValidationReport:
+    """Syntax-check every source file in a reconstructed project.
+
+    Raises:
+        CompilerNotFound: when no C compiler is installed. Callers that treat
+            parseability as a gate should surface this rather than silently
+            reporting a clean project it never actually checked.
+    """
+    compiler = find_c_compiler()
+    if compiler is None:
+        raise CompilerNotFound(
+            "No C compiler found (tried: "
+            + ", ".join(_CANDIDATE_COMPILERS)
+            + "). Install one to validate reconstructed output."
+        )
+
+    sources, include_dir = _collect_sources(project_dir)
+    diagnostics: List[Diagnostic] = []
+
+    for source in sources:
+        result = subprocess.run(
+            [compiler, *_COMPILER_FLAGS, f"-I{include_dir}", source],
+            capture_output=True,
+            text=True,
+            cwd=project_dir,
+        )
+        diagnostics.extend(_parse_diagnostics(result.stderr, project_dir))
+
+    return ValidationReport(
+        compiler=os.path.basename(compiler),
+        files_checked=len(sources),
+        diagnostics=tuple(diagnostics),
+    )
+
+
+def _parse_diagnostics(stderr: str, project_dir: str) -> List[Diagnostic]:
+    """Turn raw compiler stderr into structured diagnostics."""
+    found: List[Diagnostic] = []
+    for line in stderr.splitlines():
+        match = _DIAGNOSTIC_RE.match(line.strip())
+        if not match:
+            continue
+        path = os.path.relpath(
+            os.path.join(project_dir, match.group("file")), project_dir
+        )
+        message = match.group("message")
+        found.append(
+            Diagnostic(
+                file=path.replace(os.sep, "/"),
+                line=int(match.group("line")),
+                message=message,
+                blocks_parsing=bool(_PARSE_ERROR_PATTERNS.search(message)),
+            )
+        )
+    return found
+
+
+def _summarize(diagnostics: List[Diagnostic], limit: int) -> List[Tuple[str, int]]:
+    """Group diagnostics by message, most frequent first."""
+    counts: dict = {}
+    for d in diagnostics:
+        counts[d.message] = counts.get(d.message, 0) + 1
+    return sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+
+
+def render_report(report: ValidationReport, binary_name: str) -> str:
+    """Render a Markdown summary of a validation run."""
+    lines = [
+        "# Reconstruction report",
+        "",
+        f"Source reconstructed from `{binary_name}` by ClawMark.",
+        "",
+        "## Parseability",
+        "",
+        (
+            "Every source file parses. A SAST scanner can build a complete "
+            "call graph and data-flow model from this project."
+            if report.is_parseable
+            else "**Some files do not parse.** A scanner will silently skip "
+            "these, so any vulnerability in them goes unreported."
+        ),
+        "",
+        f"- Compiler: `{report.compiler}` (`-fsyntax-only`; nothing is linked or run)",
+        f"- Files checked: {report.files_checked}",
+        f"- Parse-blocking errors: {len(report.parse_errors)}",
+        f"- Type errors (file still parses): {len(report.type_errors)}",
+        "",
+    ]
+
+    if report.parse_errors:
+        lines.extend(["## Files that failed to parse", ""])
+        for path in report.files_with_parse_errors:
+            hits = [d for d in report.parse_errors if d.file == path]
+            lines.append(
+                f"- `{path}` — {len(hits)} error(s), first at line {hits[0].line}"
+            )
+        lines.append("")
+        lines.extend(["### Most common parse errors", ""])
+        for message, count in _summarize(report.parse_errors, 10):
+            lines.append(f"- {count}x {message}")
+        lines.append("")
+
+    if report.type_errors:
+        lines.extend(
+            [
+                "## Type errors",
+                "",
+                "Expected in decompiled code: the decompiler recovers control "
+                "flow far more reliably than it recovers types. These do not "
+                "stop a scanner from analyzing the file. The AI rewrite pass "
+                "is what reduces them.",
+                "",
+            ]
+        )
+        for message, count in _summarize(report.type_errors, 10):
+            lines.append(f"- {count}x {message}")
+        lines.append("")
+
+    return "\n".join(lines)

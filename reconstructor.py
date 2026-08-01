@@ -2,10 +2,13 @@ import os
 import re
 import shutil
 import logging
-from typing import Dict, List, Set
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Set, Tuple
 from tqdm import tqdm
 from colorama import Fore, Style
 
+import manifest
+import validator
 from radare_analyzer import RadareAnalyzer
 from ai_analyzer import AIAnalyzer
 
@@ -51,6 +54,66 @@ C_KEYWORDS = {
     "_Imaginary",
 }
 
+# Radare2 decorates symbol names with a namespace prefix ("sym.imp.printf",
+# "reloc.stdout", "entry.fini0").  Ghidra's decompiler additionally emits them
+# with a leading underscore ("_reloc.stdout").  A dot is not legal in a C
+# identifier, so every prefix has to come off before a name reaches the output.
+# Longest first — "sym.imp." must win over "sym.".
+R2_NAME_PREFIXES = (
+    "sym.imp.",
+    "loc.imp.",
+    "sym.",
+    "imp.",
+    "reloc.",
+    "obj.",
+    "loc.",
+    "entry.",
+    "fcn.",
+    "section.",
+    "segment.",
+)
+
+# Matches a decorated symbol anywhere in a line of code, with or without the
+# leading underscore Ghidra adds.  A plain \b anchor does NOT work here: in
+# "_reloc.stdout" the underscore is a word character, so there is no word
+# boundary before "reloc" and the match never fires.
+R2_SYMBOL_RE = re.compile(
+    r"(?<![A-Za-z0-9])_?(?:sym|loc)\.imp\.(\w+)"
+    r"|(?<![A-Za-z0-9])_?(?:sym|reloc|obj|loc|imp|entry|section|segment)\.(\w+)"
+)
+
+
+def strip_r2_prefix(name: str) -> str:
+    """Remove radare2 namespace prefixes (``sym.imp.``, ``_reloc.``, …) from a name."""
+    candidate = name
+    # Tolerate Ghidra's leading underscore on decorated names, but only when it
+    # actually precedes a known prefix — "_init" must keep its underscore.
+    for prefix in R2_NAME_PREFIXES:
+        if candidate.startswith(prefix):
+            return candidate[len(prefix) :]
+        if candidate.startswith("_" + prefix):
+            return candidate[len(prefix) + 1 :]
+    return candidate
+
+
+def sanitize_c_identifier(name: str, fallback: str = "func") -> str:
+    """Turn any radare2 symbol name into a legal, non-reserved C identifier.
+
+    Radare2 names routinely contain dots (``sym._init``, ``entry.fini0``) which
+    are not valid in C.  Anything that reaches a declaration, a definition, or a
+    filename must go through here first.
+    """
+    ident = strip_r2_prefix(name)
+    ident = re.sub(r"[^a-zA-Z0-9_]", "_", ident)
+    if not ident or ident.strip("_") == "":
+        ident = fallback
+    if ident[0].isdigit():
+        ident = f"{fallback}_{ident}"
+    if ident in C_KEYWORDS:
+        ident = f"{ident}_"
+    return ident
+
+
 # Map imported function names to their standard C headers
 IMPORT_TO_HEADER = {
     "printf": "stdio.h",
@@ -74,12 +137,36 @@ IMPORT_TO_HEADER = {
     "fscanf": "stdio.h",
     "sscanf": "stdio.h",
     "perror": "stdio.h",
+    "setvbuf": "stdio.h",
+    "setbuf": "stdio.h",
+    "fflush": "stdio.h",
+    "vfprintf": "stdio.h",
+    "vsprintf": "stdio.h",
+    "vsnprintf": "stdio.h",
+    "vprintf": "stdio.h",
+    "fgetc": "stdio.h",
+    "fputc": "stdio.h",
+    "ungetc": "stdio.h",
+    "feof": "stdio.h",
+    "ferror": "stdio.h",
+    "clearerr": "stdio.h",
+    "freopen": "stdio.h",
+    "remove": "stdio.h",
+    "rename": "stdio.h",
+    "tmpfile": "stdio.h",
+    "popen": "stdio.h",
+    "pclose": "stdio.h",
+    "fdopen": "stdio.h",
+    "fileno": "stdio.h",
+    "getline": "stdio.h",
     "malloc": "stdlib.h",
     "calloc": "stdlib.h",
     "realloc": "stdlib.h",
     "free": "stdlib.h",
     "exit": "stdlib.h",
     "abort": "stdlib.h",
+    "atexit": "stdlib.h",
+    "on_exit": "stdlib.h",
     "atoi": "stdlib.h",
     "atol": "stdlib.h",
     "atof": "stdlib.h",
@@ -108,6 +195,36 @@ IMPORT_TO_HEADER = {
     "memcmp": "string.h",
     "strtok": "string.h",
     "strdup": "string.h",
+    "strndup": "string.h",
+    "strnlen": "string.h",
+    "strcspn": "string.h",
+    "strspn": "string.h",
+    "strpbrk": "string.h",
+    "strerror": "string.h",
+    "memchr": "string.h",
+    "strcasecmp": "strings.h",
+    "strncasecmp": "strings.h",
+    "bzero": "strings.h",
+    "isalpha": "ctype.h",
+    "isdigit": "ctype.h",
+    "isalnum": "ctype.h",
+    "isspace": "ctype.h",
+    "isupper": "ctype.h",
+    "islower": "ctype.h",
+    "isprint": "ctype.h",
+    "toupper": "ctype.h",
+    "tolower": "ctype.h",
+    "strtoll": "stdlib.h",
+    "strtoull": "stdlib.h",
+    "strtod": "stdlib.h",
+    "atoll": "stdlib.h",
+    "labs": "stdlib.h",
+    "div": "stdlib.h",
+    "mkstemp": "stdlib.h",
+    "realpath": "stdlib.h",
+    "setenv": "stdlib.h",
+    "unsetenv": "stdlib.h",
+    "putenv": "stdlib.h",
     "open": "fcntl.h",
     "close": "unistd.h",
     "read": "unistd.h",
@@ -120,6 +237,33 @@ IMPORT_TO_HEADER = {
     "dup2": "unistd.h",
     "sleep": "unistd.h",
     "getpid": "unistd.h",
+    "_exit": "unistd.h",
+    "usleep": "unistd.h",
+    "unlink": "unistd.h",
+    "access": "unistd.h",
+    "chdir": "unistd.h",
+    "getcwd": "unistd.h",
+    "getuid": "unistd.h",
+    "geteuid": "unistd.h",
+    "setuid": "unistd.h",
+    "setgid": "unistd.h",
+    "fsync": "unistd.h",
+    "ftruncate": "unistd.h",
+    "alarm": "unistd.h",
+    "execv": "unistd.h",
+    "execl": "unistd.h",
+    "execlp": "unistd.h",
+    "execvp": "unistd.h",
+    "waitpid": "sys/wait.h",
+    "wait": "sys/wait.h",
+    "stat": "sys/stat.h",
+    "fstat": "sys/stat.h",
+    "lstat": "sys/stat.h",
+    "chmod": "sys/stat.h",
+    "mkdir": "sys/stat.h",
+    "umask": "sys/stat.h",
+    "fcntl": "fcntl.h",
+    "openat": "fcntl.h",
     "socket": "sys/socket.h",
     "connect": "sys/socket.h",
     "bind": "sys/socket.h",
@@ -128,6 +272,28 @@ IMPORT_TO_HEADER = {
     "send": "sys/socket.h",
     "recv": "sys/socket.h",
     "setsockopt": "sys/socket.h",
+    "getsockopt": "sys/socket.h",
+    "sendto": "sys/socket.h",
+    "recvfrom": "sys/socket.h",
+    "shutdown": "sys/socket.h",
+    "getaddrinfo": "netdb.h",
+    "freeaddrinfo": "netdb.h",
+    "gethostbyname": "netdb.h",
+    "inet_addr": "arpa/inet.h",
+    "inet_ntoa": "arpa/inet.h",
+    "inet_pton": "arpa/inet.h",
+    "inet_ntop": "arpa/inet.h",
+    "htons": "arpa/inet.h",
+    "htonl": "arpa/inet.h",
+    "ntohs": "arpa/inet.h",
+    "ntohl": "arpa/inet.h",
+    "syslog": "syslog.h",
+    "openlog": "syslog.h",
+    "closelog": "syslog.h",
+    "dlopen": "dlfcn.h",
+    "dlsym": "dlfcn.h",
+    "dlclose": "dlfcn.h",
+    "dlerror": "dlfcn.h",
     "pthread_create": "pthread.h",
     "pthread_join": "pthread.h",
     "pthread_mutex_lock": "pthread.h",
@@ -141,6 +307,89 @@ IMPORT_TO_HEADER = {
     "difftime": "time.h",
     "localtime": "time.h",
     "strftime": "time.h",
+}
+
+
+# Runtime symbols already declared by the generated intrinsics header; emitting
+# a second declaration for them would conflict.
+RUNTIME_DECLARED = {
+    "__dso_handle",
+    "__gmon_start__",
+    "_ITM_deregisterTMCloneTable",
+    "_ITM_registerTMCloneTable",
+    "__cxa_finalize",
+    "__stack_chk_fail",
+    "__frame_base",
+}
+
+# C-runtime startup/teardown stubs the toolchain links into every binary.  They
+# are compiler-generated boilerplate, identical across programs, and can never
+# hold an application vulnerability — so they are excluded from reconstruction
+# entirely.  Decompiling them produces some of the worst output in the pipeline
+# (pointer arithmetic on linker-provided symbols that r2 mislabels), and paying
+# an LLM call per function to rewrite them is wasted money.
+CRT_FUNCTIONS = {
+    "_start",
+    "__libc_start_main",
+    "__libc_csu_init",
+    "__libc_csu_fini",
+    "_init",
+    "_fini",
+    "__do_global_dtors_aux",
+    "__do_global_ctors_aux",
+    "register_tm_clones",
+    "deregister_tm_clones",
+    "frame_dummy",
+    "__stack_chk_fail",
+    "__gmon_start__",
+    "__cxa_finalize",
+    "_dl_relocate_static_pie",
+    "entry0",
+    "fini0",
+    "init0",
+    "_ITM_registerTMCloneTable",
+    "_ITM_deregisterTMCloneTable",
+}
+
+# Global objects that the standard headers already declare.  A dynamically
+# linked ELF carries copy relocations for these in .bss, so they show up as
+# ordinary data symbols — emitting them as byte arrays collides with the real
+# declaration (e.g. "const uint8_t stdout[]" vs "FILE *stdout").
+# Sections whose contents the program cannot modify at runtime.  Data objects
+# living anywhere else (.data, .bss) must not be emitted as `const`, or code
+# that writes to them becomes an "assignment of read-only location" error.
+READ_ONLY_SECTIONS = (".rodata", ".rdata", ".text", ".init", ".fini")
+
+# Smallest function worth decompiling, in bytes.  Anything below this is a jump
+# thunk with no body to analyze.  Kept low deliberately: on a stripped binary an
+# aggressive threshold silently discards real application code, and a scanner
+# cannot report a vulnerability in a function it never received.
+DEFAULT_MIN_FUNCTION_SIZE = 8
+
+
+def data_object_qualifier(section: str) -> str:
+    """Return the C qualifier prefix appropriate for a data object's section."""
+    return "const " if section.startswith(READ_ONLY_SECTIONS) else ""
+
+
+LIBC_GLOBALS = {
+    "stdout",
+    "stderr",
+    "stdin",
+    "environ",
+    "__environ",
+    "errno",
+    "optarg",
+    "optind",
+    "opterr",
+    "optopt",
+    "timezone",
+    "daylight",
+    "tzname",
+    "sys_errlist",
+    "sys_nerr",
+    "program_invocation_name",
+    "program_invocation_short_name",
 }
 
 
@@ -163,30 +412,12 @@ class RenameMap:
     @staticmethod
     def _strip_import_prefix(name: str) -> str:
         """Remove radare2 import prefixes like sym.imp. from a name."""
-        for prefix in ("sym.imp.", "sym.", "reloc.", "imp."):
-            if name.startswith(prefix):
-                return name[len(prefix) :]
-        return name
+        return strip_r2_prefix(name)
 
     # Runtime/linker functions that should never be renamed
-    _SKIP_FUNCTIONS = {
-        "main",
-        "_start",
-        "__libc_start_main",
-        "__libc_csu_init",
-        "__libc_csu_fini",
-        "_init",
-        "_fini",
-        "__do_global_dtors_aux",
-        "register_tm_clones",
-        "deregister_tm_clones",
-        "frame_dummy",
-        "__stack_chk_fail",
-        "__gmon_start__",
-        "__cxa_finalize",
-        "_dl_relocate_static_pie",
-        "__do_global_ctors_aux",
-    }
+    # "main" keeps its name because callers and readers expect it; the rest are
+    # the CRT stubs, which are excluded from reconstruction anyway.
+    _SKIP_FUNCTIONS = CRT_FUNCTIONS | {"main"}
 
     def should_rename_function(self, name: str) -> bool:
         """Check whether a function name should be sent for AI renaming.
@@ -245,13 +476,24 @@ class RenameMap:
         if not self.function_renames:
             return code
 
+        # Renames are keyed by the raw radare2 name ("sym.parse_header"), but
+        # clean_decompiler_output has already stripped that prefix from the
+        # code body ("parse_header").  Match both spellings so the rename lands
+        # either way.
+        aliases: List[tuple] = []
+        for old_name, new_name in self.function_renames.items():
+            aliases.append((old_name, new_name))
+            stripped = strip_r2_prefix(old_name)
+            if stripped and stripped != old_name:
+                aliases.append((stripped, new_name))
+
         # Sort by length descending to prevent substring collisions
-        sorted_renames = sorted(
-            self.function_renames.items(), key=lambda x: len(x[0]), reverse=True
-        )
-        for old_name, new_name in sorted_renames:
+        aliases.sort(key=lambda x: len(x[0]), reverse=True)
+        for old_name, new_name in aliases:
+            if old_name == new_name:
+                continue
             # Use word boundaries; escape the old name for regex safety
-            pattern = r"\b" + re.escape(old_name) + r"\b"
+            pattern = r"(?<![\w.])" + re.escape(old_name) + r"\b"
             code = re.sub(pattern, new_name, code)
         return code
 
@@ -268,11 +510,55 @@ class RenameMap:
         return code
 
 
-def clean_decompiler_output(code: str) -> str:
+# Ghidra emits the return-address store before nearly every call:
+#     *(*0x20 - 0x20) = 0x21cf;
+#     *(puVar7 - 8)   = 0x2202;
+# These are stack bookkeeping, not program logic.  Left in place they read as
+# pointer writes, so a taint engine follows them and invents dataflow around
+# every call site.  Anchored narrowly: a dereference of an expression
+# containing a subtraction, assigned a bare hex constant.
+_FRAME_STORE_RE = re.compile(r"^\s*\*\((?=[^)]*-)[^)]*\)\s*=\s*0x[0-9a-fA-F]+;\s*$")
+
+# "puVar7 = puVar7;" — no-op left behind by Ghidra's stack modelling.
+_SELF_ASSIGN_RE = re.compile(r"^\s*(\w+)\s*=\s*\1\s*;\s*$")
+
+# Ghidra renders the stack-pointer register as a dereference of a small
+# absolute address ("*0x20"), which is not valid C.  Only rewrite it in operand
+# position (after '=', '(' or ',') so genuine multiplication like "n *0x20"
+# is left alone.
+_FRAME_BASE_RE = re.compile(r"(?<=[=(,])(\s*)\*0x[0-9a-fA-F]+\b")
+
+# Ghidra names raw stack slots "stack0xfffffffffffffff8", where the hex is a
+# two's-complement byte offset from the frame base.  Rewriting it as arithmetic
+# on __frame_base keeps the meaning and removes an undeclared identifier.
+_STACK_SLOT_RE = re.compile(r"(&?)\bstack0x([0-9a-fA-F]+)\b")
+
+# GCC mangles function-local statics as "completed.0".  A dot is not legal in
+# an identifier, and the numeric suffix means this can never be a member access.
+_LOCAL_STATIC_RE = re.compile(r"\b(\w+)\.(\d+)\b")
+
+
+def _stack_slot_to_frame_offset(m: re.Match) -> str:
+    """Rewrite ``stack0xNNN`` as an offset from ``__frame_base``."""
+    took_address, raw = m.group(1), m.group(2)
+    value = int(raw, 16)
+    if value >= 1 << 63:  # two's-complement negative offset
+        value -= 1 << 64
+    sign = "-" if value < 0 else "+"
+    expr = f"(__frame_base {sign} {abs(value)})"
+    return expr if took_address else f"(*{expr})"
+
+
+def clean_decompiler_output(code: str, str_map: Dict[str, str] = None) -> str:
     """Clean up radare2 / Ghidra decompiler artifacts to produce cleaner C code.
 
     The goal is output that reads as close to hand-written C as possible so
     that SAST scanners and human reviewers can work with it directly.
+
+    Args:
+        code: Raw decompiler output.
+        str_map: Optional ``{flag_name: literal}`` mapping used to resolve
+            ``str.XXX`` references back to their true contents.
     """
     lines = code.split("\n")
     cleaned: List[str] = []
@@ -286,21 +572,24 @@ def clean_decompiler_output(code: str) -> str:
         # Remove Ghidra/r2 WARNING comments that leak decompiler internals
         if stripped.startswith("// WARNING:"):
             continue
+        # Remove stack bookkeeping that would otherwise pollute dataflow
+        if _FRAME_STORE_RE.match(line) or _SELF_ASSIGN_RE.match(line):
+            continue
+
+        line = _FRAME_BASE_RE.sub(r"\1__frame_base", line)
+        line = _STACK_SLOT_RE.sub(_stack_slot_to_frame_offset, line)
+        line = _LOCAL_STATIC_RE.sub(r"\1_\2", line)
 
         # ── Symbol prefix cleanup ──────────────────────────────────────
-        # sym.imp.printf  →  printf
-        line = re.sub(r"\bsym\.imp\.(\w+)", r"\1", line)
-        # sym._init  →  _init
-        line = re.sub(r"\bsym\.(\w+)", r"\1", line)
-        # loc.imp.__register_frame_info → __register_frame_info
-        line = re.sub(r"\bloc\.imp\.(\w+)", r"\1", line)
-        line = re.sub(r"\bloc\.(\w+)", r"\1", line)
-        # reloc. prefixes
-        line = re.sub(r"\breloc\.(\w+)", r"\1", line)
-        # obj. prefixes for data objects
-        line = re.sub(r"\bobj\.(\w+)", r"\1", line)
-        # str. prefixes → C string literals (handle dots/underscores in name)
-        line = re.sub(r"\bstr\.([\w.]+)", _str_ref_to_literal, line)
+        # str. references become literals, so they must be resolved before the
+        # generic symbol rule below strips the prefix and loses the flag name.
+        line = re.sub(
+            r"(?<![A-Za-z0-9])_?str\.([\w.]+)",
+            lambda m: _str_ref_to_literal(m, str_map),
+            line,
+        )
+        # sym.imp.printf → printf, _reloc.stdout → stdout, entry.fini0 → fini0
+        line = R2_SYMBOL_RE.sub(lambda m: m.group(1) or m.group(2), line)
 
         # ── Address / hex annotations ──────────────────────────────────
         # Leading address annotations "0x00401234  code…"
@@ -317,19 +606,173 @@ def clean_decompiler_output(code: str) -> str:
     return "\n".join(cleaned)
 
 
-def _str_ref_to_literal(m: re.Match) -> str:
+def escape_c_string(value: str) -> str:
+    """Escape a Python string so it is a valid C string-literal body."""
+    out = []
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\0":
+            out.append("\\0")
+        elif 32 <= ord(ch) < 127:
+            out.append(ch)
+        else:
+            out.append(f"\\x{ord(ch):02x}")
+    return "".join(out)
+
+
+# Byte width → C fixed-width type suffix, for the intrinsic definitions below.
+_INT_WIDTHS = (1, 2, 4, 8)
+
+INTRINSICS_HEADER_NAME = "decompiler_intrinsics.h"
+
+
+def generate_intrinsics_header() -> str:
+    """Emit declarations for the helper intrinsics Ghidra's decompiler uses.
+
+    ``pdg`` output calls SBORROW4, CARRY8, CONCAT44 and friends, none of which
+    exist in C.  Definitions preserve the real semantics rather than stubbing
+    them out, so control flow through these conditions stays faithful.
+    """
+    lines = [
+        "#ifndef DECOMPILER_INTRINSICS_H",
+        "#define DECOMPILER_INTRINSICS_H",
+        "",
+        "#include <stdint.h>",
+        "#include <stdbool.h>",
+        "",
+        "/* Helper operations emitted by the Ghidra decompiler (radare2 'pdg'). */",
+        "",
+        "/* Stack-pointer pseudo-register; Ghidra renders it as a dereference of a",
+        "   small absolute address (*0x20), which is not representable in C. */",
+        "extern unsigned char *__frame_base;",
+        "",
+        "/* Runtime symbols referenced by the glibc init/fini stubs that appear in",
+        "   essentially every dynamically linked ELF. */",
+        "extern void *__dso_handle;",
+        "extern void __gmon_start__(void);",
+        "extern void _ITM_deregisterTMCloneTable(void);",
+        "extern void _ITM_registerTMCloneTable(void);",
+        "extern int __cxa_finalize(void *d);",
+        "extern void __stack_chk_fail(void);",
+        "",
+    ]
+
+    lines.append("/* Signed overflow of a - b */")
+    for n in _INT_WIDTHS:
+        t = f"int{n * 8}_t"
+        lines.append(
+            f"#define SBORROW{n}(a, b) "
+            f"((( ({t})(a) ^ ({t})(b) ) & ( ({t})(a) ^ ({t})(({t})(a) - ({t})(b)) )) < 0)"
+        )
+    lines.append("")
+
+    lines.append("/* Unsigned carry out of a + b */")
+    for n in _INT_WIDTHS:
+        u = f"uint{n * 8}_t"
+        lines.append(f"#define CARRY{n}(a, b) (({u})(({u})(a) + ({u})(b)) < ({u})(a))")
+    lines.append("")
+
+    lines.append("/* Signed overflow of a + b */")
+    for n in _INT_WIDTHS:
+        t = f"int{n * 8}_t"
+        lines.append(
+            f"#define SCARRY{n}(a, b) "
+            f"((( ({t})(a) ^ ({t})(({t})(a) + ({t})(b)) ) & "
+            f"( ({t})(b) ^ ({t})(({t})(a) + ({t})(b)) )) < 0)"
+        )
+    lines.append("")
+
+    lines.append("/* Concatenate a high and low part into a wider value */")
+    for hi in _INT_WIDTHS:
+        for lo in _INT_WIDTHS:
+            total = hi + lo
+            if total not in _INT_WIDTHS:
+                continue
+            wide = f"uint{total * 8}_t"
+            lines.append(
+                f"#define CONCAT{hi}{lo}(hi, lo) "
+                f"((({wide})(uint{hi * 8}_t)(hi) << {lo * 8}) | "
+                f"({wide})(uint{lo * 8}_t)(lo))"
+            )
+    lines.append("")
+
+    lines.append("/* Extract 'n' bytes from a wider value at a byte offset */")
+    for src in _INT_WIDTHS:
+        for dst in _INT_WIDTHS:
+            if dst >= src:
+                continue
+            lines.append(
+                f"#define SUB{src}{dst}(v, off) "
+                f"((uint{dst * 8}_t)((uint{src * 8}_t)(v) >> ((off) * 8)))"
+            )
+    lines.append("")
+
+    lines.append("/* Zero- and sign-extension */")
+    for src in _INT_WIDTHS:
+        for dst in _INT_WIDTHS:
+            if dst <= src:
+                continue
+            lines.append(
+                f"#define ZEXT{src}{dst}(v) ((uint{dst * 8}_t)(uint{src * 8}_t)(v))"
+            )
+            lines.append(
+                f"#define SEXT{src}{dst}(v) ((int{dst * 8}_t)(int{src * 8}_t)(v))"
+            )
+    lines.append("")
+
+    lines.extend(
+        [
+            "/* Population count */",
+            "static inline int POPCOUNT(uint64_t v)",
+            "{",
+            "    int n = 0;",
+            "    while (v) { n += (int)(v & 1u); v >>= 1; }",
+            "    return n;",
+            "}",
+            "",
+            "#endif /* DECOMPILER_INTRINSICS_H */",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _str_ref_to_literal(m: re.Match, str_map: Dict[str, str] = None) -> str:
     """Convert a ``str.XXX`` reference into a C string literal.
 
-    Radare2 encodes special characters in string flag names:
-    dots → ``.``, underscores → ``_``, etc.  This reverses the most
-    common encodings to produce a readable literal.
+    Radare2's flag name is a lossy encoding of the string: spaces and
+    punctuation collapse to underscores and apostrophes are dropped entirely,
+    so ``str.Torment__Beacon_of_Twilights_End`` cannot be reversed back into
+    "Torment, Beacon of Twilight's End".  When a flag→content map is available
+    we look the real string up; guessing from the name is the last resort.
+
+    This matters beyond readability: format strings and URL paths are exactly
+    what a SAST scanner keys on to identify sources and sinks.
     """
     raw = m.group(1)
-    # Radare2 replaces spaces with underscores and dots with dots
-    readable = raw.replace("_", " ").replace(".", " ")
-    # Escape for C
-    readable = readable.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{readable}"'
+    if str_map:
+        literal = str_map.get(f"str.{raw}")
+        if literal is not None:
+            return f'"{escape_c_string(literal)}"'
+
+    # Unresolvable.  Deliberately do NOT approximate the content from the flag
+    # name: a plausible-but-wrong literal is worse than an obvious gap, because
+    # a SAST scanner reads these values as real data.  Emit a reference to the
+    # string object instead and let the missing declaration surface it.
+    logging.getLogger(__name__).warning(
+        f"Unresolved string reference str.{raw}; emitting a symbol reference "
+        f"rather than guessing its contents"
+    )
+    return f"str_{sanitize_c_identifier(raw, fallback='unresolved')}"
 
 
 def _topo_sort_functions(
@@ -540,6 +983,12 @@ class ProjectWriter:
         header_path = os.path.join(self.output_dir, "reconstructed.h")
         source_path = os.path.join(self.output_dir, "reconstructed.c")
 
+        # Sits next to the types header so the relative #include resolves.
+        with open(
+            os.path.join(self.output_dir, INTRINSICS_HEADER_NAME), "w", encoding="utf-8"
+        ) as f:
+            f.write(generate_intrinsics_header())
+
         # Header combines types + function prototypes
         types_content = self._generate_types_header(
             imports,
@@ -603,6 +1052,12 @@ class ProjectWriter:
         src_dir = os.path.join(self.output_dir, "src")
         os.makedirs(include_dir, exist_ok=True)
         os.makedirs(src_dir, exist_ok=True)
+
+        # Write decompiler_intrinsics.h (SBORROW4, CONCAT44, __frame_base, …)
+        with open(
+            os.path.join(include_dir, INTRINSICS_HEADER_NAME), "w", encoding="utf-8"
+        ) as f:
+            f.write(generate_intrinsics_header())
 
         # Write types.h (includes, type aliases, structs, import externs)
         types_content = self._generate_types_header(
@@ -701,17 +1156,25 @@ class ProjectWriter:
 
         for func_name in sorted(decompiled.keys()):
             data = decompiled[func_name]
-            renamed = rename_map.function_renames.get(func_name, func_name)
+            # Never fall through to the raw radare2 name: "sym._init" and
+            # "entry.fini0" contain dots and are not legal C identifiers.
+            renamed = rename_map.function_renames.get(
+                func_name
+            ) or sanitize_c_identifier(func_name)
             address = data.get("address", "unknown")
 
-            # Prefer radare2-recovered signature, fall back to code parsing
-            r2_sig = signatures.get(func_name, "")
-            if r2_sig:
-                proto = self._apply_rename_to_signature(r2_sig, renamed)
-            else:
-                proto = self._extract_prototype(
-                    data.get("renamed_code", data.get("code", "")), renamed
-                )
+            # The definition is the source of truth: whatever is emitted into
+            # the .c file is what the prototype has to agree with.  radare2's
+            # recovered signature is often richer (it recovers argument types
+            # the decompiler dropped) but it can disagree with the definition,
+            # and a conflicting declaration helps nobody — so it is only used
+            # when the definition yields nothing parseable.
+            body = data.get("renamed_code", data.get("code", ""))
+            proto = self._extract_prototype(body, renamed)
+            if proto == f"void {renamed}(void)":
+                r2_sig = signatures.get(func_name, "")
+                if r2_sig:
+                    proto = self._apply_rename_to_signature(r2_sig, renamed)
             lines.append(f"/* {address} */ {proto};")
 
         lines.extend(["", f"#endif /* {guard} */", ""])
@@ -720,10 +1183,17 @@ class ProjectWriter:
     @staticmethod
     def _apply_rename_to_signature(sig: str, display_name: str) -> str:
         """Replace the function name inside a radare2 signature with the renamed version."""
+        # radare2's 'afs' emits a trailing semicolon and a space before the
+        # parameter list: "int main (int argc, char **argv, char **envp);".
+        # The pattern is anchored on ')', so the semicolon has to come off first
+        # or every signature silently degrades to "void name(void)" — throwing
+        # away the parameter types that taint tracking starts from.
+        sig = sig.strip().rstrip(";").strip()
         # Signature looks like "int fcn.00001234(int arg1, char *arg2)"
-        m = re.match(r"^([\w][\w\s\*]*?)\s+\w[\w.]*\s*(\(.*\))$", sig)
+        m = re.match(r"^([\w][\w\s\*]*?)\s+[\w.]+\s*(\(.*\))$", sig)
         if m:
-            return f"{m.group(1).strip()} {display_name}{m.group(2)}"
+            params = re.sub(r"\bsym\.|\bfcn\.", "", m.group(2))
+            return f"{m.group(1).strip()} {display_name}{params}"
         return f"void {display_name}(void)"
 
     def _generate_types_header(
@@ -757,6 +1227,10 @@ class ProjectWriter:
 
         for header in sorted(needed_headers):
             lines.append(f"#include <{header}>")
+
+        # Helper operations the decompiler emits (SBORROW4, CONCAT44, …)
+        lines.append("")
+        lines.append(f'#include "{INTRINSICS_HEADER_NAME}"')
 
         # ── Decompiler type aliases ────────────────────────────────────
         lines.extend(
@@ -810,17 +1284,27 @@ class ProjectWriter:
                 lines.append("")
 
         # ── Extern declarations for imported functions ─────────────────
+        # Anything covered by a standard header is already declared correctly by
+        # the #include above.  Re-declaring it as "extern void printf();" is a
+        # hard compile error (conflicting types) and, worse, throws away the
+        # signatures of exactly the functions a taint engine treats as sinks.
         import_names_seen: Set[str] = set()
         import_decls = []
         for imp in imports:
             bare = RenameMap._strip_import_prefix(imp.get("name", ""))
-            if bare in import_names_seen or not bare:
+            if not bare or bare in import_names_seen:
                 continue
             import_names_seen.add(bare)
-            import_decls.append(f"extern void {bare}();")
+            if bare in IMPORT_TO_HEADER or bare in RUNTIME_DECLARED:
+                continue
+            if not re.fullmatch(r"[A-Za-z_]\w*", bare):
+                continue
+            # Unprototyped declaration: usable by callers passing any arguments,
+            # and it does not contradict a real declaration if one turns up.
+            import_decls.append(f"extern int {bare}();")
 
         if import_decls:
-            lines.append("/* Imported library functions */")
+            lines.append("/* Imported functions with no standard-header declaration */")
             for decl in sorted(import_decls):
                 lines.append(decl)
             lines.append("")
@@ -869,12 +1353,11 @@ class ProjectWriter:
             for obj in data_objects:
                 name = obj.get("name", "")
                 size = obj.get("size", 0)
-                c_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
-                if c_name and c_name[0].isdigit():
-                    c_name = f"data_{c_name}"
-                if not c_name or size <= 0:
+                if not name or size <= 0:
                     continue
-                lines.append(f"extern const uint8_t {c_name}[];")
+                c_name = sanitize_c_identifier(name, fallback="data")
+                qualifier = data_object_qualifier(obj.get("section", ""))
+                lines.append(f"extern {qualifier}uint8_t {c_name}[];")
             lines.append("")
 
         lines.extend(["#endif /* GLOBALS_H */", ""])
@@ -882,26 +1365,26 @@ class ProjectWriter:
 
     @staticmethod
     def _extract_prototype(code: str, display_name: str) -> str:
-        """Try to extract a function prototype from decompiled code.
+        """Derive a prototype from the function's own definition.
 
-        Looks for the first line matching `return_type name(params)` before
-        the opening brace.  Falls back to `void display_name(void)`.
+        Read from the definition rather than guessed: a prototype that
+        disagrees with the definition it describes is a conflicting
+        declaration, which is worse than having no prototype at all.  Only the
+        text before the opening brace is considered, so a call inside the body
+        can never be mistaken for the signature.
         """
-        # Match patterns like: int32_t func_name(int param1, char *param2)
-        # or: void func_name(void)
-        proto_re = re.compile(
-            r"^[ \t]*([\w][\w\s\*]*?)\s+"  # return type
-            r"(\w+)"  # function name
-            r"\s*(\([^)]*\))",  # parameter list
-            re.MULTILINE,
+        head = code.split("{", 1)[0]
+        head = re.sub(r"/\*.*?\*/", " ", head, flags=re.DOTALL)
+        head = " ".join(
+            line
+            for line in head.splitlines()
+            if line.strip() and not line.strip().startswith("//")
         )
-        for m in proto_re.finditer(code):
-            ret_type = m.group(1).strip()
-            params = m.group(3).strip()
-            # Skip if this matched a function call inside the body
-            # (heuristic: return type should be a type keyword or contain *)
-            if ret_type and not ret_type.startswith("//"):
-                return f"{ret_type} {display_name}{params}"
+        head = " ".join(head.split())
+
+        m = re.match(r"^(.*?)\b[A-Za-z_]\w*\s*(\(.*\))$", head)
+        if m and m.group(1).strip():
+            return f"{m.group(1).strip()} {display_name}{m.group(2)}"
         return f"void {display_name}(void)"
 
     @staticmethod
@@ -988,15 +1471,14 @@ class ProjectWriter:
             section = obj.get("section", "")
             hex_bytes = obj.get("hex_bytes", "")
 
-            # Clean the symbol name for C
-            c_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
-            if c_name and c_name[0].isdigit():
-                c_name = f"data_{c_name}"
+            c_name = sanitize_c_identifier(name, fallback="data")
+            # Must match the qualifier used for the extern in globals.h.
+            qualifier = data_object_qualifier(section)
 
             lines.append(f"/* {addr} [{section}] size={size} */")
 
             if not hex_bytes:
-                lines.append(f"uint8_t {c_name}[{size}]; /* no data read */")
+                lines.append(f"{qualifier}uint8_t {c_name}[{size}]; /* no data read */")
                 lines.append("")
                 continue
 
@@ -1009,12 +1491,12 @@ class ProjectWriter:
                     byte_values.append(f"0x{byte_hex}")
 
             if not byte_values:
-                lines.append(f"uint8_t {c_name}[{size}]; /* empty */")
+                lines.append(f"{qualifier}uint8_t {c_name}[{size}]; /* empty */")
                 lines.append("")
                 continue
 
             # Format as a C byte array, 16 bytes per line
-            lines.append(f"const uint8_t {c_name}[{len(byte_values)}] = {{")
+            lines.append(f"{qualifier}uint8_t {c_name}[{len(byte_values)}] = {{")
             for k in range(0, len(byte_values), 16):
                 chunk = byte_values[k : k + 16]
                 prefix = "    "
@@ -1060,10 +1542,10 @@ class ProjectWriter:
 
         # ── Makefile ───────────────────────────────────────────────────
         file_name = self.binary_info.get("file_name", "")
-        is_shared = any(
-            file_name.endswith(ext)
-            for ext in (".so", ".dll", ".dylib")
-        ) or ".so." in file_name
+        is_shared = (
+            any(file_name.endswith(ext) for ext in (".so", ".dll", ".dylib"))
+            or ".so." in file_name
+        )
 
         mk = [
             f"# Makefile — reconstructed from {self.binary_info.get('file_name', 'unknown')}",
@@ -1111,10 +1593,10 @@ class ProjectWriter:
 
         # ── CMakeLists.txt ─────────────────────────────────────────────
         file_name = self.binary_info.get("file_name", "")
-        is_shared = any(
-            file_name.endswith(ext)
-            for ext in (".so", ".dll", ".dylib")
-        ) or ".so." in file_name
+        is_shared = (
+            any(file_name.endswith(ext) for ext in (".so", ".dll", ".dylib"))
+            or ".so." in file_name
+        )
 
         cmake = [
             "cmake_minimum_required(VERSION 3.10)",
@@ -1143,6 +1625,31 @@ class ProjectWriter:
             f.write("\n".join(cmake))
 
 
+@dataclass(frozen=True)
+class RewriteOutcome:
+    """What the AI rewrite pass actually managed to do.
+
+    The counts are not bookkeeping: when the LLM provider is unreachable,
+    ``rewrite_function`` returns None for every function and the pipeline would
+    otherwise emit raw decompiler output and report success. Callers feeding a
+    SAST scanner need to be able to tell that apart from a real rewrite.
+    """
+
+    defines: Tuple[str, ...]
+    structs: Tuple[str, ...]
+    attempted: int
+    succeeded: int
+
+    @property
+    def failed(self) -> int:
+        return self.attempted - self.succeeded
+
+    @property
+    def mostly_failed(self) -> bool:
+        """True when less than half the functions were rewritten."""
+        return self.attempted > 0 and self.succeeded * 2 < self.attempted
+
+
 class Reconstructor:
     """Orchestrates the full binary reconstruction pipeline."""
 
@@ -1161,8 +1668,18 @@ class Reconstructor:
         single_file: bool = False,
         force: bool = False,
         max_function_size: int = 10000,
+        min_function_size: int = DEFAULT_MIN_FUNCTION_SIZE,
+        require_rewrite: bool = False,
+        require_parseable: bool = False,
     ) -> bool:
         """Run the full reconstruction pipeline.
+
+        Args:
+            require_rewrite: Fail instead of emitting raw decompiler output when
+                the AI rewrite pass largely fails (typically a provider outage).
+            require_parseable: Fail when any emitted source file does not parse.
+                Off by default because decompiled code is rarely perfect and a
+                partially-parseable project still yields useful scan results.
 
         Returns True on success, False on failure.
         """
@@ -1211,6 +1728,10 @@ class Reconstructor:
             data_symbols = self.radare.get_data_symbols()
             sections = self.radare.get_sections()
             detected_types = self.radare.get_detected_types()
+            # Flag name → real string content, so str.XXX references in the
+            # decompiled code resolve to their true literals rather than a
+            # lossy guess reconstructed from the flag name.
+            str_map = self.radare.get_string_flag_map()
 
             print(
                 f"  Found {len(functions)} functions, {len(imports)} imports, "
@@ -1235,7 +1756,17 @@ class Reconstructor:
             # ── Step 4: Decompile all functions ────────────────────────
             print(f"{Fore.BLUE}Decompiling functions...{Style.RESET_ALL}")
             decompiled: Dict[str, Dict] = {}
-            skipped = 0
+            # Skips are recorded with a reason rather than counted: they are
+            # gaps in what the scanner will ever see, so they belong in the
+            # manifest where someone reading a scan result can find them.
+            skipped: List[manifest.SkippedFunction] = []
+
+            def skip(name: str, address: str, size: int, reason: str):
+                skipped.append(
+                    manifest.SkippedFunction(
+                        name=name, address=address, size=size, reason=reason
+                    )
+                )
 
             for func in tqdm(functions, desc="Decompiling", unit="func"):
                 name = func.get("name", "")
@@ -1244,22 +1775,28 @@ class Reconstructor:
 
                 # Skip import trampolines and tiny thunks
                 if any(name.startswith(p) for p in ("sym.imp.", "imp.", "reloc.")):
-                    skipped += 1
+                    skip(name, address, size, "import trampoline")
                     continue
-                if size < 16:
-                    skipped += 1
+                # Skip C-runtime boilerplate: it cannot hold an application
+                # vulnerability, it decompiles badly, and rewriting it costs an
+                # LLM call per function for nothing.
+                if strip_r2_prefix(name) in CRT_FUNCTIONS:
+                    skip(name, address, size, "C-runtime boilerplate")
+                    continue
+                if size < min_function_size:
+                    skip(name, address, size, f"smaller than {min_function_size} bytes")
                     continue
                 if size > max_function_size:
-                    skipped += 1
+                    skip(name, address, size, f"larger than {max_function_size} bytes")
                     continue
 
                 code = self.radare.decompile_function(address, decompiler)
                 if not code or len(code.strip()) < 10:
-                    skipped += 1
+                    skip(name, address, size, "decompiler produced no output")
                     continue
 
                 # Clean decompiler artifacts
-                code = clean_decompiler_output(code)
+                code = clean_decompiler_output(code, str_map=str_map)
 
                 decompiled[name] = {
                     "code": code,
@@ -1268,7 +1805,7 @@ class Reconstructor:
                     "info": func,
                 }
 
-            print(f"  Decompiled {len(decompiled)} functions (skipped {skipped})")
+            print(f"  Decompiled {len(decompiled)} functions (skipped {len(skipped)})")
 
             if not decompiled:
                 print(
@@ -1283,7 +1820,11 @@ class Reconstructor:
             # ── Step 5.5: Build binary context for AI prompts ──────────
             func_names = list(decompiled.keys())
             context = self._build_context(
-                binary_info, imports, exports, strings, func_names,
+                binary_info,
+                imports,
+                exports,
+                strings,
+                func_names,
             )
 
             # ── Step 6: AI renaming ────────────────────────────────────
@@ -1298,6 +1839,14 @@ class Reconstructor:
                     f"{Fore.YELLOW}Skipping AI renaming (--no-rename){Style.RESET_ALL}"
                 )
 
+            # Invariant: every decompiled function has a rename entry holding a
+            # legal C identifier.  Functions the AI declined to rename (imports,
+            # runtime stubs on _SKIP_FUNCTIONS) would otherwise keep their raw
+            # radare2 name — "sym._init", "entry.fini0" — and a dot is not valid
+            # in a C identifier.  Backfilling here means headers, definitions,
+            # and call sites all agree via the single apply_function_renames path.
+            self._backfill_renames(decompiled, rename_map)
+
             # ── Step 7: Apply all renames and produce final code ───────
             for func_name, data in decompiled.items():
                 code = data["code"]
@@ -1306,14 +1855,34 @@ class Reconstructor:
                 data["renamed_code"] = code
 
             # ── Step 7.5: AI code rewrite ──────────────────────────────
-            ai_defines: List[str] = []
-            ai_structs: List[str] = []
+            rewrite = RewriteOutcome((), (), attempted=0, succeeded=0)
             if not no_rewrite:
-                ai_defines, ai_structs = self._do_code_rewrite(decompiled, context)
+                rewrite = self._do_code_rewrite(decompiled, context)
+                # Raw decompiler output is not something to hand a SAST scanner
+                # without saying so. A provider outage makes every call return
+                # None, and the old behaviour was to write the unrewritten code
+                # and exit 0.
+                if rewrite.mostly_failed:
+                    print(
+                        f"{Fore.RED}AI rewrite failed for {rewrite.failed} of "
+                        f"{rewrite.attempted} functions. The output is largely raw "
+                        f"decompiler text.{Style.RESET_ALL}"
+                    )
+                    if require_rewrite:
+                        print(
+                            f"{Fore.RED}Aborting: scanning requires a working rewrite "
+                            f"pass, and uploading raw decompiler output would waste "
+                            f"the scan. Check AI_PROVIDER / AI_API_KEY / AI_BASE_URL "
+                            f"in .env. To produce raw output deliberately, use "
+                            f"'reconstruct --no-rewrite' instead.{Style.RESET_ALL}"
+                        )
+                        return False
             else:
                 print(
                     f"{Fore.YELLOW}Skipping AI rewrite (--no-rewrite){Style.RESET_ALL}"
                 )
+            ai_defines = list(rewrite.defines)
+            ai_structs = list(rewrite.structs)
 
             # ── Step 7.6: AI type inference ────────────────────────────
             if not no_rewrite:
@@ -1349,7 +1918,26 @@ class Reconstructor:
                 ai_defines=ai_defines,
             )
 
-            # ── Step 10: Summary ───────────────────────────────────────
+            # ── Step 10: Validate that the emitted C actually parses ───
+            report = self._validate_output(output_dir, binary_info)
+
+            # ── Step 11: Write the provenance manifest ─────────────────
+            self._write_manifest(
+                output_dir=output_dir,
+                file_path=file_path,
+                binary_info=binary_info,
+                decompiled=decompiled,
+                skipped=skipped,
+                groups=groups,
+                rename_map=rename_map,
+                single_file=single_file,
+                no_rename=no_rename,
+                no_rewrite=no_rewrite,
+                rewrite=rewrite,
+                report=report,
+            )
+
+            # ── Step 12: Summary ───────────────────────────────────────
             # headers + source files + globals.c if present + CMakeLists + Makefile
             has_globals = bool(strings or data_objects)
             file_count = len(groups) + 3  # types.h + functions.h + Makefile
@@ -1364,7 +1952,7 @@ class Reconstructor:
             print(f"  Functions decompiled: {len(decompiled)}")
             print(f"  Functions renamed: {renamed_count}")
             if not no_rewrite:
-                print(f"  Functions rewritten by AI: {len(decompiled)}")
+                print(f"  Functions rewritten by AI: {rewrite.succeeded}")
             print(f"  Strings extracted: {len(strings)}")
             print(f"  Data objects extracted: {len(data_objects)}")
             if all_types:
@@ -1372,6 +1960,14 @@ class Reconstructor:
             if ai_defines:
                 print(f"  #define macros inferred: {len(ai_defines)}")
             print(f"  Files written: {file_count}")
+
+            if report is not None and not report.is_parseable and require_parseable:
+                print(
+                    f"{Fore.RED}Aborting: {len(report.parse_errors)} parse error(s) "
+                    f"remain and --strict was given. A scanner would silently skip "
+                    f"the affected files.{Style.RESET_ALL}"
+                )
+                return False
 
             return True
 
@@ -1415,6 +2011,137 @@ class Reconstructor:
         rename_map.resolve_conflicts()
         print(f"  Renamed {len(rename_map.function_renames)} functions")
 
+    def _write_manifest(
+        self,
+        output_dir: str,
+        file_path: str,
+        binary_info: Dict,
+        decompiled: Dict[str, Dict],
+        skipped: List[manifest.SkippedFunction],
+        groups: Dict[str, List[str]],
+        rename_map: RenameMap,
+        single_file: bool,
+        no_rename: bool,
+        no_rewrite: bool,
+        rewrite: RewriteOutcome,
+        report: Optional[validator.ValidationReport],
+    ):
+        """Record how each emitted symbol maps back to the binary."""
+        if single_file:
+            source_index = dict.fromkeys(decompiled, "reconstructed.c")
+        else:
+            source_index = manifest.build_source_file_index(groups, "src")
+
+        # A function counts as AI-renamed only if the model actually chose the
+        # name; the backfill pass assigns mechanically sanitized names to the
+        # rest, and conflating the two would misrepresent the output.
+        functions = [
+            manifest.ReconstructedFunction(
+                emitted_name=rename_map.function_renames.get(
+                    name, sanitize_c_identifier(name)
+                ),
+                original_name=name,
+                address=data.get("address", "unknown"),
+                size=data.get("size", 0),
+                source_file=source_index.get(name, "unknown"),
+                renamed_by_ai=(not no_rename)
+                and rename_map.function_renames.get(name, name)
+                != sanitize_c_identifier(name),
+                rewritten_by_ai=(not no_rewrite) and "renamed_code" in data,
+            )
+            for name, data in sorted(decompiled.items())
+        ]
+
+        validation = None
+        if report is not None:
+            validation = manifest.ValidationSummary(
+                compiler=report.compiler,
+                files_checked=report.files_checked,
+                parse_errors=len(report.parse_errors),
+                type_errors=len(report.type_errors),
+                is_parseable=report.is_parseable,
+            )
+
+        record = manifest.ReconstructionManifest(
+            binary=manifest.BinaryProvenance(
+                file_name=binary_info.get("file_name", "unknown"),
+                file_path=file_path,
+                sha256=binary_info.get("file_hash", ""),
+                architecture=binary_info.get("architecture", "unknown"),
+                format=binary_info.get("format", "unknown"),
+                entry_point=binary_info.get("entry_point"),
+            ),
+            decompiler=self.radare.active_decompiler,
+            ai_model=None if (no_rename and no_rewrite) else self.ai.model_name,
+            ai_renaming_enabled=not no_rename,
+            ai_rewrite_enabled=not no_rewrite,
+            functions=functions,
+            skipped_functions=list(skipped),
+            validation=validation,
+        )
+        record.write(output_dir)
+        print(
+            f"  Wrote {manifest.MANIFEST_FILENAME} ({len(functions)} functions mapped)"
+        )
+
+    def _validate_output(
+        self, output_dir: str, binary_info: Dict
+    ) -> Optional[validator.ValidationReport]:
+        """Syntax-check the emitted project and write RECONSTRUCTION_REPORT.md.
+
+        Returns None when no compiler is available to check with — the caller
+        must not mistake that for a clean result.
+        """
+        binary_name = binary_info.get("file_name", "unknown")
+        try:
+            report = validator.validate_project(output_dir)
+        except validator.CompilerNotFound as e:
+            print(f"{Fore.YELLOW}Skipping validation: {e}{Style.RESET_ALL}")
+            return None
+
+        with open(
+            os.path.join(output_dir, "RECONSTRUCTION_REPORT.md"), "w", encoding="utf-8"
+        ) as f:
+            f.write(validator.render_report(report, binary_name))
+
+        if report.is_parseable:
+            print(
+                f"{Fore.GREEN}All {report.files_checked} source files parse"
+                f"{Style.RESET_ALL}"
+                + (
+                    f" ({len(report.type_errors)} type errors, which do not block"
+                    f" analysis)"
+                    if report.type_errors
+                    else ""
+                )
+            )
+        else:
+            print(
+                f"{Fore.RED}{len(report.parse_errors)} parse error(s) across "
+                f"{len(report.files_with_parse_errors)} file(s); a scanner will "
+                f"skip those files. See RECONSTRUCTION_REPORT.md{Style.RESET_ALL}"
+            )
+        return report
+
+    @staticmethod
+    def _backfill_renames(decompiled: Dict[str, Dict], rename_map: RenameMap):
+        """Ensure every decompiled function maps to a legal C identifier.
+
+        The AI renaming pass deliberately skips imports and runtime stubs, and
+        it is skipped entirely under ``--no-rename``.  Those functions still
+        need their radare2 namespace prefix removed before they can appear in
+        C source, so give them a mechanically sanitized name.
+        """
+        added = 0
+        for func_name in decompiled:
+            if func_name in rename_map.function_renames:
+                continue
+            rename_map.add_function_rename(func_name, sanitize_c_identifier(func_name))
+            added += 1
+
+        if added:
+            rename_map.resolve_conflicts()
+
     def _do_variable_renaming(
         self, decompiled: Dict[str, Dict], rename_map: RenameMap, context: str = ""
     ):
@@ -1454,7 +2181,9 @@ class Reconstructor:
         for func_name, code in tqdm(candidates, desc="Variable renaming", unit="func"):
             try:
                 display_name = rename_map.function_renames.get(func_name, func_name)
-                var_renames = self.ai.rename_variables(code, display_name, context=context)
+                var_renames = self.ai.rename_variables(
+                    code, display_name, context=context
+                )
                 if var_renames:
                     # Filter out any renames that would create C keyword conflicts
                     safe_renames = {
@@ -1494,13 +2223,16 @@ class Reconstructor:
 
         results = []
         for sym in data_symbols:
-            name = sym.get("name", "")
+            name = strip_r2_prefix(sym.get("name", ""))
             addr = sym.get("vaddr", sym.get("paddr", 0))
             size = sym.get("size", 0)
             if size <= 0 or size > 65536:
                 continue
             # Skip unnamed or trivially small symbols
             if not name or name.startswith("_"):
+                continue
+            # Never redefine an object the standard headers already declare
+            if name in LIBC_GLOBALS:
                 continue
 
             hex_bytes = self.radare.read_bytes_at(hex(addr), size)
@@ -1537,24 +2269,19 @@ class Reconstructor:
 
         # Imports (deduplicated, bare names)
         bare_imports = sorted(
-            {RenameMap._strip_import_prefix(i.get("name", "")) for i in imports}
-            - {""}
+            {RenameMap._strip_import_prefix(i.get("name", "")) for i in imports} - {""}
         )
         if bare_imports:
             lines.append(f"Imports: {', '.join(bare_imports[:40])}")
 
         # Exports
-        export_names = sorted(
-            {e.get("name", "") for e in exports} - {""}
-        )
+        export_names = sorted({e.get("name", "") for e in exports} - {""})
         if export_names:
             lines.append(f"Exports: {', '.join(export_names[:40])}")
 
         # Strings — pick the most informative (longer ones, skip tiny ones)
         str_values = [
-            s.get("string", "")
-            for s in strings
-            if len(s.get("string", "")) >= 4
+            s.get("string", "") for s in strings if len(s.get("string", "")) >= 4
         ]
         # Sort by length descending, take top 50
         str_values.sort(key=len, reverse=True)
@@ -1589,7 +2316,7 @@ class Reconstructor:
 
         if not candidates:
             print("  No functions eligible for AI rewrite.")
-            return [], []
+            return RewriteOutcome((), (), attempted=0, succeeded=0)
 
         print(
             f"{Fore.BLUE}Rewriting {len(candidates)} functions via AI...{Style.RESET_ALL}"
@@ -1597,6 +2324,7 @@ class Reconstructor:
 
         all_defines: List[str] = []
         all_structs: List[str] = []
+        succeeded = 0
 
         for func_name, data in tqdm(candidates, desc="AI rewrite", unit="func"):
             code = data.get("renamed_code", data.get("code", ""))
@@ -1612,6 +2340,7 @@ class Reconstructor:
                 rewritten = result.get("code", "")
                 if rewritten:
                     data["renamed_code"] = rewritten
+                    succeeded += 1
                 all_defines.extend(result.get("defines", []))
                 all_structs.extend(result.get("structs", []))
 
@@ -1619,13 +2348,18 @@ class Reconstructor:
         all_defines = list(dict.fromkeys(all_defines))
         all_structs = list(dict.fromkeys(all_structs))
 
-        print(f"  Rewrote {len(candidates)} functions")
+        print(f"  Rewrote {succeeded} of {len(candidates)} functions")
         if all_structs:
             print(f"  AI inferred {len(all_structs)} type definitions")
         if all_defines:
             print(f"  AI suggested {len(all_defines)} #define macros")
 
-        return all_defines, all_structs
+        return RewriteOutcome(
+            defines=tuple(all_defines),
+            structs=tuple(all_structs),
+            attempted=len(candidates),
+            succeeded=succeeded,
+        )
 
     def _do_type_inference(
         self,

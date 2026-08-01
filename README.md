@@ -4,6 +4,51 @@
 
 ClawMark is an automated binary analysis tool that combines the power of radare2 with artificial intelligence to identify function purposes and detect security vulnerabilities in binary files.
 
+It has two ways of finding bugs. **`analyze`** asks an LLM to review each function's
+disassembly directly. **`reconstruct`** recovers a readable C source project from the
+binary so that a *source-level* SAST scanner can analyze it — and **`scan`** takes that
+one step further, submitting the recovered source to ZeroPath SAST and writing the
+findings back as SARIF.
+
+## Scanning a binary with ZeroPath
+
+```bash
+# One-time: install and authenticate the ZeroPath CLI
+zeropath auth <clientId> <clientSecret>
+
+# Decompile, recover source, upload, and write findings to SARIF
+python clawmark.py scan ./firmware_daemon --sarif findings.sarif
+```
+
+This decompiles the binary, uses an LLM to recover names and types, checks that the
+emitted C actually parses, commits it as a git repository, and uploads it. Every
+finding can be traced back to a binary address through the `MANIFEST.json` written
+alongside the source.
+
+To inspect the recovered source before sending anything to an external service:
+
+```bash
+python clawmark.py scan ./firmware_daemon --no-upload
+python clawmark.py upload ./firmware_daemon_reconstructed --sarif findings.sarif
+```
+
+### What lands in the output directory
+
+| Path | What it is |
+|---|---|
+| `src/*.c`, `include/*.h` | The recovered source, grouped into files by call-graph connectivity |
+| `MANIFEST.json` | Maps every emitted function back to its original symbol, address, and size — and lists every function that was *not* reconstructed, with the reason |
+| `RECONSTRUCTION_REPORT.md` | Whether the source parses, and what the remaining errors are |
+| `Makefile`, `CMakeLists.txt` | Build files, so scanners that discover sources via the build system pick everything up |
+
+### A caveat worth understanding
+
+Decompilers recover control flow far more reliably than they recover types, so the
+output contains approximate types and occasional artifacts. That is expected and
+does not stop a scanner from working: what matters is whether a file *parses*, since
+an unparseable file is skipped silently. `RECONSTRUCTION_REPORT.md` reports those two
+categories separately for exactly this reason.
+
 ## Features
 
 🔍 **Automated Binary Analysis**
@@ -72,18 +117,21 @@ ClawMark is an automated binary analysis tool that combines the power of radare2
 
 ## Configuration
 
-Edit the `.env` file to configure your settings:
+Copy `.env.example` to `.env` and edit it. Every supported variable is documented
+there; the ones you will almost certainly set are:
 
 ```bash
-# Hugging Face API Token (optional, for better AI models)
-HUGGINGFACE_TOKEN=your_token_here
+# Provider: huggingface, openai, anthropic, ollama, or openai-compatible
+AI_PROVIDER=anthropic
+AI_API_KEY=your_key_here
+AI_MODEL=claude-sonnet-4-20250514
 
 # Database settings
 DATABASE_PATH=binary_analysis.db
-
-# AI Model settings
-AI_MODEL=microsoft/DialoGPT-large
 ```
+
+ZeroPath credentials are **not** configured here — the ZeroPath CLI holds its own,
+via `zeropath auth <clientId> <clientSecret>`.
 
 ## Usage
 
@@ -114,14 +162,26 @@ python clawmark.py export /path/to/binary.exe
 python clawmark.py export /path/to/binary.exe --output report.json
 ```
 
+### Reconstruct Source Without Scanning
+
+```bash
+python clawmark.py reconstruct /path/to/binary --output ./out --force
+
+# Cheap pass over a large binary: skip the AI passes
+python clawmark.py reconstruct /path/to/binary --no-rename --no-rewrite
+
+# Recover smaller functions than the default 8-byte floor
+python clawmark.py reconstruct /path/to/binary --min-function-size 4
+```
+
 ### Advanced Options
 
 ```bash
 # Use custom database file
 python clawmark.py analyze binary.exe --db custom.db
 
-# Provide Hugging Face token for better AI models
-python clawmark.py analyze binary.exe --hf-token your_token_here
+# Refuse to upload if any recovered source file fails to parse
+python clawmark.py scan binary.exe --strict
 ```
 
 ## Example Output
@@ -181,16 +241,22 @@ The tool creates a SQLite database with the following tables:
 - **functions**: Function information, disassembly, and AI analysis
 - **vulnerabilities**: Detailed vulnerability information with severity
 
-## AI Models
+## AI Providers
 
-ClawMark supports various Hugging Face models:
+ClawMark talks to any of five providers, selected with `AI_PROVIDER`:
 
-- **microsoft/DialoGPT-large** (default)
-- **microsoft/CodeBERT-base**
-- **huggingface/CodeBERTa-small-v1**
-- **gpt2** (fallback)
+| Provider | `AI_PROVIDER` | Notes |
+|---|---|---|
+| Anthropic | `anthropic` | e.g. `claude-sonnet-4-20250514` |
+| OpenAI | `openai` | e.g. `gpt-4o` |
+| Hugging Face | `huggingface` | e.g. `meta-llama/Llama-4-Scout-17B-16E-Instruct` |
+| Ollama | `ollama` | Local; no API key needed |
+| OpenAI-compatible | `openai-compatible` | Any endpoint; `AI_BASE_URL` required |
 
-For better results, obtain a Hugging Face API token and configure it in `.env`.
+Reconstruction issues at least one LLM call per function, so a binary with hundreds
+of functions is expensive. `--no-rename` and `--no-rewrite` skip the AI passes when
+you need a cheap pass over a large binary — though the output is markedly rougher,
+which is why `scan` requires the rewrite pass.
 
 ## Troubleshooting
 

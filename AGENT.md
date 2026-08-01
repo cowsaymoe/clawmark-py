@@ -17,6 +17,10 @@ modes:
   source project (AI-renamed functions/variables, inferred structs and types,
   headers, Makefile/CMakeLists) whose purpose is to be fed to a source-level SAST
   scanner.
+- **`scan`** — `reconstruct`, then package the result as a git repository and
+  submit it to ZeroPath SAST, writing findings back as SARIF.
+- **`upload`** — submit an existing reconstruction to ZeroPath without redoing the
+  expensive decompile and LLM passes.
 
 # Repository Layout
 
@@ -31,7 +35,11 @@ runs through `python clawmark.py <command>`.
 | `radare_analyzer.py` | `RadareAnalyzer` — the **only** place that talks to radare2. Wraps `r2pipe` commands (`aaa`, `afl`, `pdf`, `pdc/pdd/pdg`, `is`, `iz`, `ii`, `iS`, …) and returns plain dicts/lists. |
 | `ai_analyzer.py` | `AIAnalyzer` — all LLM prompts (class-level `*_PROMPT` constants) and the calls built on them: vulnerability identification/classification, batch function renaming, variable renaming, function rewriting, type inference. |
 | `llm_provider.py` | Provider abstraction. `LLMProvider.chat()` is the single interface; `HuggingFaceProvider`, `OpenAIProvider`, `AnthropicProvider`, `OllamaProvider`, `OpenAICompatibleProvider` implement it; `create_provider()` selects one from config. |
-| `reconstructor.py` | The reconstruction pipeline: `RenameMap` (rename bookkeeping + conflict resolution), `ProjectWriter` (file grouping, header/type/globals/string generation, build files), and `Reconstructor.run()` which orchestrates the numbered steps. Largest and most intricate file in the repo. |
+| `reconstructor.py` | The reconstruction pipeline: `RenameMap` (rename bookkeeping + conflict resolution), `ProjectWriter` (file grouping, header/type/globals/string generation, build files), and `Reconstructor.run()` which orchestrates the numbered steps. Also owns the C-correctness helpers every emitted identifier and literal must pass through (`sanitize_c_identifier`, `strip_r2_prefix`, `escape_c_string`, `generate_intrinsics_header`) and the exclusion sets (`CRT_FUNCTIONS`, `LIBC_GLOBALS`, `RUNTIME_DECLARED`, `IMPORT_TO_HEADER`). Largest and most intricate file in the repo. |
+| `validator.py` | Syntax-checks emitted projects with `gcc -fsyntax-only` and splits diagnostics into **parse errors** (a scanner silently skips the file — real lost coverage) and **type errors** (expected in decompiled code, harmless). Renders `RECONSTRUCTION_REPORT.md`. Compile-only; never links or runs anything. |
+| `manifest.py` | `MANIFEST.json` — the provenance record mapping each emitted symbol and source file back to its original radare2 name, address, and size, plus every skipped function and why. This is what makes a scan finding at `src/main.c:42` traceable to an address. |
+| `zeropath_client.py` | Packaging (`git init` + commit, `README.md`, `.gitignore`) and submission via the ZeroPath CLI. Also owns `GENERATED_CODE_MARKERS` / `EXCLUDED_DIRECTORY_NAMES` — see the warning under *Domain-specific guidelines*. |
+| `test_reconstructor.py` | Fast regression tests for the invariants that decide whether emitted C is usable by a scanner. Pure functions only — no radare2, no LLM, no network. |
 | `database.py` | `BinaryDatabase` — SQLite schema and accessors for the `binaries`, `functions`, and `vulnerabilities` tables. |
 | `db_utils.py` | Standalone DB maintenance CLI: export to JSON, prune old rows, vacuum, stats. |
 | `setup.py` | **Not** a packaging file — an interactive install helper (checks Python version, installs radare2 and deps, writes `.env`). |
@@ -39,21 +47,34 @@ runs through `python clawmark.py <command>`.
 | `.env.example` | Documents every supported environment variable. Copy to `.env`. |
 | `test_files/` | Sample binaries and an extracted rootfs used for manual testing. Third-party content — do not lint, refactor, or "fix" anything under here. |
 
-`clawmark/` currently contains only stale `__pycache__` directories from an
-abandoned package layout. It holds no source. Do not import from it, and do not
-treat it as evidence of a package structure — if you touch the tree, deleting it
-is the correct move.
+There is no `clawmark/` package directory. An abandoned package layout once left
+stale `__pycache__` there; it has been deleted. Do not recreate it.
 
 ## The reconstruction pipeline
 
 `Reconstructor.run()` is written as explicitly numbered steps (`# ── Step N ──`),
 and that numbering is the spec: open binary with deep analysis → extract metadata
-(imports, strings, sections, data symbols, exports, relocations, detected types) →
-collect signatures → decompile every function → build the call graph → build the
-shared AI context → AI function renaming → apply renames → AI rewrite → AI type
-inference → read data-symbol bytes → write the project → summary. Keep the step
-comments accurate when you change the flow; they are how the next reader (human
-or agent) understands the pipeline without re-deriving it.
+(imports, strings, sections, data symbols, exports, relocations, detected types,
+string-flag map) → collect signatures → decompile every function → build the call
+graph → build the shared AI context → AI function renaming → backfill renames →
+apply renames → AI rewrite → AI type inference → read data-symbol bytes → write
+the project → validate that the output parses → write `MANIFEST.json` → summary.
+Keep the step comments accurate when you change the flow; they are how the next
+reader (human or agent) understands the pipeline without re-deriving it.
+
+Two steps are load-bearing in ways the code alone does not shout about. The
+**backfill** step guarantees every decompiled function has an entry in the
+`RenameMap` holding a legal C identifier — without it, functions the AI declines
+to rename keep raw names like `sym._init`, and a dot is not valid in a C
+identifier. The **validate** step is what stops a silent regression from shipping:
+decompiled C is never perfect, so the question is not "is it clean" but "does it
+parse", because a file that fails to parse is skipped by the scanner with no
+diagnostic at all.
+
+`scan` extends the pipeline with packaging and upload, and differs from
+`reconstruct` in one deliberate way: it *requires* the AI rewrite pass to succeed.
+Raw decompiler output parses poorly and wastes a scan, so when the provider is
+unreachable `scan` aborts instead of uploading. `reconstruct` stays lenient.
 
 ## Configuration
 
@@ -79,12 +100,20 @@ Common invocations:
 
 ```bash
 python clawmark.py analyze <binary> [--force]
-python clawmark.py reconstruct <binary> -o ./out --force [--no-rename] [--no-rewrite] [--single-file] [--decompiler auto|pdc|pdd|pdg]
+python clawmark.py reconstruct <binary> -o ./out --force [--no-rename] [--no-rewrite] [--single-file] [--decompiler auto|pdc|pdd|pdg] [--min-function-size N]
+python clawmark.py scan <binary> [-o ./out] [--sarif out.sarif] [--strict] [--no-upload]
+python clawmark.py upload ./out [--sarif out.sarif]
 python clawmark.py list
 python clawmark.py export <binary> [--output report.json]
 python db_utils.py            # DB maintenance subcommands
+python test_reconstructor.py  # fast invariant tests (no radare2, no LLM, no network)
 python test_clawmark.py       # end-to-end smoke test (needs gcc + radare2)
 ```
+
+`scan` and `upload` shell out to the ZeroPath CLI, which holds its own
+credentials — authenticate once with `zeropath auth <clientId> <clientSecret>`.
+Both commands send source code to an external service, so do not run them
+speculatively; `scan --no-upload` exercises the whole pipeline locally.
 
 ## Linting
 
@@ -237,6 +266,25 @@ strings must be properly escaped (`escape_c_string`), and functions must be
 emitted in dependency order (`_topo_sort_functions`). When you add a new source
 of identifiers or literals, route it through the existing sanitizer/escaper
 instead of writing a second one.
+
+**Never label reconstructed output as generated code.** ZeroPath excludes a file
+from deep analysis when its header contains `@generated`, `auto-generated`, or
+`autogenerated`, and skips paths under `vendor/`, `generated/`, `node_modules/`,
+`dist/`, and `build/`. Reconstructed code *is* machine-produced, so adding a
+conventional generated-code banner is a natural instinct — and doing it would make
+the scanner silently skip the entire project while still reporting a successful
+scan with zero findings. The wording of the emitted banners and `README.md` is
+load-bearing, not stylistic. The constants live in `zeropath_client.py`
+(`GENERATED_CODE_MARKERS`, `EXCLUDED_DIRECTORY_NAMES`) and
+`test_reconstructor.py` asserts the markers stay absent.
+
+**A finding is only useful if it maps back to the binary.** ZeroPath reports
+against `src/main.c:42`, but that file and that function name were invented during
+reconstruction — grouped by `ProjectWriter`, named by an LLM. Anything that changes
+how functions are named, grouped, or skipped must keep `MANIFEST.json` truthful in
+the same change, including the `skipped_functions` list. Silently dropping a
+function is worse than emitting an ugly one: the scanner cannot report a
+vulnerability in code it never received, and nothing in the results says so.
 
 **Prompt edits are behavior changes.** The `*_PROMPT` constants define the
 contract with the model, including the exact JSON keys the parsing code expects.
