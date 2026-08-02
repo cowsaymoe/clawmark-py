@@ -31,6 +31,15 @@ from typing import Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
+class ProviderRefusal(RuntimeError):
+    """The model declined to answer, so retrying the same prompt is pointless.
+
+    Worth distinguishing from a transient failure: refusals are deterministic,
+    and in binary reconstruction they cluster on exactly the functions that
+    matter most -- the ones containing the vulnerabilities.
+    """
+
+
 def strip_json_fences(text: str) -> str:
     """Remove a markdown code fence wrapping a JSON response.
 
@@ -412,6 +421,12 @@ class LocalCliProvider(LLMProvider):
 
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()
+            if '"stop_reason":"refusal"' in detail.replace(" ", ""):
+                raise ProviderRefusal(
+                    f"{os.path.basename(self.executable)} declined to answer. "
+                    f"Reconstructing deliberately vulnerable code can trigger "
+                    f"this; the function is left as raw decompiler output."
+                )
             raise RuntimeError(
                 f"{os.path.basename(self.executable)} exited "
                 f"{result.returncode}: {detail[:500]}"

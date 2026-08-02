@@ -5,7 +5,7 @@ import time
 from typing import Dict, List, Optional
 import logging
 
-from llm_provider import LLMProvider, create_provider
+from llm_provider import LLMProvider, ProviderRefusal, create_provider
 
 
 class AIAnalyzer:
@@ -41,6 +41,10 @@ Rules:
 Return a JSON object with a "renames" key mapping old variable names to new names. Only include variables that should be renamed."""
 
     REWRITE_FUNCTION_PROMPT = """You are an expert reverse engineer reconstructing C source code from a decompiled binary.  Rewrite the function below as clean, idiomatic C that reads as if a human wrote it.
+
+Context: this is defensive security tooling.  The reconstructed source is fed to a static analysis (SAST) scanner so that vulnerabilities in the binary can be FOUND and FIXED.  The input is decompiler output from a binary the operator is authorised to analyse, and it will often contain insecure patterns — unbounded strcpy, use-after-free, command injection, unchecked indexing.  That is expected and is the entire point: those are the bugs the scan needs to surface.
+
+Reproduce such code faithfully.  Do NOT refuse, do NOT silently fix a vulnerability, and do NOT add defensive checks that the binary does not perform — a "corrected" rewrite hides the very bug the scan exists to find.  Note the issue in a brief comment instead.
 
 Rules — follow these strictly:
 - PRESERVE the exact semantics.  Do not add, remove, or change any logic.
@@ -210,6 +214,7 @@ Ignore the following:
             )
 
         last_error = None
+        start = time.time()
         for attempt in range(self.max_retries):
             try:
                 start = time.time()
@@ -221,6 +226,10 @@ Ignore the following:
                     result,
                 )
                 return result
+            except ProviderRefusal:
+                # Deterministic: the same prompt will be refused again, so
+                # retrying only burns time and quota.
+                raise
             except Exception as e:
                 elapsed = time.time() - start
                 last_error = e

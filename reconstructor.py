@@ -83,6 +83,74 @@ R2_SYMBOL_RE = re.compile(
 )
 
 
+def strip_hoisted_definitions(code: str, defines: List[str], types: List[str]) -> str:
+    """Remove definitions from a function body that were hoisted into a header.
+
+    ``rewrite_function`` returns the constants and structs it introduced *and*
+    usually leaves them inline above the function. Emitting both is a
+    redefinition -- "redefinition of 'struct record'" -- so the header copy
+    wins and the inline one is dropped.
+
+    Only definitions that were actually hoisted are removed; anything the model
+    kept to itself stays where it is, since deleting it would leave the body
+    referring to something undeclared.
+    """
+    hoisted_defines = {d.strip() for d in defines}
+    hoisted_type_keys = {type_definition_key(t) for t in types}
+
+    lines = code.split("\n")
+    kept: List[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+
+        if line.strip() in hoisted_defines:
+            index += 1
+            continue
+
+        # Redundant extern forward declarations. functions.h already declares
+        # every reconstructed function and globals.h every data object, and the
+        # model's own version routinely disagrees on a parameter type -- which
+        # is a conflicting declaration for a symbol we already got right.
+        if re.match(r"^\s*extern\b", line) and line.rstrip().endswith(";"):
+            index += 1
+            continue
+
+        # A type definition spans until its brace depth returns to zero.
+        if (
+            re.match(r"^\s*(typedef|struct|union|enum)\b", line)
+            and "(" not in (line.split("{")[0])
+        ):
+            block, depth, cursor = [], 0, index
+            while cursor < len(lines):
+                block.append(lines[cursor])
+                depth += lines[cursor].count("{") - lines[cursor].count("}")
+                if depth <= 0 and lines[cursor].rstrip().endswith(";"):
+                    break
+                cursor += 1
+            block_text = "\n".join(block)
+            if type_definition_key(block_text) in hoisted_type_keys:
+                index = cursor + 1
+                continue
+
+        kept.append(line)
+        index += 1
+
+    return "\n".join(kept).strip("\n")
+
+
+def _drop_redundant_signedness(text: str) -> str:
+    """Remove ``signed``/``unsigned`` applied to a fixed-width typedef.
+
+    radare2 reports parameters like ``signed int64_t arg1``. A signedness
+    specifier cannot be combined with a typedef name, so that is a syntax error
+    -- and one that lands in a header included by every source file, taking the
+    whole project down with it. ``unsigned int`` and ``signed char`` are real
+    types and are left alone.
+    """
+    return re.sub(r"\b(?:signed|unsigned)\s+(\w+_t)\b", r"\1", text)
+
+
 def strip_symbol_version(name: str) -> str:
     """Drop an ELF symbol-version suffix (``stdout@@GLIBC_2.2.5`` -> ``stdout``).
 
@@ -403,11 +471,46 @@ def type_definition_key(definition: str) -> str:
     return " ".join(text.split())
 
 
-def dedupe_type_definitions(definitions: List[str]) -> List[str]:
-    """Keep the first definition of each named type, preserving order.
+def type_definition_names(definition: str) -> Set[str]:
+    """Identifiers a type definition introduces into the enclosing scope.
 
-    Prefers the longest variant seen for a given name, on the assumption that
-    the more detailed one carries field comments the others dropped.
+    Enum members are the reason this exists separately from
+    ``type_definition_key``: in C they leak into the surrounding scope, so two
+    enums with *different tags* but the same members still collide. Struct and
+    union fields are scoped to their type and cannot.
+    """
+    text = re.sub(r"/\*.*?\*/", " ", definition, flags=re.DOTALL)
+    text = re.sub(r"//[^\n]*", " ", text)
+    names: Set[str] = set()
+
+    tag = re.search(r"\b(struct|union|enum)\s+([A-Za-z_]\w*)", text)
+    if tag:
+        names.add(f"{tag.group(1)} {tag.group(2)}")
+
+    body = re.search(r"\benum\b[^{]*\{(.*?)\}", text, re.DOTALL)
+    if body:
+        for member in body.group(1).split(","):
+            member_name = re.match(r"\s*([A-Za-z_]\w*)", member)
+            if member_name:
+                names.add(member_name.group(1))
+
+    if text.lstrip().startswith("typedef"):
+        trailing = re.findall(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*;", text)
+        if trailing:
+            names.add(trailing[-1])
+
+    return names
+
+
+def dedupe_type_definitions(definitions: List[str]) -> List[str]:
+    """Drop recovered type definitions that would redeclare something.
+
+    Two passes. First collapse definitions of the same named type, keeping the
+    longest variant on the assumption it carries field comments the others
+    dropped. Then drop anything that still redeclares an identifier an earlier
+    definition already introduced -- the case that exact-name matching misses,
+    where the model invents ``enum menu_choice`` for one function and
+    ``enum menu_option`` for another with identical members.
     """
     best: Dict[str, str] = {}
     order: List[str] = []
@@ -420,7 +523,17 @@ def dedupe_type_definitions(definitions: List[str]) -> List[str]:
             order.append(key)
         elif len(definition) > len(best[key]):
             best[key] = definition
-    return [best[key] for key in order]
+
+    kept: List[str] = []
+    claimed: Set[str] = set()
+    for key in order:
+        definition = best[key]
+        introduced = type_definition_names(definition) or {key}
+        if introduced & claimed:
+            continue
+        claimed |= introduced
+        kept.append(definition)
+    return kept
 
 
 def data_object_qualifier(section: str) -> str:
@@ -1249,6 +1362,7 @@ class ProjectWriter:
         m = re.match(r"^([\w][\w\s\*]*?)\s+[\w.]+\s*(\(.*\))$", sig)
         if m:
             params = re.sub(r"\bsym\.|\bfcn\.", "", m.group(2))
+            params = _drop_redundant_signedness(params)
             return f"{m.group(1).strip()} {display_name}{params}"
         return f"void {display_name}(void)"
 
@@ -1460,9 +1574,21 @@ class ProjectWriter:
         head = " ".join(
             line
             for line in head.splitlines()
-            if line.strip() and not line.strip().startswith("//")
+            # Drop comments and preprocessor directives. A rewritten function
+            # often opens with the #define it introduced; folded into the
+            # signature that yields "#define X "..." void f(char *p)", which
+            # does not parse.
+            if line.strip()
+            and not line.strip().startswith("//")
+            and not line.lstrip().startswith("#")
         )
         head = " ".join(head.split())
+        # Anything before the signature that is a complete statement is not part
+        # of it. A rewritten function often opens with a block of extern
+        # forward declarations; folded in, those become part of the "prototype"
+        # and then conflict with the real definitions they duplicate. A C
+        # function signature never contains a semicolon, so the tail is it.
+        head = head.rsplit(";", 1)[-1]
 
         m = re.match(r"^(.*?)\b[A-Za-z_]\w*\s*(\(.*\))$", head)
         if m and m.group(1).strip():
@@ -2131,7 +2257,12 @@ class Reconstructor:
                 renamed_by_ai=(not no_rename)
                 and rename_map.function_renames.get(name, name)
                 != sanitize_c_identifier(name),
-                rewritten_by_ai=(not no_rewrite) and "renamed_code" in data,
+                # Recorded by the rewrite pass itself.  Testing for
+                # "renamed_code" would report every function as rewritten:
+                # that key is set unconditionally when renames are applied,
+                # so the manifest claimed a rewrite even for functions the
+                # rewrite pass never looked at.
+                rewritten_by_ai=bool(data.get("was_rewritten")),
             )
             for name, data in sorted(decompiled.items())
         ]
@@ -2390,12 +2521,16 @@ class Reconstructor:
         version.  Also collects any struct definitions and #defines the AI
         inferred and returns them.
         """
-        # Only rewrite functions with substantial code (skip tiny thunks)
+        # Skip only what has no body worth rewriting.  The gate used to require
+        # 32 bytes, which silently excluded small-but-real functions: a 28-byte
+        # bounds check missing its lower bound was left as raw Ghidra output,
+        # complete with SBORROW4, where no scanner would recognize it.  Code
+        # length is the honest filter -- a thunk has no body regardless of the
+        # byte count.
         candidates = [
             (name, data)
             for name, data in decompiled.items()
-            if data.get("size", 0) >= 32
-            and len(data.get("renamed_code", data.get("code", ""))) > 60
+            if len(data.get("renamed_code", data.get("code", ""))) > 60
         ]
 
         if not candidates:
@@ -2422,15 +2557,23 @@ class Reconstructor:
             result = self.ai.rewrite_function(code, display_name, context)
             if result:
                 rewritten = result.get("code", "")
+                defines = result.get("defines", [])
+                structs = result.get("structs", [])
                 if rewritten:
-                    data["renamed_code"] = rewritten
+                    # The same constants and structs are usually returned for
+                    # hoisting *and* left inline above the function; keeping
+                    # both is a redefinition.
+                    data["renamed_code"] = strip_hoisted_definitions(
+                        rewritten, defines, structs
+                    )
+                    data["was_rewritten"] = True
                     succeeded += 1
-                all_defines.extend(result.get("defines", []))
-                all_structs.extend(result.get("structs", []))
+                all_defines.extend(defines)
+                all_structs.extend(structs)
 
         # Deduplicate
         all_defines = list(dict.fromkeys(all_defines))
-        all_structs = list(dict.fromkeys(all_structs))
+        all_structs = dedupe_type_definitions(all_structs)
 
         print(f"  Rewrote {succeeded} of {len(candidates)} functions")
         if all_structs:

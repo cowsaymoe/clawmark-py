@@ -203,6 +203,48 @@ def test_prototype_matches_definition():
         f"got {proto!r}",
     )
 
+    # A rewritten main often opens with a block of extern forward declarations.
+    # Folded into the signature they land in functions.h and then conflict with
+    # the real definitions they duplicate.
+    body = (
+        "extern int g_count;\n"
+        "extern void read_line(char *b, int n);\n\n"
+        "int main(int argc, char **argv)\n{\n}"
+    )
+    proto = ProjectWriter._extract_prototype(body, "main")
+    check(
+        proto == "int main(int argc, char **argv)",
+        "leading extern declarations are not folded into the prototype",
+        f"got {proto!r}",
+    )
+
+    # A rewritten function often opens with the #define it introduced. Folded
+    # into the signature that produces a header line that cannot parse, and the
+    # header is included by every source file.
+    body = '/* doc */\n#define URL "http://x/y"\n\nvoid log_event(const char *m)\n{\n}'
+    proto = ProjectWriter._extract_prototype(body, "log_event")
+    check(
+        proto == "void log_event(const char *m)",
+        "a preprocessor directive above the definition is not treated as a return type",
+        f"got {proto!r}",
+    )
+
+    # radare2 reports "signed int64_t arg1"; signedness cannot be applied to a
+    # typedef, so that is a syntax error in the generated header.
+    proto = ProjectWriter._apply_rename_to_signature(
+        "void sym.delete_record (signed int64_t arg1);", "delete_record"
+    )
+    check(
+        proto == "void delete_record(int64_t arg1)",
+        "redundant signedness on a fixed-width typedef is dropped",
+        f"got {proto!r}",
+    )
+    check(
+        reconstructor._drop_redundant_signedness("(unsigned int a, signed char b)")
+        == "(unsigned int a, signed char b)",
+        "genuine signed/unsigned base types are preserved",
+    )
+
 
 def test_libc_is_not_redeclared():
     """'extern void printf();' after #include <stdio.h> is a hard compile error."""
@@ -296,6 +338,26 @@ def test_recovered_types_dedupe_by_name():
         any("struct chunk" in d for d in deduped),
         "a genuinely different type is preserved",
     )
+
+    # Enum members leak into the enclosing scope, so two enums with different
+    # tags but the same members still collide. Struct fields are scoped and do not.
+    colliding_enums = [
+        "enum menu_choice { MENU_ADD = 1, MENU_QUIT = 5 };",
+        "enum menu_option { MENU_ADD = 1, MENU_QUIT = 5 };",
+    ]
+    check(
+        len(reconstructor.dedupe_type_definitions(colliding_enums)) == 1,
+        "differently-tagged enums with the same members collapse to one",
+        f"got {reconstructor.dedupe_type_definitions(colliding_enums)}",
+    )
+    same_field = [
+        "struct record { int id; };",
+        "struct chunk { int id; };",
+    ]
+    check(
+        len(reconstructor.dedupe_type_definitions(same_field)) == 2,
+        "two structs sharing a field name both survive",
+    )
     check(
         reconstructor.type_definition_key(variants[0])
         == reconstructor.type_definition_key(variants[2]),
@@ -307,6 +369,69 @@ def test_recovered_types_dedupe_by_name():
         "a typedef is keyed on the name it introduces",
         f"got {reconstructor.type_definition_key('typedef unsigned int handle_t;')!r}",
     )
+
+
+def test_hoisted_definitions_are_not_left_inline():
+    """A rewritten function returns its constants and structs *and* keeps them.
+
+    They are hoisted into types.h, so leaving the inline copy is a redefinition
+    ("redefinition of 'struct record'"). Only what was actually hoisted may be
+    removed -- deleting anything else would leave the body undeclared.
+    """
+    print("\nHoisted definition stripping")
+    code = "\n".join(
+        [
+            "#define MAX_RECORDS 64",
+            "#define PRIVATE_ONLY 1",
+            "",
+            "struct record {",
+            "    int id;",
+            "};",
+            "",
+            "/* doc comment */",
+            "void delete_record(int i)",
+            "{",
+            "    ;",
+            "}",
+        ]
+    )
+    out = reconstructor.strip_hoisted_definitions(
+        code, ["#define MAX_RECORDS 64"], ["struct record { int id; };"]
+    )
+    check(
+        "#define MAX_RECORDS" not in out, "a hoisted #define is removed from the body"
+    )
+    check("#define PRIVATE_ONLY" in out, "a define that was not hoisted is preserved")
+    check("struct record {" not in out, "a hoisted struct is removed from the body")
+    check("void delete_record(int i)" in out, "the function itself survives")
+    check("/* doc comment */" in out, "the function's doc comment survives")
+
+    kept_all = reconstructor.strip_hoisted_definitions(code, [], [])
+    check(
+        "#define MAX_RECORDS" in kept_all and "struct record {" in kept_all,
+        "definitions stay put when nothing was hoisted",
+    )
+
+    # Redundant extern declarations always go: functions.h already declares
+    # every reconstructed function, and the model's version routinely disagrees
+    # on a parameter type, which is a conflicting declaration.
+    with_externs = "\n".join(
+        [
+            "/* doc */",
+            "extern void read_line(char *buf, int size);",
+            "",
+            "int main(void)",
+            "{",
+            "    return 0;",
+            "}",
+        ]
+    )
+    out = reconstructor.strip_hoisted_definitions(with_externs, [], [])
+    check(
+        "extern void read_line" not in out, "a redundant extern declaration is removed"
+    )
+    check("int main(void)" in out, "the function survives extern stripping")
+    check("/* doc */" in out, "the doc comment survives extern stripping")
 
 
 def test_model_output_is_filtered_before_reaching_c():
@@ -600,6 +725,57 @@ def test_codex_schema_is_tightened_for_strict_mode():
     )
 
 
+def test_refusals_are_not_retried():
+    """A refusal is deterministic, so retrying only burns time and quota.
+
+    This matters more than it sounds: refusals cluster on exactly the functions
+    that contain the vulnerabilities, which are the ones a scan most needs.
+    """
+    print("\nRefusal handling")
+    from ai_analyzer import AIAnalyzer
+
+    attempts = []
+
+    class RefusingProvider:
+        def chat(self, **kwargs):
+            attempts.append(1)
+            raise llm_provider.ProviderRefusal("declined")
+
+    analyzer = AIAnalyzer(model_name="m", provider=RefusingProvider())
+    analyzer._verified = True  # skip the availability probe
+    try:
+        analyzer._call_api(messages=[{"role": "user", "content": "x"}], model="m")
+        check(False, "a refusal propagates to the caller")
+    except llm_provider.ProviderRefusal:
+        check(True, "a refusal propagates to the caller")
+    check(
+        len(attempts) == 1,
+        "a refusal is attempted exactly once, not retried",
+        f"got {len(attempts)} attempts",
+    )
+
+    # A transient error must still be retried.
+    attempts.clear()
+
+    class FlakyProvider:
+        def chat(self, **kwargs):
+            attempts.append(1)
+            raise RuntimeError("connection reset")
+
+    analyzer = AIAnalyzer(model_name="m", provider=FlakyProvider())
+    analyzer._verified = True
+    analyzer.max_retries = 3
+    try:
+        analyzer._call_api(messages=[{"role": "user", "content": "x"}], model="m")
+    except RuntimeError:
+        pass
+    check(
+        len(attempts) == 3,
+        "an ordinary error is still retried",
+        f"got {len(attempts)} attempts",
+    )
+
+
 def test_missing_cli_is_actionable():
     print("\nCLI provider discovery")
     original_which = llm_provider.shutil.which
@@ -654,12 +830,14 @@ def main():
     test_generated_markers_are_absent()
     test_every_function_gets_an_identifier()
     test_recovered_types_dedupe_by_name()
+    test_hoisted_definitions_are_not_left_inline()
     test_model_output_is_filtered_before_reaching_c()
     test_model_verification_is_lazy()
     test_cli_providers_disable_tool_use()
     test_cli_providers_run_outside_the_repo()
     test_cli_provider_response_parsing()
     test_codex_schema_is_tightened_for_strict_mode()
+    test_refusals_are_not_retried()
     test_missing_cli_is_actionable()
     test_timeout_defaults_are_per_provider()
 
