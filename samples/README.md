@@ -49,6 +49,29 @@ python clawmark.py reconstruct samples/vulnsample --output /tmp/vs --force
 python clawmark.py scan samples/vulnsample --sarif /tmp/vs.sarif
 ```
 
+## Measured results
+
+First real ZeroPath scan of the reconstructed source (Claude Code / Fable):
+
+| Outcome | Count | Detail |
+|---|---|---|
+| True positives | 6 | command injection, heap overflow, use-after-free, format string, hardcoded credential, path traversal |
+| False positive | 1 | an off-by-one that exists only in the reconstruction — see below |
+| Missed | 2 | CWE-190 integer overflow in `alloc_notes`, CWE-208 timing leak in `authenticate` |
+
+Two results worth keeping in mind.
+
+**A fabricated finding is possible, and this sample produced one.** The binary
+compares `g_count <= 15` (`cmp ebp, 0xf; jg`). The rewrite substituted the named
+constant and emitted `idx <= MAX_RECORDS` with `MAX_RECORDS == 16`, inventing an
+off-by-one the binary does not contain. The scanner then reported it, correctly,
+against source that was wrong. Any finding here is a claim about the
+*reconstruction*, and confirming it against the disassembly is part of triage.
+
+**Raw decompiler output still yields findings.** `delete_record` and
+`load_profile` were refused by the rewrite pass and shipped as unmodified Ghidra
+output, yet the use-after-free and path traversal in them were both found.
+
 ## Do not run it
 
 These binaries are for static analysis only. Nothing here needs to execute to be

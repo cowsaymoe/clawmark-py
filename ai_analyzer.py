@@ -49,7 +49,7 @@ Reproduce such code faithfully.  Do NOT refuse, do NOT silently fix a vulnerabil
 Rules — follow these strictly:
 - PRESERVE the exact semantics.  Do not add, remove, or change any logic.
 - Replace raw pointer-offset arithmetic (e.g. *(ptr + 0x10)) with struct field access when the pattern is clear.  Invent a reasonable struct name and field names.
-- Replace obvious magic-number constants with descriptive #define macros or enum values.
+- Replace obvious magic-number constants with descriptive #define macros or enum values.  When you do, keep the comparison EXACTLY equivalent.  A decompiled `x <= 15` becomes `x < MAX_ITEMS` when MAX_ITEMS is 16 — writing `x <= MAX_ITEMS` invents an off-by-one that is not in the binary, and a scanner will report that fabricated bug as real.  If in doubt, leave the literal alone.
 - Use standard C types (int, char *, void *, size_t, bool …) instead of decompiler aliases (undefined4, uint, uchar, int32_t) where the intent is obvious.
 - Fix the function signature: infer return type and parameter types from how values are used, returned, or passed to known library calls.
 - Add a SHORT one-line comment before the function describing its purpose.
