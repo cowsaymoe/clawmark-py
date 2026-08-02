@@ -31,10 +31,17 @@ _CANDIDATE_COMPILERS = ("gcc", "clang", "cc")
 
 # Decompiled code routinely trips these, and they are recoverable: the parser
 # still produces a usable tree.
+# "expected" alone is too broad: an argument-count mismatch reads "too few
+# arguments to function 'f'; expected 4, have 2", which is a type error, not a
+# parse failure. Matching it inflated the parse count and would make --strict
+# refuse an upload over something a scanner handles fine. Only a syntactic
+# "expected <token>" counts.
 _PARSE_ERROR_PATTERNS = re.compile(
-    r"expected |stray |unterminated |invalid preprocessing|"
-    r"unknown type name|missing binary operator|"
-    r"declaration specifiers|before ['‘]",
+    r"expected ['‘]"
+    r"|expected (?:expression|identifier|declaration|statement|specifier)"
+    r"|stray |unterminated |invalid preprocessing"
+    r"|unknown type name|missing binary operator"
+    r"|declaration specifiers",
 )
 
 # "-std=gnu17" matters: under C23 rules an empty parameter list "()" means

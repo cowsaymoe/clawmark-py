@@ -725,6 +725,67 @@ def test_codex_schema_is_tightened_for_strict_mode():
     )
 
 
+def test_parse_errors_are_distinguished_from_type_errors():
+    """The whole gate depends on this split being right.
+
+    A parse failure means the scanner silently skips the file. A type error
+    does not. Classifying on a bare "expected" swept in argument-count
+    mismatches ("expected 4, have 2"), which would make --strict refuse an
+    upload over something a scanner handles fine.
+    """
+    print("\nDiagnostic classification")
+    import validator
+
+    blocks_parsing = [
+        "expected ';' before numeric constant",
+        "expected identifier or '(' before '[' token",
+        "expected expression before '^' token",
+        "unknown type name 'ushort'",
+    ]
+    tolerable = [
+        "too few arguments to function 'f'; expected 4, have 2",
+        "too many arguments to function 'g'; expected 0, have 3",
+        "invalid type argument of unary '*'",
+        "conflicting types for 'main'",
+        "assignment to 'int' from 'void *' makes integer from pointer",
+    ]
+    for message in blocks_parsing:
+        check(
+            bool(validator._PARSE_ERROR_PATTERNS.search(message)),
+            f"treated as parse-blocking: {message[:44]}",
+        )
+    for message in tolerable:
+        check(
+            not validator._PARSE_ERROR_PATTERNS.search(message),
+            f"treated as tolerable:      {message[:44]}",
+        )
+
+
+def test_unresolved_call_targets_are_legal_identifiers():
+    """Calls to functions that were never decompiled keep radare2's raw name.
+
+    Those get no rename entry, so "fcn.0001da64(x)" reached the output with its
+    dot intact. On a large binary that was thousands of parse errors from a
+    single cause.
+    """
+    print("\nUnresolved call targets")
+    cleaned = clean_decompiler_output("    fcn.0001da64(x);")
+    check("fcn.0001da64" not in cleaned, "the dotted call target is rewritten")
+    check("fcn_0001da64(x);" in cleaned, "the address is preserved in the name")
+
+    # Ghidra returns a register pair as an array type, which C cannot express.
+    definition = ProjectWriter._extract_prototype("uchar [16] f(ulong p)\n{\n}", "f")
+    check(
+        "[16]" not in definition,
+        "an array return type is not emitted in a prototype",
+        f"got {definition!r}",
+    )
+    body = clean_decompiler_output("uchar  [16] fcn_0025e238(uint64_t p)")
+    check("[16]" not in body, "an array return type is fixed on the definition too")
+    local = clean_decompiler_output("    uchar auStack_18 [8];")
+    check("[8]" in local, "a genuine local array declaration is untouched")
+
+
 def test_refusals_are_not_retried():
     """A refusal is deterministic, so retrying only burns time and quota.
 
@@ -837,6 +898,8 @@ def main():
     test_cli_providers_run_outside_the_repo()
     test_cli_provider_response_parsing()
     test_codex_schema_is_tightened_for_strict_mode()
+    test_parse_errors_are_distinguished_from_type_errors()
+    test_unresolved_call_targets_are_legal_identifiers()
     test_refusals_are_not_retried()
     test_missing_cli_is_actionable()
     test_timeout_defaults_are_per_provider()

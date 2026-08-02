@@ -706,6 +706,26 @@ _STACK_SLOT_RE = re.compile(r"(&?)\bstack0x([0-9a-fA-F]+)\b")
 # an identifier, and the numeric suffix means this can never be a member access.
 _LOCAL_STATIC_RE = re.compile(r"\b(\w+)\.(\d+)\b")
 
+# Calls to functions that were never decompiled keep radare2's raw name,
+# "fcn.0001da64".  Those get no rename entry -- only decompiled functions do --
+# so the dot survives into the emitted C and stops the file parsing.  The
+# prefix is kept rather than stripped because the remainder is a hex address
+# and would not be a legal identifier on its own.
+_UNRESOLVED_FCN_RE = re.compile(r"\bfcn\.([0-9a-fA-F]+)\b")
+
+# Ghidra renders a value returned in registers as an array type, "uchar [16]".
+# C cannot return an array, so a prototype built from it does not parse. The
+# true type is "N bytes in registers", which has no C spelling; a pointer is
+# the least-wrong parseable stand-in.
+_ARRAY_RETURN_RE = re.compile(r"^(\s*[A-Za-z_]\w*)\s*\[\s*\d*\s*\]\s+")
+
+# The same artifact on a definition line: "uchar  [16] fcn_0025e238(...)".
+# Anchored so that a local array declaration ("uchar buf [8];"), which has a
+# name between the type and the brackets, is left alone.
+_ARRAY_RETURN_DEF_RE = re.compile(
+    r"^(\s*[A-Za-z_]\w*)\s*\[\s*\d*\s*\]\s+(?=[A-Za-z_]\w*\s*\()"
+)
+
 
 def _stack_slot_to_frame_offset(m: re.Match) -> str:
     """Rewrite ``stack0xNNN`` as an offset from ``__frame_base``."""
@@ -747,6 +767,10 @@ def clean_decompiler_output(code: str, str_map: Dict[str, str] = None) -> str:
 
         line = _FRAME_BASE_RE.sub(r"\1__frame_base", line)
         line = _STACK_SLOT_RE.sub(_stack_slot_to_frame_offset, line)
+        line = _UNRESOLVED_FCN_RE.sub(r"fcn_\1", line)
+        # Same array-return artifact as in the prototype, but on the definition
+        # itself. Both have to agree, and neither parses as written.
+        line = _ARRAY_RETURN_DEF_RE.sub(r"\1 *", line)
         line = _LOCAL_STATIC_RE.sub(r"\1_\2", line)
 
         # ── Symbol prefix cleanup ──────────────────────────────────────
@@ -1423,9 +1447,19 @@ class ProjectWriter:
                 "typedef void               code;       /* Ghidra function-pointer target */",
                 "typedef unsigned char      byte;",
                 "typedef unsigned char      undefined;",
+                "typedef unsigned char      undefined1;",
                 "typedef unsigned short     undefined2;",
                 "typedef unsigned int       undefined4;",
                 "typedef unsigned long long undefined8;",
+                "typedef unsigned short     ushort;",
+                # Deliberately no uint1/uint4/int1/int4 here: the aliases above
+                # already use the 8/16/32/64 bit-width spelling, and adding a
+                # byte-width spelling of the same names would be a conflicting
+                # typedef.
+                # Ghidra names float types by width, not by C name.
+                "typedef float              float4;",
+                "typedef double             float8;",
+                "typedef long double        float10;",
                 "",
             ]
         )
@@ -1592,7 +1626,8 @@ class ProjectWriter:
 
         m = re.match(r"^(.*?)\b[A-Za-z_]\w*\s*(\(.*\))$", head)
         if m and m.group(1).strip():
-            return f"{m.group(1).strip()} {display_name}{m.group(2)}"
+            return_type = _ARRAY_RETURN_RE.sub(r"\1 *", m.group(1)).strip()
+            return f"{return_type} {display_name}{m.group(2)}"
         return f"void {display_name}(void)"
 
     @staticmethod
