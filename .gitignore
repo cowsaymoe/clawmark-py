@@ -194,4 +194,4 @@ test_files/
 # LLM
 .claude/
 
-samples/
+samples/*
