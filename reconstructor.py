@@ -1261,9 +1261,13 @@ class ProjectWriter:
         )
 
         # ── #define macros inferred by AI ──────────────────────────────
+        defined_names: Set[str] = set()
         if ai_defines:
             lines.append("/* Constants inferred during reconstruction */")
             for d in ai_defines:
+                m = re.match(r"^#define\s+([A-Za-z_]\w*)", d)
+                if m:
+                    defined_names.add(m.group(1))
                 lines.append(d)
             lines.append("")
 
@@ -1277,6 +1281,22 @@ class ProjectWriter:
                     typedef.strip().startswith(k)
                     for k in ("typedef int ", "typedef char ", "typedef unsigned ")
                 ):
+                    continue
+                # A model asked separately for constants and for types will
+                # sometimes express the same constant both ways -- as
+                # "#define GEAR_COUNT 255" and as "enum { GEAR_COUNT = 255 }".
+                # The macro rewrites the enumerator and the enum fails to parse,
+                # so the macro wins and the duplicate is dropped.
+                collisions = {
+                    name
+                    for name in re.findall(r"\b[A-Za-z_]\w*\b", typedef)
+                    if name in defined_names
+                }
+                if collisions:
+                    self.logger.debug(
+                        f"Dropping recovered type redefining "
+                        f"{', '.join(sorted(collisions))} (already a #define)"
+                    )
                     continue
                 lines.append(typedef)
                 if not typedef.endswith(";"):

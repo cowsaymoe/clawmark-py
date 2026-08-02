@@ -34,7 +34,7 @@ runs through `python clawmark.py <command>`.
 | `clawmark.py` | CLI entry point (`argparse`) and `ClawMarkAnalyzer`, which wires radare2 + AI + DB together for the `analyze`, `export`, `list`, and `reconstruct` commands. |
 | `radare_analyzer.py` | `RadareAnalyzer` — the **only** place that talks to radare2. Wraps `r2pipe` commands (`aaa`, `afl`, `pdf`, `pdc/pdd/pdg`, `is`, `iz`, `ii`, `iS`, …) and returns plain dicts/lists. |
 | `ai_analyzer.py` | `AIAnalyzer` — all LLM prompts (class-level `*_PROMPT` constants) and the calls built on them: vulnerability identification/classification, batch function renaming, variable renaming, function rewriting, type inference. |
-| `llm_provider.py` | Provider abstraction. `LLMProvider.chat()` is the single interface; `HuggingFaceProvider`, `OpenAIProvider`, `AnthropicProvider`, `OllamaProvider`, `OpenAICompatibleProvider` implement it; `create_provider()` selects one from config. |
+| `llm_provider.py` | Provider abstraction. `LLMProvider.chat()` is the single interface. Two families implement it: HTTP API clients (`HuggingFaceProvider`, `OpenAIProvider`, `AnthropicProvider`, `OllamaProvider`, `OpenAICompatibleProvider`) and local CLI subprocess drivers (`ClaudeCodeProvider`, `CodexProvider`, sharing `LocalCliProvider`). `create_provider()` selects one from config; `strip_json_fences()` is the shared unwrapper for models that fence their JSON. |
 | `reconstructor.py` | The reconstruction pipeline: `RenameMap` (rename bookkeeping + conflict resolution), `ProjectWriter` (file grouping, header/type/globals/string generation, build files), and `Reconstructor.run()` which orchestrates the numbered steps. Also owns the C-correctness helpers every emitted identifier and literal must pass through (`sanitize_c_identifier`, `strip_r2_prefix`, `escape_c_string`, `generate_intrinsics_header`) and the exclusion sets (`CRT_FUNCTIONS`, `LIBC_GLOBALS`, `RUNTIME_DECLARED`, `IMPORT_TO_HEADER`). Largest and most intricate file in the repo. |
 | `validator.py` | Syntax-checks emitted projects with `gcc -fsyntax-only` and splits diagnostics into **parse errors** (a scanner silently skips the file — real lost coverage) and **type errors** (expected in decompiled code, harmless). Renders `RECONSTRUCTION_REPORT.md`. Compile-only; never links or runs anything. |
 | `manifest.py` | `MANIFEST.json` — the provenance record mapping each emitted symbol and source file back to its original radare2 name, address, and size, plus every skipped function and why. This is what makes a scan finding at `src/main.c:42` traceable to an address. |
@@ -80,12 +80,19 @@ unreachable `scan` aborts instead of uploading. `reconstruct` stays lenient.
 
 Configuration is environment-based, loaded via `python-dotenv` at CLI startup.
 `AI_PROVIDER` selects the provider (`huggingface`, `openai`, `anthropic`,
-`ollama`, `openai-compatible`), `AI_API_KEY` / `AI_MODEL` / `AI_BASE_URL`
-configure it, and `DATABASE_PATH`, `LOG_LEVEL`, `API_TIMEOUT`, `MAX_RETRIES`,
-`MAX_FUNCTION_SIZE`, `ENABLE_DEEP_ANALYSIS`, `PARALLEL_ANALYSIS` tune behavior.
+`ollama`, `openai-compatible`, `claude-code`, `codex`), `AI_API_KEY` /
+`AI_MODEL` / `AI_BASE_URL` / `AI_CLI_PATH` configure it, and `DATABASE_PATH`,
+`LOG_LEVEL`, `API_TIMEOUT`, `MAX_RETRIES`, `MAX_FUNCTION_SIZE`,
+`MIN_FUNCTION_SIZE`, `ENABLE_DEEP_ANALYSIS`, `PARALLEL_ANALYSIS` tune behavior.
 `HUGGINGFACE_TOKEN` and the `--hf-token` flag are legacy aliases for
 `AI_API_KEY`. When you add a setting, document it in `.env.example` in the same
 change.
+
+`API_TIMEOUT` is deliberately **unset** by default. `create_provider()` applies a
+per-provider default when it is None (30s hosted, 120s ollama, 300s CLI), because
+one global number cannot suit both an HTTP call and a CLI subprocess that pays
+process startup plus inference. Setting it overrides all providers at once —
+which is how a local model previously inherited a 30s ceiling and never finished.
 
 ## Running commands
 
@@ -290,6 +297,23 @@ vulnerability in code it never received, and nothing in the results says so.
 contract with the model, including the exact JSON keys the parsing code expects.
 If you change a prompt's requested output shape, change the parser in the same
 commit, and say so in your response.
+
+**The CLI providers must never be allowed to act as agents.** `claude` and `codex`
+are agentic coding tools: by default they read and edit the working directory.
+ClawMark drives them purely as text generators, so `ClaudeCodeProvider` passes
+`--allowedTools ""` and `CodexProvider` passes `--sandbox read-only`. Those flags
+are load-bearing, not hygiene — without them, analyzing a binary could rewrite the
+ClawMark checkout the command was launched from. Both providers also use the CLIs'
+native structured output (`--json-schema` / `--output-schema`) rather than asking
+for JSON in the prompt, so schema conformance is enforced by the tool. If you add
+a third CLI provider, disable its tools in the same commit as you add it.
+
+A signed-out Claude CLI **hangs** rather than exiting with an error — no output at
+all, not even with `--debug`. That is why `LocalCliProvider._run` always passes a
+timeout, and why its timeout message points at authentication rather than just
+saying "timed out". `AI_CLI_PATH` exists for the separate case of several installs
+on one machine (e.g. a Linux `claude` and a Windows `claude.exe` under WSL) where
+`PATH` resolves to the wrong one.
 
 **Cost and latency are real constraints.** Reconstruction issues one or more LLM
 calls per function, so a binary with hundreds of functions is expensive. Preserve

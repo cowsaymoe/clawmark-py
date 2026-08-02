@@ -10,8 +10,10 @@ Pure functions only: no radare2, no LLM, no network. Run with
 ``python test_reconstructor.py``.
 """
 
+import json
 import sys
 
+import llm_provider
 import reconstructor
 import zeropath_client
 from reconstructor import (
@@ -257,6 +259,239 @@ def test_every_function_gets_an_identifier():
     )
 
 
+def test_cli_providers_disable_tool_use():
+    """claude and codex are agentic coding tools; used here they must not act.
+
+    Without these flags, analyzing a binary could let the CLI edit the ClawMark
+    checkout it was launched from.
+    """
+    print("\nCLI provider tool isolation")
+
+    captured = {}
+
+    def fake_run(self, argv, prompt):
+        captured["argv"] = argv
+        captured["prompt"] = prompt
+        raise _StopBeforeSubprocess()
+
+    original_run = llm_provider.LocalCliProvider._run
+    original_which = llm_provider.shutil.which
+    llm_provider.LocalCliProvider._run = fake_run
+    llm_provider.shutil.which = lambda name: f"/usr/bin/{name}"
+    try:
+        schema = {"type": "object", "properties": {"x": {"type": "integer"}}}
+        response_format = {"type": "json_schema", "json_schema": schema}
+        messages = [
+            {"role": "system", "content": "SYSTEM_MARKER"},
+            {"role": "user", "content": "USER_MARKER"},
+        ]
+
+        for provider, required_flags, model in (
+            (
+                llm_provider.ClaudeCodeProvider(),
+                ["-p", "--allowedTools", "--output-format", "--json-schema"],
+                "fable",
+            ),
+            (
+                llm_provider.CodexProvider(),
+                ["exec", "--sandbox", "--output-schema", "--output-last-message"],
+                "gpt-5.1",
+            ),
+        ):
+            name = type(provider).__name__
+            captured.clear()
+            try:
+                provider.chat(
+                    messages=messages, model=model, response_format=response_format
+                )
+            except _StopBeforeSubprocess:
+                pass
+
+            argv = captured.get("argv", [])
+            for flag in required_flags:
+                check(flag in argv, f"{name} passes {flag}")
+
+            if name == "ClaudeCodeProvider":
+                idx = argv.index("--allowedTools")
+                check(
+                    argv[idx + 1] == "",
+                    "ClaudeCodeProvider denies every tool",
+                    f"got {argv[idx + 1]!r}",
+                )
+            else:
+                idx = argv.index("--sandbox")
+                check(
+                    argv[idx + 1] == "read-only",
+                    "CodexProvider sandboxes to read-only",
+                    f"got {argv[idx + 1]!r}",
+                )
+
+            check(model in argv, f"{name} forwards the requested model")
+            check(
+                "SYSTEM_MARKER" in captured.get("prompt", "")
+                and "USER_MARKER" in captured.get("prompt", ""),
+                f"{name} sends the prompt on stdin, not argv",
+            )
+            check(
+                not any("USER_MARKER" in a for a in argv),
+                f"{name} keeps the prompt out of argv (command-line length limits)",
+            )
+    finally:
+        llm_provider.LocalCliProvider._run = original_run
+        llm_provider.shutil.which = original_which
+
+
+def test_cli_provider_response_parsing():
+    print("\nCLI provider response handling")
+
+    check(
+        llm_provider.strip_json_fences('```json\n{"a": 1}\n```') == '{"a": 1}',
+        "fenced JSON is unwrapped",
+    )
+    check(
+        llm_provider.strip_json_fences('{"a": 1}') == '{"a": 1}',
+        "unfenced JSON is left alone",
+    )
+
+    nested = {"json_schema": {"name": "r", "schema": {"type": "object"}}}
+    check(
+        llm_provider.LocalCliProvider.extract_schema(nested) == {"type": "object"},
+        "an OpenAI-style nested schema is unwrapped",
+    )
+    bare = {"type": "json_schema", "json_schema": {"type": "object"}}
+    check(
+        llm_provider.LocalCliProvider.extract_schema(bare) == {"type": "object"},
+        "a bare schema is passed through",
+    )
+    check(
+        llm_provider.LocalCliProvider.extract_schema(None) is None,
+        "no response_format yields no schema",
+    )
+
+    # Claude Code reports failures in-band with exit code 0, so is_error has to
+    # be checked or a failed call looks like a successful empty one.
+    original_run = llm_provider.LocalCliProvider._run
+    original_which = llm_provider.shutil.which
+    llm_provider.shutil.which = lambda name: f"/usr/bin/{name}"
+    try:
+
+        class FakeResult:
+            def __init__(self, stdout):
+                self.stdout = stdout
+
+        payload = {
+            "is_error": False,
+            "result": '{"num": 7}',
+            "structured_output": {"num": 7},
+            "total_cost_usd": 0.25,
+        }
+        llm_provider.LocalCliProvider._run = lambda self, argv, prompt: FakeResult(
+            json.dumps(payload)
+        )
+        provider = llm_provider.ClaudeCodeProvider()
+        out = provider.chat(
+            messages=[{"role": "user", "content": "x"}],
+            model="fable",
+            response_format={"type": "json_schema", "json_schema": {"type": "object"}},
+        )
+        check(json.loads(out) == {"num": 7}, "structured_output is preferred")
+        check(provider.total_cost_usd == 0.25, "reported cost is accumulated")
+
+        llm_provider.LocalCliProvider._run = lambda self, argv, prompt: FakeResult(
+            json.dumps({"is_error": True, "subtype": "rate_limit", "result": "slow"})
+        )
+        provider = llm_provider.ClaudeCodeProvider()
+        try:
+            provider.chat(messages=[{"role": "user", "content": "x"}], model="fable")
+            check(False, "an in-band error is raised, not returned as text")
+        except RuntimeError as e:
+            check("rate_limit" in str(e), "the error surfaces the failure subtype")
+    finally:
+        llm_provider.LocalCliProvider._run = original_run
+        llm_provider.shutil.which = original_which
+
+
+def test_codex_schema_is_tightened_for_strict_mode():
+    """Codex rejects any schema whose objects do not close themselves off.
+
+    ClawMark's schemas are written in the laxer style the other providers
+    accept, so without this they fail with HTTP 400 and no rewrite happens.
+    """
+    print("\nCodex strict-mode schema")
+    loose = {
+        "type": "object",
+        "properties": {
+            "code": {"type": "string"},
+            "defines": {"type": "array", "items": {"type": "string"}},
+            "nested": {
+                "type": "object",
+                "properties": {"inner": {"type": "string"}},
+            },
+        },
+        "required": ["code"],
+    }
+    strict = llm_provider.CodexProvider.to_strict_schema(loose)
+
+    check(
+        strict["additionalProperties"] is False,
+        "the root object is closed",
+    )
+    check(
+        sorted(strict["required"]) == ["code", "defines", "nested"],
+        "every property becomes required",
+        f"got {strict.get('required')}",
+    )
+    check(
+        strict["properties"]["nested"]["additionalProperties"] is False,
+        "nested objects are closed too",
+    )
+    check(
+        loose.get("additionalProperties") is None and loose["required"] == ["code"],
+        "the caller's schema is not mutated in place",
+    )
+
+
+def test_missing_cli_is_actionable():
+    print("\nCLI provider discovery")
+    original_which = llm_provider.shutil.which
+    llm_provider.shutil.which = lambda name: None
+    try:
+        for cls, hint in (
+            (llm_provider.ClaudeCodeProvider, "claude"),
+            (llm_provider.CodexProvider, "codex login"),
+        ):
+            try:
+                cls()
+                check(False, f"{cls.__name__} raises when its CLI is absent")
+            except ValueError as e:
+                check(hint in str(e), f"{cls.__name__} names how to sign in")
+                check(
+                    "AI_CLI_PATH" in str(e),
+                    f"{cls.__name__} mentions the path override",
+                )
+    finally:
+        llm_provider.shutil.which = original_which
+
+
+def test_timeout_defaults_are_per_provider():
+    """One global timeout cannot suit both an HTTP call and a CLI subprocess."""
+    print("\nTimeout defaults")
+    defaults = llm_provider._DEFAULT_TIMEOUTS
+    check(defaults["openai"] == 30, "hosted APIs default to 30s")
+    check(defaults["ollama"] > defaults["openai"], "ollama gets longer than hosted")
+    check(
+        defaults["claude-code"] >= 300 and defaults["codex"] >= 300,
+        "CLI providers get long enough for startup plus inference",
+        f"got {defaults['claude-code']}, {defaults['codex']}",
+    )
+    for name in llm_provider.CLI_PROVIDERS:
+        check(name in llm_provider.SUPPORTED_PROVIDERS, f"{name} is registered")
+
+
+class _StopBeforeSubprocess(Exception):
+    """Signals a test captured the argv it wanted without spawning anything."""
+
+
 def main():
     print("ClawMark reconstruction invariants")
     test_identifiers_are_valid_c()
@@ -269,6 +504,11 @@ def main():
     test_libc_is_not_redeclared()
     test_generated_markers_are_absent()
     test_every_function_gets_an_identifier()
+    test_cli_providers_disable_tool_use()
+    test_cli_provider_response_parsing()
+    test_codex_schema_is_tightened_for_strict_mode()
+    test_missing_cli_is_actionable()
+    test_timeout_defaults_are_per_provider()
 
     print()
     if failures:

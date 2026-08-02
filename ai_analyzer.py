@@ -137,10 +137,11 @@ Ignore the following:
         if provider is not None:
             self.provider = provider
         else:
+            timeout_raw = os.getenv("API_TIMEOUT")
             self.provider = create_provider(
                 "huggingface",
                 api_key=hf_token,
-                timeout=int(os.getenv("API_TIMEOUT", "30")),
+                timeout=int(timeout_raw) if timeout_raw else None,
             )
 
         # Verify model availability
@@ -508,6 +509,36 @@ Function: {function_name}
 
         return {}
 
+    @staticmethod
+    def _keep_type_definitions(candidates: List[str]) -> List[str]:
+        """Keep only entries that really are type definitions.
+
+        Models asked for structs and enums will happily return a variable
+        declaration instead (``const char *gear[255];``). Emitted into types.h
+        that redeclares an object ClawMark already declares in globals.h, which
+        is a conflicting declaration. Only struct/union/enum/typedef belong here.
+        """
+        kept = []
+        for candidate in candidates:
+            text = str(candidate).strip()
+            if not text:
+                continue
+            # Skip a leading comment block so the keyword check sees real code.
+            body = re.sub(r"^\s*(/\*.*?\*/|//[^\n]*\n)+", "", text, flags=re.DOTALL)
+            if re.match(r"^\s*(typedef|struct|union|enum)\b", body):
+                kept.append(text)
+        return kept
+
+    @staticmethod
+    def _keep_defines(candidates: List[str]) -> List[str]:
+        """Keep only well-formed single #define directives."""
+        kept = []
+        for candidate in candidates:
+            text = str(candidate).strip()
+            if re.match(r"^#define\s+[A-Za-z_]\w*", text) and "\n" not in text:
+                kept.append(text)
+        return kept
+
     def rewrite_function(
         self,
         code: str,
@@ -573,6 +604,11 @@ Function name: {function_name}
                 # Sanity-check: the rewritten code must contain a brace (function body)
                 rewritten = parsed.get("code", "")
                 if "{" in rewritten and "}" in rewritten:
+                    # Never let unvalidated model output reach generated C.
+                    parsed["structs"] = self._keep_type_definitions(
+                        parsed.get("structs", [])
+                    )
+                    parsed["defines"] = self._keep_defines(parsed.get("defines", []))
                     return parsed
                 self.logger.warning(
                     f"AI rewrite for {function_name} returned code without braces, discarding"
@@ -644,7 +680,7 @@ Decompiled function samples:
 
             if raw:
                 parsed = json.loads(raw)
-                return [str(t) for t in parsed.get("types", []) if t]
+                return self._keep_type_definitions(parsed.get("types", []))
 
         except Exception as e:
             self.logger.error(f"Type inference failed: {e}")

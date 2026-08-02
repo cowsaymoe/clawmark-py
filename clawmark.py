@@ -35,7 +35,12 @@ class ClawMarkAnalyzer:
         provider_name = os.getenv("AI_PROVIDER", "huggingface")
         api_key = os.getenv("AI_API_KEY") or hf_token or os.getenv("HUGGINGFACE_TOKEN")
         base_url = os.getenv("AI_BASE_URL")
-        timeout = int(os.getenv("API_TIMEOUT", "30"))
+        # Left as None unless explicitly set, so each provider can apply its own
+        # default. Forcing one number on all of them meant a local model or CLI
+        # subprocess inherited a timeout sized for a hosted API and simply
+        # never finished.
+        timeout_raw = os.getenv("API_TIMEOUT")
+        timeout = int(timeout_raw) if timeout_raw else None
 
         if not api_key and provider_name in ("huggingface", "openai", "anthropic"):
             raise ValueError(
@@ -44,7 +49,11 @@ class ClawMarkAnalyzer:
             )
 
         provider = create_provider(
-            provider_name, api_key=api_key, base_url=base_url, timeout=timeout
+            provider_name,
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout,
+            cli_path=os.getenv("AI_CLI_PATH"),
         )
         self.ai_analyzer = AIAnalyzer(
             model_name=os.getenv("AI_MODEL"), provider=provider

@@ -243,15 +243,56 @@ The tool creates a SQLite database with the following tables:
 
 ## AI Providers
 
-ClawMark talks to any of five providers, selected with `AI_PROVIDER`:
+ClawMark talks to any of seven providers, selected with `AI_PROVIDER`.
+
+**API providers** (billed per token against `AI_API_KEY`):
 
 | Provider | `AI_PROVIDER` | Notes |
 |---|---|---|
 | Anthropic | `anthropic` | e.g. `claude-sonnet-4-20250514` |
 | OpenAI | `openai` | e.g. `gpt-4o` |
 | Hugging Face | `huggingface` | e.g. `meta-llama/Llama-4-Scout-17B-16E-Instruct` |
-| Ollama | `ollama` | Local; no API key needed |
+| Ollama | `ollama` | Local HTTP; no API key needed |
 | OpenAI-compatible | `openai-compatible` | Any endpoint; `AI_BASE_URL` required |
+
+**Local CLI providers** (no API key — they drive an already-installed CLI as a
+subprocess and reuse whatever session it is signed in with, so usage goes against
+your existing Claude or ChatGPT subscription):
+
+| Provider | `AI_PROVIDER` | `AI_MODEL` examples | Requires |
+|---|---|---|---|
+| Claude Code | `claude-code` | `fable`, `sonnet`, `opus`, `haiku` | `claude` installed and signed in |
+| Codex | `codex` | `gpt-5.1`, `gpt-5`, `o4-mini` | `codex login` |
+
+```bash
+# .env
+AI_PROVIDER=claude-code
+AI_MODEL=fable
+```
+
+Both are driven strictly as text generators — tool use is disabled
+(`--allowedTools ""` / `--sandbox read-only`), so they cannot read or modify
+anything on disk while ClawMark is using them.
+
+Two practical caveats. They are **slower** than the API providers, because every
+call pays process startup on top of inference.
+
+And a signed-out CLI can **hang** rather than fail — the Claude CLI in particular
+will block indefinitely with no output when its session has expired. If calls
+stall, check that the CLI works on its own first:
+
+```bash
+claude -p 'hi' </dev/null      # should answer immediately
+codex login                    # if codex calls fail
+```
+
+If you have more than one install and the wrong one is first on `PATH` (a common
+WSL situation, where a Linux `claude` and a Windows `claude.exe` can both exist),
+point `AI_CLI_PATH` at the one you want:
+
+```bash
+AI_CLI_PATH=claude.exe
+```
 
 Reconstruction issues at least one LLM call per function, so a binary with hundreds
 of functions is expensive. `--no-rename` and `--no-rewrite` skip the AI passes when
