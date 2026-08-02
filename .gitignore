@@ -194,4 +194,6 @@ test_files/
 # LLM
 .claude/
 
-samples/*
+# Local vulnerable test samples: source, Makefile, and the built binaries.
+# Kept out of the repo so nothing here ships a compiled sample to clone.
+samples/
