@@ -83,6 +83,16 @@ R2_SYMBOL_RE = re.compile(
 )
 
 
+def strip_symbol_version(name: str) -> str:
+    """Drop an ELF symbol-version suffix (``stdout@@GLIBC_2.2.5`` -> ``stdout``).
+
+    Versioned imports of libc globals otherwise slip past name-based filtering
+    and get emitted as byte arrays that conflict with the real declaration in
+    the standard headers.
+    """
+    return name.split("@", 1)[0]
+
+
 def strip_r2_prefix(name: str) -> str:
     """Remove radare2 namespace prefixes (``sym.imp.``, ``_reloc.``, …) from a name."""
     candidate = name
@@ -365,6 +375,52 @@ READ_ONLY_SECTIONS = (".rodata", ".rdata", ".text", ".init", ".fini")
 # aggressive threshold silently discards real application code, and a scanner
 # cannot report a vulnerability in a function it never received.
 DEFAULT_MIN_FUNCTION_SIZE = 8
+
+
+def type_definition_key(definition: str) -> str:
+    """Identify which type a definition defines, for deduplication.
+
+    Each function is rewritten independently, so several of them commonly
+    return the *same* struct or enum -- formatted slightly differently each
+    time. Exact-string matching does not catch that, and emitting the same
+    ``enum menu_choice`` three times is three redeclaration errors.
+
+    Falls back to the whitespace-normalized text when no name can be found, so
+    anonymous definitions still dedupe against exact repeats.
+    """
+    text = re.sub(r"/\*.*?\*/", " ", definition, flags=re.DOTALL)
+
+    m = re.search(r"\b(struct|union|enum)\s+([A-Za-z_]\w*)", text)
+    if m:
+        return f"{m.group(1)} {m.group(2)}"
+
+    # "typedef ... name;" -- the defined name is the last identifier.
+    if text.lstrip().startswith("typedef"):
+        names = re.findall(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*;", text)
+        if names:
+            return f"typedef {names[-1]}"
+
+    return " ".join(text.split())
+
+
+def dedupe_type_definitions(definitions: List[str]) -> List[str]:
+    """Keep the first definition of each named type, preserving order.
+
+    Prefers the longest variant seen for a given name, on the assumption that
+    the more detailed one carries field comments the others dropped.
+    """
+    best: Dict[str, str] = {}
+    order: List[str] = []
+    for definition in definitions:
+        if not definition:
+            continue
+        key = type_definition_key(definition)
+        if key not in best:
+            best[key] = definition
+            order.append(key)
+        elif len(definition) > len(best[key]):
+            best[key] = definition
+    return [best[key] for key in order]
 
 
 def data_object_qualifier(section: str) -> str:
@@ -1267,6 +1323,12 @@ class ProjectWriter:
             for d in ai_defines:
                 m = re.match(r"^#define\s+([A-Za-z_]\w*)", d)
                 if m:
+                    # Functions are rewritten independently, so two of them can
+                    # name the same constant with different values. Emitting
+                    # both is a redefinition; the first one wins.
+                    if m.group(1) in defined_names:
+                        self.logger.debug(f"Dropping duplicate #define {m.group(1)}")
+                        continue
                     defined_names.add(m.group(1))
                 lines.append(d)
             lines.append("")
@@ -1910,11 +1972,13 @@ class Reconstructor:
             else:
                 ai_types = []
 
-            # Merge AI-inferred types with radare2-detected types
-            all_types = list(detected_types)
-            for t in ai_structs + ai_types:
-                if t and t not in all_types:
-                    all_types.append(t)
+            # Merge AI-inferred types with radare2-detected types.  Deduped by
+            # the type each one defines, not by exact text: every function is
+            # rewritten independently, so the same struct comes back repeatedly
+            # with cosmetic differences that defeat string equality.
+            all_types = dedupe_type_definitions(
+                list(detected_types) + ai_structs + ai_types
+            )
 
             # ── Step 8: Read data for data symbols ─────────────────────
             data_objects = self._extract_data_objects(data_symbols, sections)
@@ -2243,7 +2307,7 @@ class Reconstructor:
 
         results = []
         for sym in data_symbols:
-            name = strip_r2_prefix(sym.get("name", ""))
+            name = strip_symbol_version(strip_r2_prefix(sym.get("name", "")))
             addr = sym.get("vaddr", sym.get("paddr", 0))
             size = sym.get("size", 0)
             if size <= 0 or size > 65536:

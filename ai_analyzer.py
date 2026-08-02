@@ -144,8 +144,11 @@ Ignore the following:
                 timeout=int(timeout_raw) if timeout_raw else None,
             )
 
-        # Verify model availability
-        self._verify_model()
+        # Model availability is verified lazily, on first use.  Doing it here
+        # made every command pay a round-trip -- including `list`, `export` and
+        # `upload`, which never call the model.  With the CLI providers that is
+        # a subprocess and real spend to print rows from SQLite.
+        self._verified = False
 
         # Vulnerability patterns to look for
         self.vulnerability_patterns = {
@@ -236,6 +239,20 @@ Ignore the following:
                     time.sleep(wait)
         raise last_error
 
+    @property
+    def is_available(self) -> bool:
+        """Whether the model can actually be reached, verifying once on demand.
+
+        Callers should test this rather than ``self.provider``: a provider
+        object exists as soon as it is constructed, but that says nothing about
+        whether the model answers.
+        """
+        if not self._verified:
+            # Set first: a failed probe must not re-probe on every call.
+            self._verified = True
+            self._verify_model()
+        return self.provider is not None
+
     def _verify_model(self):
         """Verify that the selected model is available for inference."""
         try:
@@ -254,7 +271,7 @@ Ignore the following:
 
     def set_model(self, model_name: str) -> bool:
         """Change the AI model to use for analysis."""
-        if not self.provider:
+        if not self.is_available:
             self.logger.error("No LLM provider available")
             return False
 
@@ -397,7 +414,7 @@ Respond with a JSON object containing:
         Returns:
             Dict mapping old_name -> new_name for functions that should be renamed.
         """
-        if not self.provider or not functions_data:
+        if not self.is_available or not functions_data:
             return {}
 
         try:
@@ -463,7 +480,7 @@ Here are the functions to rename:
         Returns:
             Dict mapping old_var_name -> new_var_name.
         """
-        if not self.provider or not function_code:
+        if not self.is_available or not function_code:
             return {}
 
         try:
@@ -556,7 +573,7 @@ Function: {function_name}
             Dict with keys ``code``, ``signature``, ``defines``, ``structs``
             or *None* on failure.
         """
-        if not self.provider or not code:
+        if not self.is_available or not code:
             return None
 
         try:
@@ -633,7 +650,7 @@ Function name: {function_name}
         Returns:
             List of C type-definition strings.
         """
-        if not self.provider or not function_samples:
+        if not self.is_available or not function_samples:
             return []
 
         try:

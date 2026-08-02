@@ -11,6 +11,7 @@ Pure functions only: no radare2, no LLM, no network. Run with
 """
 
 import json
+import os
 import sys
 
 import llm_provider
@@ -80,6 +81,19 @@ def test_identifiers_are_valid_c():
         strip_r2_prefix("_init") == "_init",
         "a leading underscore that is not a prefix is preserved",
         f"got {strip_r2_prefix('_init')!r}",
+    )
+
+    # A versioned libc import must reduce to its plain name, or the
+    # LIBC_GLOBALS filter misses it and stdout gets emitted as a byte array
+    # that conflicts with the real declaration in <stdio.h>.
+    check(
+        reconstructor.strip_symbol_version("stdout@@GLIBC_2.2.5") == "stdout",
+        "an ELF symbol-version suffix is stripped",
+        f"got {reconstructor.strip_symbol_version('stdout@@GLIBC_2.2.5')!r}",
+    )
+    check(
+        reconstructor.strip_symbol_version("stdout") in reconstructor.LIBC_GLOBALS,
+        "the stripped name matches the libc-globals filter",
     )
 
 
@@ -259,6 +273,93 @@ def test_every_function_gets_an_identifier():
     )
 
 
+def test_recovered_types_dedupe_by_name():
+    """Each function is rewritten separately, so the same type comes back often.
+
+    Exact-string dedup misses cosmetic differences, and emitting one enum three
+    times is three redeclaration errors in the generated header.
+    """
+    print("\nRecovered type deduplication")
+    variants = [
+        "enum menu_choice { MENU_ALLOC = 1, MENU_FREE = 2 };",
+        "enum menu_choice {\n    MENU_ALLOC = 1,\n    MENU_FREE = 2\n};",
+        "/* Menu selection */\nenum menu_choice { MENU_ALLOC = 1, MENU_FREE = 2 };",
+        "struct chunk { int size; };",
+    ]
+    deduped = reconstructor.dedupe_type_definitions(variants)
+    check(
+        len(deduped) == 2,
+        "differently-formatted copies of one enum collapse to a single definition",
+        f"got {len(deduped)}: {deduped}",
+    )
+    check(
+        any("struct chunk" in d for d in deduped),
+        "a genuinely different type is preserved",
+    )
+    check(
+        reconstructor.type_definition_key(variants[0])
+        == reconstructor.type_definition_key(variants[2]),
+        "a leading comment does not change a type's identity",
+    )
+    check(
+        reconstructor.type_definition_key("typedef unsigned int handle_t;")
+        == "typedef handle_t",
+        "a typedef is keyed on the name it introduces",
+        f"got {reconstructor.type_definition_key('typedef unsigned int handle_t;')!r}",
+    )
+
+
+def test_model_output_is_filtered_before_reaching_c():
+    """A model asked for types will sometimes return a variable declaration."""
+    print("\nModel output validation")
+    from ai_analyzer import AIAnalyzer
+
+    kept = AIAnalyzer._keep_type_definitions(
+        [
+            "struct node { int v; };",
+            "const char *gear[255];",  # a declaration, not a type definition
+            "enum color { RED };",
+            "/* comment */\ntypedef int handle_t;",
+            "",
+        ]
+    )
+    check(
+        not any("gear" in k for k in kept),
+        "a variable declaration is rejected from the types header",
+        f"got {kept}",
+    )
+    check(len(kept) == 3, "genuine type definitions survive", f"got {len(kept)}")
+
+    defines = AIAnalyzer._keep_defines(
+        ["#define MAX 10", "MAX = 10", "#define A 1\n#define B 2", "#define OK 1"]
+    )
+    check(
+        defines == ["#define MAX 10", "#define OK 1"],
+        "only well-formed single #define lines survive",
+        f"got {defines}",
+    )
+
+
+def test_model_verification_is_lazy():
+    """Commands that never call the model must not pay for a round-trip."""
+    print("\nLazy model verification")
+    from ai_analyzer import AIAnalyzer
+
+    calls = []
+
+    class RecordingProvider:
+        def chat(self, **kwargs):
+            calls.append(kwargs)
+            return "ok"
+
+    analyzer = AIAnalyzer(model_name="test-model", provider=RecordingProvider())
+    check(not calls, "constructing the analyzer probes nothing")
+    check(analyzer.is_available, "the model reports available on first use")
+    check(len(calls) == 1, "the probe happens exactly once", f"got {len(calls)}")
+    analyzer.is_available
+    check(len(calls) == 1, "repeated checks do not re-probe", f"got {len(calls)}")
+
+
 def test_cli_providers_disable_tool_use():
     """claude and codex are agentic coding tools; used here they must not act.
 
@@ -339,6 +440,54 @@ def test_cli_providers_disable_tool_use():
     finally:
         llm_provider.LocalCliProvider._run = original_run
         llm_provider.shutil.which = original_which
+
+
+def test_cli_providers_run_outside_the_repo():
+    """Both CLIs absorb project context from their working directory.
+
+    Run inside ClawMark's own checkout, every call would carry AGENT.md and git
+    state as context -- wasted tokens across hundreds of calls, and a chance the
+    model follows ClawMark's instructions rather than rewriting the C it was given.
+    """
+    print("\nCLI provider working-directory isolation")
+
+    original_which = llm_provider.shutil.which
+    original_run = llm_provider.subprocess.run
+    seen = {}
+
+    class FakeCompleted:
+        returncode = 0
+        stdout = '{"is_error": false, "result": "ok"}'
+        stderr = ""
+
+    def fake_subprocess_run(argv, **kwargs):
+        seen["cwd"] = kwargs.get("cwd")
+        return FakeCompleted()
+
+    llm_provider.shutil.which = lambda name: f"/usr/bin/{name}"
+    llm_provider.subprocess.run = fake_subprocess_run
+    try:
+        provider = llm_provider.ClaudeCodeProvider()
+        provider.chat(messages=[{"role": "user", "content": "x"}], model="fable")
+        cwd = seen.get("cwd")
+        check(cwd is not None, "the subprocess is given an explicit cwd")
+        check(
+            cwd == provider._workspace.name,
+            "the cwd is the provider's isolated scratch directory",
+            f"got {cwd!r}",
+        )
+        check(
+            not os.path.samefile(cwd, os.getcwd()),
+            "the cwd is not the ClawMark checkout",
+            f"got {cwd!r}",
+        )
+        check(
+            not os.listdir(cwd),
+            "the scratch directory is empty, so no project context is picked up",
+        )
+    finally:
+        llm_provider.shutil.which = original_which
+        llm_provider.subprocess.run = original_run
 
 
 def test_cli_provider_response_parsing():
@@ -504,7 +653,11 @@ def main():
     test_libc_is_not_redeclared()
     test_generated_markers_are_absent()
     test_every_function_gets_an_identifier()
+    test_recovered_types_dedupe_by_name()
+    test_model_output_is_filtered_before_reaching_c()
+    test_model_verification_is_lazy()
     test_cli_providers_disable_tool_use()
+    test_cli_providers_run_outside_the_repo()
     test_cli_provider_response_parsing()
     test_codex_schema_is_tightened_for_strict_mode()
     test_missing_cli_is_actionable()

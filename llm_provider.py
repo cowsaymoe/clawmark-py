@@ -343,6 +343,16 @@ class LocalCliProvider(LLMProvider):
         # when billed against a subscription.
         self.total_cost_usd = 0.0
 
+        # Run from an empty directory rather than the caller's.  Both CLIs load
+        # project context from their working directory -- CLAUDE.md/AGENT.md,
+        # git state, and whatever files they can read.  Left in ClawMark's own
+        # checkout, every single call would carry ClawMark's instructions as
+        # context: wasted tokens on hundreds of calls, and a real chance the
+        # model follows those instructions instead of just rewriting the
+        # decompiled C it was handed.  Held on the instance so it survives for
+        # the provider's lifetime and is removed with it.
+        self._workspace = tempfile.TemporaryDirectory(prefix="clawmark-cli-")
+
     @staticmethod
     def flatten_messages(messages: List[Dict[str, str]]) -> str:
         """Collapse a role-tagged message list into one prompt.
@@ -390,6 +400,7 @@ class LocalCliProvider(LLMProvider):
                 timeout=self.timeout,
                 encoding="utf-8",
                 errors="replace",
+                cwd=self._workspace.name,
             )
         except subprocess.TimeoutExpired as e:
             raise TimeoutError(
