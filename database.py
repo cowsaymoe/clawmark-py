@@ -142,6 +142,13 @@ class BinaryDatabase:
     def add_function(self, binary_id: int, function_data: Dict) -> int:
         """Add a function to the database and return its ID."""
         cursor = self._cursor()
+        function_id = self._insert_function(cursor, binary_id, function_data)
+        self._conn.commit()
+        return function_id
+
+    @staticmethod
+    def _insert_function(cursor, binary_id: int, function_data: Dict) -> int:
+        """Insert one function using the caller's transaction."""
         cursor.execute(
             """
             INSERT INTO functions
@@ -161,12 +168,18 @@ class BinaryDatabase:
                 function_data.get("confidence", 0.0),
             ),
         )
-        self._conn.commit()
         return cursor.lastrowid
 
     def add_vulnerability(self, function_id: int, vuln_data: Dict) -> int:
         """Add a vulnerability to the database."""
         cursor = self._cursor()
+        vulnerability_id = self._insert_vulnerability(cursor, function_id, vuln_data)
+        self._conn.commit()
+        return vulnerability_id
+
+    @staticmethod
+    def _insert_vulnerability(cursor, function_id: int, vuln_data: Dict) -> int:
+        """Insert one vulnerability using the caller's transaction."""
         cursor.execute(
             """
             INSERT INTO vulnerabilities
@@ -182,8 +195,27 @@ class BinaryDatabase:
                 vuln_data.get("confidence", 0.0),
             ),
         )
-        self._conn.commit()
         return cursor.lastrowid
+
+    def add_function_analysis(
+        self, binary_id: int, function_data: Dict, vulnerabilities: List[Dict]
+    ) -> int:
+        """Atomically store a function and every vulnerability found in it.
+
+        Resume logic treats an existing function row as completed coverage, so
+        that row must never survive without all of its child vulnerability rows.
+        The connection context commits the whole unit on success and rolls it
+        back if serialization or any insert fails.
+        """
+        function_record = dict(function_data)
+        function_record["vulnerabilities"] = vulnerabilities
+
+        with self._conn:
+            cursor = self._cursor()
+            function_id = self._insert_function(cursor, binary_id, function_record)
+            for vulnerability in vulnerabilities:
+                self._insert_vulnerability(cursor, function_id, vulnerability)
+        return function_id
 
     def get_binary_by_path(self, file_path: str) -> Optional[Dict]:
         """Get binary information by file path."""

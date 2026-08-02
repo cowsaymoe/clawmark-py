@@ -13,6 +13,49 @@ class RadareAnalyzer:
         self.logger = logging.getLogger(__name__)
         self._decompiler_cmd = None  # cached decompiler command for session
 
+    @staticmethod
+    def _integer(value, default=None):
+        """Normalize an integer-like radare2 field without inventing a value."""
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            try:
+                return int(value, 0)
+            except ValueError:
+                return default
+        return default
+
+    def _dict_list(self, value, label: str) -> List[Dict]:
+        """Normalize a JSON result that is specified to be a list of objects."""
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            self.logger.warning(
+                "Ignoring malformed %s output: expected a list, got %s",
+                label,
+                type(value).__name__,
+            )
+            return []
+
+        normalized = [item for item in value if isinstance(item, dict)]
+        if len(normalized) != len(value):
+            self.logger.warning(
+                "Ignored %d malformed item(s) in %s output",
+                len(value) - len(normalized),
+                label,
+            )
+        return normalized
+
+    @classmethod
+    def _address(cls, value) -> str:
+        """Return a safe radare2 seek expression for an integer address."""
+        address = cls._integer(value)
+        if address is None or address < 0:
+            raise ValueError(f"Invalid address: {value!r}")
+        return hex(address)
+
     def open_binary(self, file_path: str, deep: bool = False) -> bool:
         """Open a binary file with radare2.
 
@@ -25,6 +68,10 @@ class RadareAnalyzer:
         try:
             if self.r2:
                 self.r2.quit()
+
+            # A cached command belongs to the previous radare2 session. The
+            # newly opened binary must probe its available decompiler again.
+            self._decompiler_cmd = None
 
             # Open binary with analysis
             self.r2 = r2pipe.open(file_path, flags=["-2"])
@@ -39,6 +86,12 @@ class RadareAnalyzer:
 
         except Exception as e:
             self.logger.error(f"Failed to open binary {file_path}: {e}")
+            if self.r2:
+                try:
+                    self.r2.quit()
+                except Exception:
+                    pass
+                self.r2 = None
             return False
 
     def get_binary_info(self, file_path: str) -> Dict:
@@ -55,26 +108,43 @@ class RadareAnalyzer:
                 "iMj"
             )  # Get main function info as JSON ({"vaddr":8617,"paddr":8617})
 
-            if file_info and "core" in file_info:
-                core_info = file_info["core"]
-                info.update(
-                    {
-                        "file_name": os.path.basename(file_path),
-                        "file_size": core_info.get("size", 0),
-                        "format": core_info.get("format", ""),
-                        "architecture": f"{file_info.get('bin', {}).get('arch', 0)}",
-                        "main_function": str(main_function.get("vaddr"))
-                        if main_function
-                        else None,
-                        "entry_point": str(entry_info[0].get("vaddr"))
-                        if entry_info
-                        else None,
-                    }
-                )
+            if not isinstance(file_info, dict) or not isinstance(
+                file_info.get("core"), dict
+            ):
+                self.logger.error("radare2 returned malformed binary metadata")
+                return {}
+
+            core_info = file_info["core"]
+            bin_info = file_info.get("bin")
+            if not isinstance(bin_info, dict):
+                bin_info = {}
+            entry_records = self._dict_list(entry_info, "entry-point")
+            main_record = main_function if isinstance(main_function, dict) else {}
+            entry_address = (
+                self._integer(entry_records[0].get("vaddr")) if entry_records else None
+            )
+            main_address = self._integer(main_record.get("vaddr"))
+            info.update(
+                {
+                    "file_name": os.path.basename(file_path),
+                    "file_size": self._integer(core_info.get("size"), 0),
+                    "format": str(core_info.get("format") or ""),
+                    "architecture": str(bin_info.get("arch") or ""),
+                    "main_function": (
+                        str(main_address) if main_address is not None else None
+                    ),
+                    "entry_point": (
+                        str(entry_address) if entry_address is not None else None
+                    ),
+                }
+            )
 
             # Calculate file hash
             with open(file_path, "rb") as f:
-                info["file_hash"] = hashlib.sha256(f.read()).hexdigest()
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                info["file_hash"] = digest.hexdigest()
 
             return info
 
@@ -85,18 +155,44 @@ class RadareAnalyzer:
     def get_functions_list(self) -> List[Dict]:
         """Get list of all functions in the binary."""
         try:
-            functions_data = self.r2.cmdj("aflj")  # Get functions list as JSON
+            functions_data = self._dict_list(
+                self.r2.cmdj("aflj"), "function-list"
+            )  # Get functions list as JSON
             if not functions_data:
                 return []
 
             functions = []
+            used_names = set()
             for func in functions_data:
+                offset = self._integer(func.get("offset"))
+                if offset is None or offset < 0:
+                    self.logger.warning(
+                        "Ignoring function with invalid offset: %r", func.get("offset")
+                    )
+                    continue
+                raw_name = func.get("name")
+                if not isinstance(raw_name, str) or not raw_name:
+                    raw_name = f"fcn.{offset:08x}"
+                name = raw_name
+                if name in used_names:
+                    name = f"{raw_name}__at_{offset:08x}"
+                    counter = 2
+                    while name in used_names:
+                        name = f"{raw_name}__at_{offset:08x}_{counter}"
+                        counter += 1
+                    self.logger.warning(
+                        "Disambiguated duplicate function name %r as %r",
+                        raw_name,
+                        name,
+                    )
+                used_names.add(name)
                 function_info = {
-                    "name": func.get("name", f"fcn_{func.get('offset', ''):08x}"),
-                    "address": hex(func.get("offset", 0)),
-                    "offset": func.get("offset", 0),
-                    "size": func.get("size", 0),
-                    "type": func.get("type", "fcn"),
+                    "name": name,
+                    "original_name": raw_name,
+                    "address": hex(offset),
+                    "offset": offset,
+                    "size": max(0, self._integer(func.get("size"), 0)),
+                    "type": str(func.get("type") or "fcn"),
                 }
                 functions.append(function_info)
 
@@ -110,9 +206,9 @@ class RadareAnalyzer:
         """Disassemble a specific function."""
         try:
             # Seek to function and disassemble
-            self.r2.cmd(f"s {function_address}")
+            self.r2.cmd(f"s {self._address(function_address)}")
             disasm = self.r2.cmd("pdc")  # Print disassembly of function
-            return disasm
+            return disasm if isinstance(disasm, str) else ""
 
         except Exception as e:
             self.logger.error(
@@ -124,31 +220,40 @@ class RadareAnalyzer:
         """Get detailed information about a function."""
         try:
             # Seek to function
-            self.r2.cmd(f"s {function_address}")
+            safe_address = self._address(function_address)
+            self.r2.cmd(f"s {safe_address}")
 
             # Get function info
-            func_info = self.r2.cmdj("afij")  # Function info as JSON
-            if func_info and len(func_info) > 0:
+            func_info = self._dict_list(
+                self.r2.cmdj("afij"), "function-details"
+            )  # Function info as JSON
+            if func_info:
                 func = func_info[0]
 
                 # Get disassembly
                 disasm = self.disassemble_function(function_address)
 
                 # Get cross-references
-                xrefs_to = self.r2.cmdj("axtj")  # Cross-references to
-                xrefs_from = self.r2.cmdj("axfj")  # Cross-references from
+                xrefs_to = self._dict_list(
+                    self.r2.cmdj("axtj"), "incoming-xrefs"
+                )  # Cross-references to
+                xrefs_from = self._dict_list(
+                    self.r2.cmdj("axfj"), "outgoing-xrefs"
+                )  # Cross-references from
 
                 return {
                     "name": func.get("name", ""),
-                    "address": hex(func.get("offset", 0)),
-                    "size": func.get("size", 0),
-                    "complexity": func.get("cc", 0),  # Cyclomatic complexity
-                    "basic_blocks": func.get("nbbs", 0),
+                    "address": safe_address,
+                    "size": max(0, self._integer(func.get("size"), 0)),
+                    "complexity": max(
+                        0, self._integer(func.get("cc"), 0)
+                    ),  # Cyclomatic complexity
+                    "basic_blocks": max(0, self._integer(func.get("nbbs"), 0)),
                     "disassembly": disasm,
-                    "xrefs_to": xrefs_to or [],
-                    "xrefs_from": xrefs_from or [],
-                    "calls": func.get("callrefs", []),
-                    "local_vars": func.get("vars", []),
+                    "xrefs_to": xrefs_to,
+                    "xrefs_from": xrefs_from,
+                    "calls": self._dict_list(func.get("callrefs"), "callrefs"),
+                    "local_vars": self._dict_list(func.get("vars"), "variables"),
                 }
 
             return {}
@@ -175,21 +280,32 @@ class RadareAnalyzer:
                         Can also be 'pdc', 'pdd', or 'pdg' to force a specific one.
         """
         try:
-            self.r2.cmd(f"s {function_address}")
+            self.r2.cmd(f"s {self._address(function_address)}")
+
+            def decompiler_text(command: str) -> str:
+                result = self.r2.cmd(command)
+                if isinstance(result, str):
+                    return result
+                self.logger.warning(
+                    "Ignoring malformed %s decompiler output: expected text, got %s",
+                    command,
+                    type(result).__name__,
+                )
+                return ""
 
             if decompiler != "auto":
                 # Record it so active_decompiler reports what was really used.
                 self._decompiler_cmd = decompiler
-                return self.r2.cmd(decompiler) or ""
+                return decompiler_text(decompiler)
 
             # Use cached decompiler if we already found one that works
             if self._decompiler_cmd:
-                return self.r2.cmd(self._decompiler_cmd) or ""
+                return decompiler_text(self._decompiler_cmd)
 
             # Try decompilers in preference order
             for cmd in ["pdg", "pdd", "pdc"]:
                 try:
-                    result = self.r2.cmd(cmd)
+                    result = decompiler_text(cmd)
                     if (
                         result
                         and not result.startswith("Invalid")
@@ -203,7 +319,7 @@ class RadareAnalyzer:
 
             # Final fallback - pdc is always available
             self._decompiler_cmd = "pdc"
-            return self.r2.cmd("pdc") or ""
+            return decompiler_text("pdc")
 
         except Exception as e:
             self.logger.error(
@@ -217,31 +333,50 @@ class RadareAnalyzer:
         Returns dict mapping function name -> list of called function names.
         """
         call_graph = {}
-        try:
-            for func in functions:
-                address = func.get("address", "")
-                name = func.get("name", "")
-                self.r2.cmd(f"s {address}")
-                func_info = self.r2.cmdj("afij")
+        address_to_name = {}
+        for func in functions:
+            if not isinstance(func, dict):
+                continue
+            offset = self._integer(func.get("offset"))
+            name = func.get("name")
+            if offset is not None and isinstance(name, str) and name:
+                address_to_name[offset] = name
+        for func in functions:
+            if not isinstance(func, dict):
+                continue
+            name = func.get("name", "")
+            call_graph[name] = []
+            try:
+                self.r2.cmd(f"s {self._address(func.get('address'))}")
+                func_info = self._dict_list(
+                    self.r2.cmdj("afij"), "call-graph function-details"
+                )
+                if not func_info:
+                    continue
                 calls = []
-                if func_info and len(func_info) > 0:
-                    for ref in func_info[0].get("callrefs", []):
-                        ref_addr = hex(ref.get("addr", 0))
-                        # Find the function name for this address
-                        for f in functions:
-                            if f.get("address") == ref_addr:
-                                calls.append(f["name"])
-                                break
+                for ref in self._dict_list(func_info[0].get("callrefs"), "callrefs"):
+                    target = self._integer(ref.get("addr"))
+                    called_name = address_to_name.get(target)
+                    if called_name and called_name not in calls:
+                        calls.append(called_name)
                 call_graph[name] = calls
-        except Exception as e:
-            self.logger.error(f"Failed to build call graph: {e}")
+            except Exception as e:
+                self.logger.error(f"Failed to read calls for {name}: {e}")
         return call_graph
 
     def get_imports(self) -> List[Dict]:
         """Get imported functions."""
         try:
-            imports = self.r2.cmdj("iij")  # Get imports as JSON
-            return imports or []
+            imports = self._dict_list(self.r2.cmdj("iij"), "imports")
+            normalized = []
+            for item in imports:
+                name = item.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                record = dict(item)
+                record["name"] = name
+                normalized.append(record)
+            return normalized
         except Exception as e:
             self.logger.error(f"Failed to get imports: {e}")
             return []
@@ -249,8 +384,20 @@ class RadareAnalyzer:
     def get_strings(self) -> List[Dict]:
         """Get all strings in the binary."""
         try:
-            strings = self.r2.cmdj("izj")  # Get strings as JSON
-            return strings or []
+            strings = self._dict_list(self.r2.cmdj("izj"), "strings")
+            normalized = []
+            for item in strings:
+                value = item.get("string")
+                address = self._integer(item.get("vaddr", item.get("paddr")))
+                if not isinstance(value, str) or address is None or address < 0:
+                    continue
+                record = dict(item)
+                record["string"] = value
+                record["vaddr"] = address
+                record["length"] = max(0, self._integer(item.get("length"), len(value)))
+                record["section"] = str(item.get("section") or "")
+                normalized.append(record)
+            return normalized
         except Exception as e:
             self.logger.error(f"Failed to get strings: {e}")
             return []
@@ -277,13 +424,13 @@ class RadareAnalyzer:
             if not by_addr:
                 return {}
 
-            flags = self.r2.cmdj("fj") or []
+            flags = self._dict_list(self.r2.cmdj("fj"), "flags")
             flag_map: Dict[str, str] = {}
             for flag in flags:
                 name = flag.get("name", "")
-                if not name.startswith("str."):
+                if not isinstance(name, str) or not name.startswith("str."):
                     continue
-                offset = flag.get("offset")
+                offset = self._integer(flag.get("offset"))
                 value = by_addr.get(offset)
                 if value is None and offset is not None:
                     # Analysis can create str. flags for addresses the binary's
@@ -301,15 +448,30 @@ class RadareAnalyzer:
     def get_data_symbols(self) -> List[Dict]:
         """Get global data symbols (objects, tables, etc.)."""
         try:
-            symbols = self.r2.cmdj("isj")  # Get symbols as JSON
+            symbols = self._dict_list(self.r2.cmdj("isj"), "symbols")
             if not symbols:
                 return []
             # Filter to data-type symbols (exclude functions/imports)
             data_syms = []
             for sym in symbols:
-                sym_type = sym.get("type", "").lower()
+                sym_type = str(sym.get("type") or "").lower()
                 if sym_type in ("obj", "object"):
-                    data_syms.append(sym)
+                    address = self._integer(sym.get("vaddr", sym.get("paddr")))
+                    size = self._integer(sym.get("size"))
+                    name = sym.get("name")
+                    if (
+                        address is None
+                        or address < 0
+                        or size is None
+                        or size < 0
+                        or not isinstance(name, str)
+                    ):
+                        continue
+                    record = dict(sym)
+                    record["name"] = name
+                    record["vaddr"] = address
+                    record["size"] = size
+                    data_syms.append(record)
             return data_syms
         except Exception as e:
             self.logger.error(f"Failed to get data symbols: {e}")
@@ -318,8 +480,19 @@ class RadareAnalyzer:
     def get_sections(self) -> List[Dict]:
         """Get binary sections metadata."""
         try:
-            sections = self.r2.cmdj("iSj")  # Get sections as JSON
-            return sections or []
+            sections = self._dict_list(self.r2.cmdj("iSj"), "sections")
+            normalized = []
+            for item in sections:
+                address = self._integer(item.get("vaddr", item.get("paddr")))
+                size = self._integer(item.get("vsize", item.get("size")))
+                if address is None or size is None or address < 0 or size < 0:
+                    continue
+                record = dict(item)
+                record["name"] = str(item.get("name") or "")
+                record["vaddr"] = address
+                record["vsize"] = size
+                normalized.append(record)
+            return normalized
         except Exception as e:
             self.logger.error(f"Failed to get sections: {e}")
             return []
@@ -327,8 +500,9 @@ class RadareAnalyzer:
     def read_string_at(self, address: int) -> str:
         """Read a NUL-terminated string at an address. Empty string if there is none."""
         try:
-            self.r2.cmd(f"s {address}")
-            return (self.r2.cmd("psz") or "").rstrip("\n")
+            self.r2.cmd(f"s {self._address(address)}")
+            value = self.r2.cmd("psz")
+            return value.rstrip("\n") if isinstance(value, str) else ""
         except Exception as e:
             self.logger.error(f"Failed to read string at {address}: {e}")
             return ""
@@ -336,8 +510,28 @@ class RadareAnalyzer:
     def read_bytes_at(self, address: str, size: int) -> str:
         """Read hex bytes at a given address. Returns hex string."""
         try:
-            self.r2.cmd(f"s {address}")
-            return self.r2.cmd(f"p8 {size}") or ""
+            safe_size = self._integer(size)
+            if safe_size is None or not 0 <= safe_size <= 65536:
+                raise ValueError(f"Invalid byte count: {size!r}")
+            self.r2.cmd(f"s {self._address(address)}")
+            result = self.r2.cmd(f"p8 {safe_size}")
+            if not isinstance(result, str):
+                return ""
+            compact = "".join(result.split())
+            if len(compact) % 2 or any(
+                ch not in "0123456789abcdefABCDEF" for ch in compact
+            ):
+                self.logger.warning("radare2 returned malformed hex bytes")
+                return ""
+            expected_length = safe_size * 2
+            if len(compact) != expected_length:
+                self.logger.warning(
+                    "radare2 returned %d byte(s), expected %d",
+                    len(compact) // 2,
+                    safe_size,
+                )
+                return ""
+            return compact
         except Exception as e:
             self.logger.error(f"Failed to read bytes at {address}: {e}")
             return ""
@@ -345,8 +539,19 @@ class RadareAnalyzer:
     def get_flags_in_range(self, address: int, size: int) -> List[Dict]:
         """Get flags/labels within an address range (useful for table entries)."""
         try:
-            flags = self.r2.cmdj(f"fj @ {address}") or []
-            return [f for f in flags if address <= f.get("offset", 0) < address + size]
+            start = self._integer(address)
+            length = self._integer(size)
+            if start is None or length is None or length < 0:
+                return []
+            flags = self._dict_list(
+                self.r2.cmdj(f"fj @ {self._address(start)}"), "flags-in-range"
+            )
+            return [
+                flag
+                for flag in flags
+                if (offset := self._integer(flag.get("offset"))) is not None
+                and start <= offset < start + length
+            ]
         except Exception as e:
             self.logger.error(f"Failed to get flags: {e}")
             return []
@@ -354,8 +559,16 @@ class RadareAnalyzer:
     def get_exports(self) -> List[Dict]:
         """Get exported symbols (the public API for shared libraries)."""
         try:
-            exports = self.r2.cmdj("iEj")
-            return exports or []
+            exports = self._dict_list(self.r2.cmdj("iEj"), "exports")
+            normalized = []
+            for item in exports:
+                name = item.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                record = dict(item)
+                record["name"] = name
+                normalized.append(record)
+            return normalized
         except Exception as e:
             self.logger.error(f"Failed to get exports: {e}")
             return []
@@ -367,8 +580,9 @@ class RadareAnalyzer:
         or an empty string when unavailable.
         """
         try:
-            self.r2.cmd(f"s {function_address}")
-            sig = self.r2.cmd("afs").strip()
+            self.r2.cmd(f"s {self._address(function_address)}")
+            raw = self.r2.cmd("afs")
+            sig = raw.strip() if isinstance(raw, str) else ""
             # radare2 returns the raw name; discard if it looks bogus
             if sig and "(" in sig and not sig.startswith("?"):
                 return sig
@@ -404,6 +618,8 @@ class RadareAnalyzer:
         try:
             # 'tc' prints all types in C syntax
             raw = self.r2.cmd("tc") or ""
+            if not isinstance(raw, str):
+                return []
             # Split into individual definitions (each starts at column 0)
             defs: List[str] = []
             current: List[str] = []
@@ -445,8 +661,7 @@ class RadareAnalyzer:
     def get_relocations(self) -> List[Dict]:
         """Get relocation entries (dynamic linking fixups)."""
         try:
-            relocs = self.r2.cmdj("irj")
-            return relocs or []
+            return self._dict_list(self.r2.cmdj("irj"), "relocations")
         except Exception as e:
             self.logger.error(f"Failed to get relocations: {e}")
             return []
@@ -456,3 +671,4 @@ class RadareAnalyzer:
         if self.r2:
             self.r2.quit()
             self.r2 = None
+        self._decompiler_cmd = None

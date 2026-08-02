@@ -41,16 +41,18 @@ _PARSE_ERROR_PATTERNS = re.compile(
     r"|expected (?:expression|identifier|declaration|statement|specifier)"
     r"|stray |unterminated |invalid preprocessing"
     r"|unknown type name|missing binary operator"
-    r"|declaration specifiers",
+    r"|declaration specifiers|invalid suffix .*constant|^#error\b",
 )
 
 # "-std=gnu17" matters: under C23 rules an empty parameter list "()" means
 # "(void)", which turns every unprototyped extern we emit for an unknown import
 # into a spurious argument-count error.
 _COMPILER_FLAGS = ("-std=gnu17", "-fsyntax-only", "-w")
+_COMPILER_TIMEOUT_SECONDS = 60
 
 _DIAGNOSTIC_RE = re.compile(
-    r"^(?P<file>[^:]+):(?P<line>\d+):\d+:\s*error:\s*(?P<message>.*)$"
+    r"^(?P<file>.+?):(?P<line>\d+)(?::\d+)?:\s*"
+    r"(?P<kind>fatal error|error):\s*(?P<message>.*)$"
 )
 
 
@@ -127,6 +129,32 @@ def _collect_sources(project_dir: str) -> Tuple[List[str], str]:
     return sources, include_dir if os.path.isdir(include_dir) else project_dir
 
 
+def _diagnostic_path(path: str, project_dir: str) -> str:
+    """Return a stable project-relative path for compiler diagnostics."""
+    path = path.strip().strip('"')
+    if path.startswith("<") and path.endswith(">"):
+        return path
+
+    try:
+        absolute_path = path if os.path.isabs(path) else os.path.join(project_dir, path)
+        relative_path = os.path.relpath(absolute_path, project_dir)
+    except (OSError, ValueError):
+        # On Windows, relpath raises for paths on a different drive. Preserve
+        # the compiler's path rather than losing the diagnostic altogether.
+        relative_path = path
+    return relative_path.replace("\\", "/").replace(os.sep, "/")
+
+
+def _blocking_diagnostic(file: str, project_dir: str, message: str) -> Diagnostic:
+    """Build a parse-blocking diagnostic for failures without source locations."""
+    return Diagnostic(
+        file=_diagnostic_path(file, project_dir),
+        line=0,
+        message=message,
+        blocks_parsing=True,
+    )
+
+
 def validate_project(project_dir: str) -> ValidationReport:
     """Syntax-check every source file in a reconstructed project.
 
@@ -135,6 +163,7 @@ def validate_project(project_dir: str) -> ValidationReport:
             parseability as a gate should surface this rather than silently
             reporting a clean project it never actually checked.
     """
+    project_dir = os.path.abspath(project_dir)
     compiler = find_c_compiler()
     if compiler is None:
         raise CompilerNotFound(
@@ -146,14 +175,65 @@ def validate_project(project_dir: str) -> ValidationReport:
     sources, include_dir = _collect_sources(project_dir)
     diagnostics: List[Diagnostic] = []
 
-    for source in sources:
-        result = subprocess.run(
-            [compiler, *_COMPILER_FLAGS, f"-I{include_dir}", source],
-            capture_output=True,
-            text=True,
-            cwd=project_dir,
+    if not sources:
+        diagnostics.append(
+            _blocking_diagnostic(
+                "<project>", project_dir, "no C source files found to validate"
+            )
         )
-        diagnostics.extend(_parse_diagnostics(result.stderr, project_dir))
+
+    for source in sources:
+        try:
+            result = subprocess.run(
+                [compiler, *_COMPILER_FLAGS, f"-I{include_dir}", source],
+                capture_output=True,
+                text=True,
+                cwd=project_dir,
+                timeout=_COMPILER_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            diagnostics.append(
+                _blocking_diagnostic(
+                    source,
+                    project_dir,
+                    f"compiler timed out after {_COMPILER_TIMEOUT_SECONDS}s",
+                )
+            )
+            continue
+        except OSError as exc:
+            diagnostics.append(
+                _blocking_diagnostic(
+                    source, project_dir, f"compiler could not be run: {exc}"
+                )
+            )
+            continue
+
+        parsed = _parse_diagnostics(result.stderr or "", project_dir)
+        diagnostics.extend(parsed)
+        unparsed_errors = [
+            line.strip()
+            for line in (result.stderr or "").splitlines()
+            if re.search(r"\b(?:fatal\s+)?error\s*:", line, re.IGNORECASE)
+            and _DIAGNOSTIC_RE.match(line.strip()) is None
+        ]
+        if unparsed_errors:
+            diagnostics.append(
+                _blocking_diagnostic(
+                    source,
+                    project_dir,
+                    "compiler emitted an unparsed error diagnostic: "
+                    + unparsed_errors[0],
+                )
+            )
+        elif result.returncode != 0 and not parsed:
+            diagnostics.append(
+                _blocking_diagnostic(
+                    source,
+                    project_dir,
+                    f"compiler exited with status {result.returncode} "
+                    "without a parseable diagnostic",
+                )
+            )
 
     return ValidationReport(
         compiler=os.path.basename(compiler),
@@ -169,16 +249,15 @@ def _parse_diagnostics(stderr: str, project_dir: str) -> List[Diagnostic]:
         match = _DIAGNOSTIC_RE.match(line.strip())
         if not match:
             continue
-        path = os.path.relpath(
-            os.path.join(project_dir, match.group("file")), project_dir
-        )
+        path = _diagnostic_path(match.group("file"), project_dir)
         message = match.group("message")
         found.append(
             Diagnostic(
-                file=path.replace(os.sep, "/"),
+                file=path,
                 line=int(match.group("line")),
                 message=message,
-                blocks_parsing=bool(_PARSE_ERROR_PATTERNS.search(message)),
+                blocks_parsing=match.group("kind") == "fatal error"
+                or bool(_PARSE_ERROR_PATTERNS.search(message)),
             )
         )
     return found

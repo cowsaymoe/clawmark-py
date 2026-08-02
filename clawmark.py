@@ -1,5 +1,6 @@
 import os
 import sys
+import hashlib
 import logging
 import argparse
 from typing import List, Dict, Optional
@@ -24,16 +25,102 @@ class ClawMarkAnalyzer:
     def __init__(
         self, db_path: str = "binary_analysis.db", hf_token: Optional[str] = None
     ):
-        self.db = BinaryDatabase(db_path)
-        self.radare = RadareAnalyzer()
-        self.max_function_size = int(os.getenv("MAX_FUNCTION_SIZE", "10000"))
-        self.min_function_size = int(
-            os.getenv("MIN_FUNCTION_SIZE", str(DEFAULT_MIN_FUNCTION_SIZE))
-        )
+        # Commands such as upload and raw reconstruction do not use SQLite or
+        # an LLM. Construct those dependencies only when a command actually
+        # reaches them, so unrelated configuration cannot make the command fail.
+        self._db_path = db_path
+        self._db: Optional[BinaryDatabase] = None
+        self._hf_token = hf_token
+        self._ai_analyzer: Optional[AIAnalyzer] = None
+        self._radare: Optional[RadareAnalyzer] = None
+        self._max_function_size: Optional[int] = None
+        self._min_function_size: Optional[int] = None
+        self._enable_deep_analysis: Optional[bool] = None
 
-        # Build LLM provider from env config
+        # Setup logging
+        self.setup_logging()
+        self.logger = logging.getLogger(__name__)
+
+        # Initialize colorama for colored output
+        colorama.init()
+
+    @property
+    def db(self) -> BinaryDatabase:
+        """Open the analysis database on first use."""
+        if self._db is None:
+            self._db = BinaryDatabase(self._db_path)
+        return self._db
+
+    @property
+    def radare(self) -> RadareAnalyzer:
+        """Construct the radare2 adapter only for commands that inspect a binary."""
+        if self._radare is None:
+            self._radare = RadareAnalyzer()
+        return self._radare
+
+    @radare.setter
+    def radare(self, value: RadareAnalyzer):
+        """Allow an explicit analyzer to be supplied by callers and tests."""
+        self._radare = value
+
+    @staticmethod
+    def _integer_setting(name: str, default: int) -> int:
+        """Read an integer setting when the command that consumes it starts."""
+        raw = os.getenv(name)
+        if raw is None or not raw.strip():
+            return default
+        try:
+            return int(raw)
+        except ValueError as e:
+            raise ValueError(f"{name} must be an integer, got {raw!r}") from e
+
+    @property
+    def max_function_size(self) -> int:
+        """Largest function sent for analysis, loaded lazily from the environment."""
+        if self._max_function_size is None:
+            self._max_function_size = self._integer_setting("MAX_FUNCTION_SIZE", 10000)
+        return self._max_function_size
+
+    @max_function_size.setter
+    def max_function_size(self, value: int):
+        self._max_function_size = value
+
+    @property
+    def min_function_size(self) -> int:
+        """Smallest reconstructed function, loaded lazily from the environment."""
+        if self._min_function_size is None:
+            self._min_function_size = self._integer_setting(
+                "MIN_FUNCTION_SIZE", DEFAULT_MIN_FUNCTION_SIZE
+            )
+        return self._min_function_size
+
+    @min_function_size.setter
+    def min_function_size(self, value: int):
+        self._min_function_size = value
+
+    @property
+    def enable_deep_analysis(self) -> bool:
+        """Whether analyze mode asks radare2 for its extended analysis passes."""
+        if self._enable_deep_analysis is None:
+            self._enable_deep_analysis = os.getenv(
+                "ENABLE_DEEP_ANALYSIS", "true"
+            ).lower() in ("1", "true", "yes", "on")
+        return self._enable_deep_analysis
+
+    @enable_deep_analysis.setter
+    def enable_deep_analysis(self, value: bool):
+        self._enable_deep_analysis = value
+
+    @property
+    def ai_analyzer(self) -> AIAnalyzer:
+        """Build the configured model provider only for commands that need it."""
+        if self._ai_analyzer is not None:
+            return self._ai_analyzer
+
         provider_name = os.getenv("AI_PROVIDER", "huggingface")
-        api_key = os.getenv("AI_API_KEY") or hf_token or os.getenv("HUGGINGFACE_TOKEN")
+        api_key = (
+            os.getenv("AI_API_KEY") or self._hf_token or os.getenv("HUGGINGFACE_TOKEN")
+        )
         base_url = os.getenv("AI_BASE_URL")
         # Left as None unless explicitly set, so each provider can apply its own
         # default. Forcing one number on all of them meant a local model or CLI
@@ -55,16 +142,12 @@ class ClawMarkAnalyzer:
             timeout=timeout,
             cli_path=os.getenv("AI_CLI_PATH"),
         )
-        self.ai_analyzer = AIAnalyzer(
-            model_name=os.getenv("AI_MODEL"), provider=provider
-        )
-
-        # Setup logging
-        self.setup_logging()
-        self.logger = logging.getLogger(__name__)
-
-        # Initialize colorama for colored output
-        colorama.init()
+        model_name = os.getenv("AI_MODEL")
+        if model_name:
+            self._ai_analyzer = AIAnalyzer(model_name=model_name, provider=provider)
+        else:
+            self._ai_analyzer = AIAnalyzer(provider=provider)
+        return self._ai_analyzer
 
     def setup_logging(self):
         """Setup logging configuration."""
@@ -78,12 +161,26 @@ class ClawMarkAnalyzer:
             ],
         )
 
+    @staticmethod
+    def _file_sha256(file_path: str) -> str:
+        """Hash a binary without loading the whole file into memory."""
+        digest = hashlib.sha256()
+        with open(file_path, "rb") as binary:
+            for chunk in iter(lambda: binary.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def analyze_binary(self, file_path: str, force_reanalyze: bool = False) -> bool:
         """Analyze a binary file completely."""
+        binary_id = None
+        analyzed_count = 0
+        retained_count = 0
+        size_skipped_count = 0
+        resume_existing = False
         try:
             file_path = os.path.abspath(file_path)
 
-            if not os.path.exists(file_path):
+            if not os.path.isfile(file_path):
                 self.logger.error(f"File not found: {file_path}")
                 return False
 
@@ -92,14 +189,28 @@ class ClawMarkAnalyzer:
             # Check if binary already analyzed
             existing_binary = self.db.get_binary_by_path(file_path)
             if existing_binary and not force_reanalyze:
-                if existing_binary["analysis_status"] == "completed":
+                unchanged = existing_binary.get("file_hash") == self._file_sha256(
+                    file_path
+                )
+                if existing_binary["analysis_status"] == "completed" and unchanged:
                     print(
                         f"{Fore.YELLOW}⚠️  Binary already analyzed. Use --force to reanalyze.{Style.RESET_ALL}"
                     )
                     return True
 
+                if not unchanged:
+                    self.logger.info(
+                        "Binary contents changed at %s; starting a fresh analysis",
+                        file_path,
+                    )
+                else:
+                    # Resume an incomplete run in place. BinaryDatabase.add_binary
+                    # deliberately replaces prior function rows, so calling it
+                    # here would discard and repeat successful, expensive work.
+                    resume_existing = True
+
             # Open binary with radare2
-            if not self.radare.open_binary(file_path):
+            if not self.radare.open_binary(file_path, deep=self.enable_deep_analysis):
                 self.logger.error("Failed to open binary with radare2")
                 return False
 
@@ -110,10 +221,6 @@ class ClawMarkAnalyzer:
             if not binary_info:
                 self.logger.error("Failed to extract binary information")
                 return False
-
-            # Add or update binary in database
-            binary_id = self.db.add_binary(file_path, binary_info)
-            self.db.update_analysis_status(binary_id, "analyzing")
 
             print(f"{Fore.GREEN}✅ Binary metadata extracted{Style.RESET_ALL}")
             print(f"   📁 File: {binary_info.get('file_name', 'Unknown')}")
@@ -128,10 +235,34 @@ class ClawMarkAnalyzer:
 
             if not functions:
                 self.logger.warning("No functions found in binary")
-                self.db.update_analysis_status(binary_id, "completed")
-                return True
+                if resume_existing:
+                    binary_id = existing_binary["id"]
+                    retained_count = len(self.db.get_functions_by_binary(binary_id))
+                else:
+                    binary_id = self.db.add_binary(file_path, binary_info)
+                self.db.update_analysis_status(
+                    binary_id, "partial" if retained_count else "failed"
+                )
+                return False
 
             print(f"{Fore.GREEN}✅ Found {len(functions)} functions{Style.RESET_ALL}")
+
+            # Parse settings before any operation which replaces old database
+            # rows. A bad environment value must fail visibly without erasing a
+            # previous analysis.
+            function_size_limit = self.max_function_size
+
+            analyzed_addresses = set()
+            if resume_existing:
+                binary_id = existing_binary["id"]
+                analyzed_addresses = {
+                    row.get("address")
+                    for row in self.db.get_functions_by_binary(binary_id)
+                    if row.get("address")
+                }
+            else:
+                binary_id = self.db.add_binary(file_path, binary_info)
+            self.db.update_analysis_status(binary_id, "analyzing")
 
             # Get the main function using list of functions and binary info
             entry_point_addr = (
@@ -164,8 +295,21 @@ class ClawMarkAnalyzer:
                 f"{Fore.BLUE}🤖 Starting AI analysis of functions...{Style.RESET_ALL}"
             )
 
-            analyzed_count = 0
             for func in tqdm(functions, desc="Analyzing functions", unit="func"):
+                if func.get("address") in analyzed_addresses:
+                    retained_count += 1
+                    continue
+
+                if func.get("size", 0) > function_size_limit:
+                    size_skipped_count += 1
+                    self.logger.info(
+                        "Skipping %s: size %s exceeds MAX_FUNCTION_SIZE (%s)",
+                        func.get("name", "unknown"),
+                        func.get("size", 0),
+                        function_size_limit,
+                    )
+                    continue
+
                 try:
                     success = self._analyze_single_function(binary_id, func)
                     if success:
@@ -176,24 +320,54 @@ class ClawMarkAnalyzer:
                     )
                     continue
 
-            # Update analysis status
-            self.db.update_analysis_status(binary_id, "completed")
+            covered_count = retained_count + analyzed_count
+            if covered_count == len(functions):
+                status = "completed"
+            elif covered_count or size_skipped_count:
+                status = "partial"
+            else:
+                status = "failed"
+            self.db.update_analysis_status(binary_id, status)
 
-            print(f"{Fore.GREEN}🎉 Analysis completed!{Style.RESET_ALL}")
+            if status == "completed":
+                print(f"{Fore.GREEN}🎉 Analysis completed!{Style.RESET_ALL}")
+            elif status == "partial":
+                print(
+                    f"{Fore.YELLOW}⚠️  Analysis incomplete; coverage gaps remain."
+                    f"{Style.RESET_ALL}"
+                )
+            else:
+                print(f"{Fore.RED}❌ Analysis failed.{Style.RESET_ALL}")
             print(
-                f"   ✅ Successfully analyzed {analyzed_count}/{len(functions)} functions"
+                f"   Successfully analyzed {covered_count}/{len(functions)} functions"
             )
+            if retained_count:
+                print(f"   Reused {retained_count} result(s) from the prior run")
+            if size_skipped_count:
+                print(
+                    f"   Skipped {size_skipped_count} function(s) larger than "
+                    f"MAX_FUNCTION_SIZE={function_size_limit}"
+                )
+            failed_count = len(functions) - covered_count - size_skipped_count
+            if failed_count:
+                print(f"   Failed to analyze {failed_count} function(s)")
 
             # Display summary
             self._display_analysis_summary(binary_id)
 
-            return True
+            return status == "completed"
 
         except Exception as e:
             self.logger.error(f"Analysis failed: {e}")
+            if binary_id is not None:
+                covered_count = retained_count + analyzed_count
+                self.db.update_analysis_status(
+                    binary_id, "partial" if covered_count else "failed"
+                )
             return False
         finally:
-            self.radare.close()
+            if self._radare is not None:
+                self._radare.close()
 
     def _analyze_single_function(self, binary_id: int, func_info: Dict) -> bool:
         """Analyze a single function."""
@@ -211,8 +385,12 @@ class ClawMarkAnalyzer:
             if not func_details:
                 return False
 
-            # Merge basic info with detailed info
+            # Detailed r2 output carries the raw symbol again. Keep the
+            # canonical, collision-free identity chosen by get_functions_list;
+            # otherwise duplicate raw names overwrite their unique database key.
             func_data = {**func_info, **func_details}
+            func_data["name"] = func_info["name"]
+            func_data["address"] = func_info["address"]
 
             # Perform AI analysis
             ai_result = self.ai_analyzer.analyze_function(func_data)
@@ -229,12 +407,14 @@ class ClawMarkAnalyzer:
                 "confidence": ai_result.get("confidence", 0.0),
             }
 
-            # Save to database
-            function_id = self.db.add_function(binary_id, final_func_data)
-
-            # Save individual vulnerabilities
-            for vuln in ai_result.get("vulnerabilities", []):
-                self.db.add_vulnerability(function_id, vuln)
+            # A persisted function row is the resume marker for this address.
+            # Store it and every child finding in one transaction so a failed
+            # vulnerability insert cannot make an incomplete result look done.
+            self.db.add_function_analysis(
+                binary_id,
+                final_func_data,
+                ai_result.get("vulnerabilities", []),
+            )
 
             return True
 
@@ -321,7 +501,8 @@ class ClawMarkAnalyzer:
             binary_name = os.path.splitext(os.path.basename(file_path))[0]
             output_dir = f"{binary_name}_reconstructed"
 
-        reconstructor = Reconstructor(self.radare, self.ai_analyzer)
+        ai_analyzer = None if no_rename and no_rewrite else self.ai_analyzer
+        reconstructor = Reconstructor(self.radare, ai_analyzer)
         return reconstructor.run(
             file_path=file_path,
             output_dir=output_dir,
@@ -451,6 +632,7 @@ class ClawMarkAnalyzer:
     def export_report(self, binary_path: str, output_file: str = None):
         """Export analysis results to a JSON report."""
         try:
+            binary_path = os.path.abspath(binary_path)
             binary_data = self.db.get_binary_by_path(binary_path)
             if not binary_data:
                 print(
@@ -521,30 +703,27 @@ class ClawMarkAnalyzer:
         """Get the main function from the list of functions."""
         return self._find_function_by_offset(main_offset, functions)
 
-    def list_analyzed_binaries(self):
-        """List all analyzed binaries in the database."""
-        try:
-            results = self.db.list_binaries()
+    def list_analyzed_binaries(self) -> bool:
+        """List analyzed binaries, propagating database failures to the CLI."""
+        results = self.db.list_binaries()
 
-            if not results:
-                print(f"{Fore.YELLOW}📭 No binaries found in database{Style.RESET_ALL}")
-                return
+        if not results:
+            print(f"{Fore.YELLOW}📭 No binaries found in database{Style.RESET_ALL}")
+            return True
 
-            print(f"{Fore.CYAN}📚 ANALYZED BINARIES{Style.RESET_ALL}")
-            print("=" * 80)
+        print(f"{Fore.CYAN}📚 ANALYZED BINARIES{Style.RESET_ALL}")
+        print("=" * 80)
 
-            for row in results:
-                status = row["analysis_status"]
-                status_color = Fore.GREEN if status == "completed" else Fore.YELLOW
-                print(f"{status_color}• {row['file_name']}{Style.RESET_ALL}")
-                print(f"  📁 Path: {row['file_path']}")
-                print(f"  📊 Status: {status}")
-                print(f"  🔧 Functions: {row['func_count']}")
-                print(f"  📅 Analyzed: {row['created_at']}")
-                print()
-
-        except Exception as e:
-            self.logger.error(f"Failed to list binaries: {e}")
+        for row in results:
+            status = row["analysis_status"]
+            status_color = Fore.GREEN if status == "completed" else Fore.YELLOW
+            print(f"{status_color}• {row['file_name']}{Style.RESET_ALL}")
+            print(f"  📁 Path: {row['file_path']}")
+            print(f"  📊 Status: {status}")
+            print(f"  🔧 Functions: {row['func_count']}")
+            print(f"  📅 Analyzed: {row['created_at']}")
+            print()
+        return True
 
 
 def main():
@@ -763,7 +942,8 @@ Examples:
             sys.exit(0 if success else 1)
 
         elif args.command == "list":
-            analyzer.list_analyzed_binaries()
+            success = analyzer.list_analyzed_binaries()
+            sys.exit(0 if success else 1)
 
     except KeyboardInterrupt:
         print(f"\n{Fore.YELLOW}⚠️  Operation cancelled by user{Style.RESET_ALL}")

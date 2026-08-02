@@ -6,16 +6,23 @@ ClawMark's output. Each one corresponds to a bug that made the emitted project
 unparseable or made it lie about the binary, so a failure here means findings
 are being lost or fabricated — not merely that the output looks untidy.
 
-Pure functions only: no radare2, no LLM, no network. Run with
+Local-only: no radare2 subprocess, LLM, network, sample execution, or upload.
+A C compiler is required for the emitted-project parse oracle. Run with
 ``python test_reconstructor.py``.
 """
 
 import json
 import os
 import sys
+import tempfile
 
+import ai_analyzer
+import clawmark
+import database
 import llm_provider
+import radare_analyzer
 import reconstructor
+import validator
 import zeropath_client
 from reconstructor import (
     C_KEYWORDS,
@@ -115,9 +122,9 @@ def test_underscore_prefixed_symbols_are_cleaned():
     )
 
 
-def test_frame_bookkeeping_is_removed():
-    """Ghidra's return-address stores read as pointer writes to a taint engine."""
-    print("\nStack bookkeeping removal")
+def test_decompiler_cleanup_preserves_ambiguous_operations():
+    """Text patterns must not delete real memory writes or mutate literals."""
+    print("\nSemantics-preserving decompiler cleanup")
     code = "\n".join(
         [
             "    *(*0x20 - 0x20) = 0x21cf;",
@@ -128,11 +135,20 @@ def test_frame_bookkeeping_is_removed():
         ]
     )
     cleaned = clean_decompiler_output(code)
-    check("0x21cf" not in cleaned, "frame-base return-address store is dropped")
-    check("0x2202" not in cleaned, "register-relative return-address store is dropped")
+    check("0x21cf" in cleaned, "an ambiguous frame-relative store is preserved")
+    check("0x2202" in cleaned, "an ambiguous register-relative store is preserved")
     check("puVar7 = puVar7" not in cleaned, "self-assignment is dropped")
     check("real_store[i] = 5;" in cleaned, "a genuine store is preserved")
     check("setvbuf(stdout, 0, 2, 0);" in cleaned, "a genuine call is preserved")
+
+    literals = clean_decompiler_output(
+        'double ratio = 1.5; const char *s = "sym.imp.printf completed.0 str.X";'
+    )
+    check("1.5" in literals, "a decimal literal is not rewritten as an identifier")
+    check(
+        '"sym.imp.printf completed.0 str.X"' in literals,
+        "identifiers inside string literals are left byte-for-byte intact",
+    )
 
 
 def test_string_references_are_never_fabricated():
@@ -163,6 +179,22 @@ def test_string_escaping():
     check(escape_c_string("a\\b") == "a\\\\b", "backslashes are escaped")
     check(escape_c_string("line\n") == "line\\n", "newlines are escaped")
     check(escape_c_string("\x01") == "\\x01", "non-printables are hex-escaped")
+    check(
+        escape_c_string("\x01A") == '\\x01""A',
+        "a hex escape cannot consume an adjacent hexadecimal character",
+        f"got {escape_c_string(chr(1) + 'A')!r}",
+    )
+
+    generated = "\n".join(
+        ProjectWriter._generate_string_constants(
+            [{"string": "\x01A", "vaddr": 0x1000, "section": ".rodata"}]
+        )
+    )
+    check(
+        '\\x01""A' in generated,
+        "emitted string constants use the canonical C escaper",
+        generated,
+    )
 
 
 def test_signature_recovery():
@@ -290,6 +322,65 @@ def test_generated_markers_are_absent():
             )
 
 
+def test_single_file_project_is_self_consistent():
+    """Single-file mode must point build tools at the files it actually writes."""
+    print("\nSingle-file project layout")
+    with tempfile.TemporaryDirectory(prefix="clawmark-single-") as output_dir:
+        writer = ProjectWriter(
+            output_dir,
+            {"file_name": "1-sample", "architecture": "x86"},
+        )
+        decompiled = {
+            "sym.main": {
+                "code": "int main(void)\n{\n    return 0;\n}",
+                "renamed_code": "int main(void)\n{\n    return 0;\n}",
+                "address": "0x1000",
+                "size": 16,
+            }
+        }
+        rename_map = RenameMap()
+        rename_map.add_function_rename("sym.main", "main")
+        rename_map.resolve_conflicts()
+        writer.write_project(
+            {"main.c": ["sym.main"]},
+            decompiled,
+            rename_map,
+            imports=[],
+            single_file=True,
+        )
+
+        makefile = open(os.path.join(output_dir, "Makefile"), encoding="utf-8").read()
+        cmake = open(
+            os.path.join(output_dir, "CMakeLists.txt"), encoding="utf-8"
+        ).read()
+        header = open(
+            os.path.join(output_dir, "reconstructed.h"), encoding="utf-8"
+        ).read()
+        check(
+            "reconstructed.c" in makefile and "src/reconstructed.c" not in makefile,
+            "Makefile references the root single-file source",
+        )
+        check(
+            "reconstructed.c" in cmake and "src/reconstructed.c" not in cmake,
+            "CMake references the root single-file source",
+        )
+        check(
+            '#include "types.h"' not in header,
+            "the combined header does not include a nonexistent types.h",
+        )
+        check(
+            "CLAWMARK_BINARY_1_SAMPLE_FUNCTIONS_H" in header,
+            "a digit-leading binary name yields a legal header guard",
+        )
+
+        report = validator.validate_project(output_dir)
+        check(
+            report.is_parseable,
+            "the complete single-file project parses",
+            "; ".join(d.message for d in report.parse_errors),
+        )
+
+
 def test_every_function_gets_an_identifier():
     """Functions the AI declines to rename still need a legal C name."""
     print("\nRename backfill")
@@ -370,6 +461,51 @@ def test_recovered_types_dedupe_by_name():
         f"got {reconstructor.type_definition_key('typedef unsigned int handle_t;')!r}",
     )
 
+    reserved = reconstructor.dedupe_type_definitions(
+        [
+            "typedef unsigned int occupied;",
+            "enum flags { occupied = 1 };",
+            "struct occupied { int value; };",
+        ],
+        reserved_identifiers={"occupied"},
+    )
+    check(
+        reserved == ["struct occupied { int value; };"],
+        "reserved ordinary names reject typedefs and enum members but not struct tags",
+        f"got {reserved}",
+    )
+    macros = reconstructor.filter_macro_definitions(
+        [
+            "#define parse_record 1",
+            "#define record_t 2",
+            "#define SAFE_LIMIT 3",
+        ],
+        {"parse_record", "record_t"},
+    )
+    check(
+        macros == ["#define SAFE_LIMIT 3"],
+        "macros cannot reuse function or type identifiers",
+        f"got {macros}",
+    )
+
+
+def test_variable_rename_sets_reach_a_fixed_point():
+    """A rejected target can make another otherwise-valid rename collide."""
+    print("\nVariable rename fixed point")
+    code = "int f(void) { int a = 0; int b = 1; return a + b; }"
+    chained = reconstructor.filter_variable_renames(code, {"a": "b", "b": "int"})
+    check(
+        chained == {},
+        "a -> b is rejected once rejected b -> int leaves b live",
+        f"got {chained}",
+    )
+    swapped = reconstructor.filter_variable_renames(code, {"a": "b", "b": "a"})
+    check(
+        swapped == {"a": "b", "b": "a"},
+        "a simultaneous variable-name swap remains valid",
+        f"got {swapped}",
+    )
+
 
 def test_hoisted_definitions_are_not_left_inline():
     """A rewritten function returns its constants and structs *and* keeps them.
@@ -445,6 +581,8 @@ def test_model_output_is_filtered_before_reaching_c():
             "const char *gear[255];",  # a declaration, not a type definition
             "enum color { RED };",
             "/* comment */\ntypedef int handle_t;",
+            "struct injected { int v; }; int hidden_global;",
+            "struct node object;",
             "",
         ]
     )
@@ -453,15 +591,255 @@ def test_model_output_is_filtered_before_reaching_c():
         "a variable declaration is rejected from the types header",
         f"got {kept}",
     )
+    check(
+        not any("hidden_global" in k or "object" in k for k in kept),
+        "a type response cannot append an object declaration",
+        f"got {kept}",
+    )
     check(len(kept) == 3, "genuine type definitions survive", f"got {len(kept)}")
 
     defines = AIAnalyzer._keep_defines(
-        ["#define MAX 10", "MAX = 10", "#define A 1\n#define B 2", "#define OK 1"]
+        [
+            "#define MAX 10",
+            "MAX = 10",
+            "#define A 1\n#define B 2",
+            "#define OK 1",
+            "#define strcpy safe_copy",
+            "#define CALL(x) (x)",
+            "#define HIDE 1 /* comment out following code",
+        ]
     )
     check(
         defines == ["#define MAX 10", "#define OK 1"],
         "only well-formed single #define lines survive",
         f"got {defines}",
+    )
+
+
+def test_adversarial_model_output_is_rejected():
+    """Model JSON is untrusted even when structured output was requested."""
+    print("\nAdversarial model-output boundaries")
+
+    class StaticProvider:
+        def __init__(self, response):
+            self.response = response
+            self.last_kwargs = {}
+
+        def chat(self, **kwargs):
+            self.last_kwargs = kwargs
+            return self.response
+
+    provider = StaticProvider(
+        json.dumps(
+            {
+                "purpose": "copies a record",
+                "vulnerabilities": [
+                    {
+                        "type": "buffer_overflow",
+                        "severity": 8,
+                        "description": "unbounded copy",
+                        "confidence": 0.9,
+                    }
+                ],
+                "ai_analysis": "The destination has a fixed size.",
+            }
+        )
+    )
+    analyzer = ai_analyzer.AIAnalyzer(model_name="test", provider=provider)
+    analyzer._verified = True
+    result = analyzer._analyze_function_consolidated("copy_record", "strcpy(a, b)")
+    check(
+        result is not None and result["vulnerabilities"][0]["severity"] == "HIGH",
+        "legacy numeric severities are normalized before persistence",
+        f"got {result}",
+    )
+
+    provider.response = json.dumps(
+        {
+            "renames": [
+                {"old_name": "fcn.1000", "new_name": "parse_record"},
+                {"old_name": "printf", "new_name": "hijack_import"},
+                {"old_name": "fcn.2000", "new_name": "while"},
+                {"old_name": "fcn.3000", "new_name": "not-valid"},
+            ]
+        }
+    )
+    renames = analyzer.rename_functions_batch(
+        [
+            {"name": "fcn.1000", "code": "int f(void) { return 0; }"},
+            {"name": "fcn.2000", "code": "int g(void) { return 0; }"},
+        ]
+    )
+    check(
+        renames == {"fcn.1000": "parse_record"},
+        "function rename keys and values are allowlisted",
+        f"got {renames}",
+    )
+    rename_schema = provider.last_kwargs["response_format"]["json_schema"]
+    strict_schema = llm_provider.CodexProvider.to_strict_schema(rename_schema)
+    check(
+        strict_schema["properties"]["renames"]["type"] == "array"
+        and strict_schema["properties"]["renames"]["items"]["additionalProperties"]
+        is False,
+        "rename output has a strict-schema-compatible array shape",
+    )
+
+    provider.response = json.dumps(
+        {
+            "renames": [
+                {"old_name": "fcn.1000", "new_name": "first_choice"},
+                {"old_name": "fcn.1000", "new_name": "ordered_override"},
+                {"old_name": "fcn.2000", "new_name": "shared_name"},
+                {"old_name": "fcn.3000", "new_name": "shared_name"},
+            ]
+        }
+    )
+    ambiguous = analyzer.rename_functions_batch(
+        [
+            {"name": "fcn.1000", "code": "int f(void) { return 0; }"},
+            {"name": "fcn.2000", "code": "int g(void) { return 0; }"},
+            {"name": "fcn.3000", "code": "int h(void) { return 0; }"},
+        ]
+    )
+    check(
+        ambiguous == {"fcn.2000": "shared_name"},
+        "duplicate old keys and colliding new names cannot silently override",
+        f"got {ambiguous}",
+    )
+
+    provider.response = json.dumps(
+        {
+            "renames": [
+                {"old_name": "fcn.1000", "new_name": "not-valid"},
+                {"old_name": "fcn.1000", "new_name": "valid_second_choice"},
+                {"old_name": "fcn.2000", "new_name": "independent_choice"},
+            ]
+        }
+    )
+    invalid_first = analyzer.rename_functions_batch(
+        [
+            {"name": "fcn.1000", "code": "int f(void) { return 0; }"},
+            {"name": "fcn.2000", "code": "int g(void) { return 0; }"},
+        ]
+    )
+    check(
+        invalid_first == {"fcn.2000": "independent_choice"},
+        "an invalid first duplicate still makes that old name ambiguous",
+        f"got {invalid_first}",
+    )
+
+    provider.response = json.dumps(
+        {
+            "renames": [
+                {"old_name": "var_8h", "new_name": "record_count"},
+                {"old_name": "local_10h", "new_name": "return"},
+                {"old_name": "malloc", "new_name": "allocator"},
+            ]
+        }
+    )
+    variable_renames = analyzer.rename_variables(
+        "int f(void) { int var_8h; int local_10h; return var_8h; }", "f"
+    )
+    check(
+        variable_renames == {"var_8h": "record_count"},
+        "variable renames cannot target imports, absent names, or keywords",
+        f"got {variable_renames}",
+    )
+
+    original = "int expected(void)\n{\n    return 0;\n}"
+    provider.response = json.dumps(
+        {
+            "code": "int other(void) { return 0; }",
+            "signature": "int other(void)",
+            "defines": [],
+            "structs": [],
+        }
+    )
+    check(
+        analyzer.rewrite_function(original, "expected") is None,
+        "a rewrite cannot replace the requested function with another one",
+    )
+
+    provider.response = json.dumps(
+        {
+            "code": (
+                "int expected(void) { int hidden(void) { return 1; } return hidden(); }"
+            ),
+            "signature": "int expected(void)",
+            "defines": [],
+            "structs": [],
+        }
+    )
+    check(
+        analyzer.rewrite_function(original, "expected") is None,
+        "a GNU nested helper still violates the exactly-one-function contract",
+    )
+
+    provider.response = json.dumps(
+        {
+            "code": "int expected(void) { return 0; }\nint injected_global;",
+            "signature": "int expected(void)",
+            "defines": [],
+            "structs": [],
+        }
+    )
+    check(
+        analyzer.rewrite_function(original, "expected") is None,
+        "a rewrite cannot append a global declaration after the function",
+    )
+
+    provider.response = json.dumps(
+        {
+            "code": "// @generated\nint expected(void) { return 0; }",
+            "signature": "int expected(void)",
+            "defines": [],
+            "structs": [],
+        }
+    )
+    check(
+        analyzer.rewrite_function(original, "expected") is None,
+        "a rewrite carrying a scanner-exclusion marker is rejected",
+    )
+
+    provider.response = json.dumps(
+        {
+            "code": "int expected(void) { return 0; }\n/* autogenerated */",
+            "signature": "int expected(void)",
+            "defines": [],
+            "structs": [],
+        }
+    )
+    check(
+        analyzer.rewrite_function(original, "expected") is None,
+        "a trailing scanner-exclusion marker cannot hide after the function",
+    )
+
+    provider.response = json.dumps(
+        {
+            "code": "int expected(void) { return 0; }",
+            "signature": "#define MODEL_PROTOTYPE 1\nint expected(void)",
+            "defines": [],
+            "structs": [],
+        }
+    )
+    check(
+        analyzer.rewrite_function(original, "expected") is None,
+        "a directive-prefixed string is not accepted as a standalone prototype",
+    )
+
+    provider.response = json.dumps(
+        {
+            "code": "/* Returns zero. */\nint expected(void) { return 0; }",
+            "signature": "int expected(void)",
+            "defines": ["#define OK 1"],
+            "structs": [],
+        }
+    )
+    accepted = analyzer.rewrite_function(original, "expected")
+    check(
+        accepted is not None and accepted["signature"] == "int expected(void)",
+        "one correctly named definition and prototype is accepted",
+        f"got {accepted}",
     )
 
 
@@ -741,6 +1119,8 @@ def test_parse_errors_are_distinguished_from_type_errors():
         "expected identifier or '(' before '[' token",
         "expected expression before '^' token",
         "unknown type name 'ushort'",
+        "#error reconstructed source is unusable",
+        'invalid suffix "xZZ" on integer constant',
     ]
     tolerable = [
         "too few arguments to function 'f'; expected 4, have 2",
@@ -761,6 +1141,1070 @@ def test_parse_errors_are_distinguished_from_type_errors():
         )
 
 
+def test_validation_fails_closed():
+    """Compiler failures and empty projects must never look parseable."""
+    print("\nValidation failure handling")
+    fatal = validator._parse_diagnostics(
+        "src/main.c:1:10: fatal error: missing.h: No such file or directory",
+        "/tmp/project",
+    )
+    check(
+        len(fatal) == 1 and fatal[0].blocks_parsing,
+        "fatal compiler diagnostics are parse-blocking",
+    )
+
+    original_find = validator.find_c_compiler
+    original_run = validator.subprocess.run
+
+    class FailedCompiler:
+        returncode = 2
+        stdout = ""
+        stderr = "compiler crashed without a source diagnostic"
+
+    class TypeErrorCompiler:
+        returncode = 1
+        stdout = ""
+        stderr = "main.c:1:1: error: conflicting types for 'main'"
+
+    class MixedCompiler:
+        returncode = 1
+        stdout = ""
+        stderr = (
+            "main.c:1:1: error: conflicting types for 'main'\n"
+            "cc1: fatal error: internal parser failure"
+        )
+
+    class LexicalFailureCompiler:
+        returncode = 1
+        stdout = ""
+        stderr = (
+            "main.c:1:1: error: #error reconstructed source is unusable\n"
+            'main.c:2:1: error: invalid suffix "xZZ" on integer constant'
+        )
+
+    validator.find_c_compiler = lambda: "/fake/cc"
+    try:
+        with tempfile.TemporaryDirectory(prefix="clawmark-empty-") as project_dir:
+            empty = validator.validate_project(project_dir)
+            check(
+                not empty.is_parseable and empty.files_checked == 0,
+                "a project with no C sources is not reported parseable",
+            )
+
+            source = os.path.join(project_dir, "main.c")
+            with open(source, "w", encoding="utf-8") as f:
+                f.write("int main(void) { return 0; }\n")
+            validator.subprocess.run = lambda *args, **kwargs: FailedCompiler()
+            crashed = validator.validate_project(project_dir)
+            check(
+                not crashed.is_parseable
+                and "status 2" in crashed.parse_errors[0].message,
+                "an unparsed nonzero compiler exit fails closed",
+            )
+
+            seen_timeout = {}
+
+            def timeout_compiler(*args, **kwargs):
+                seen_timeout["value"] = kwargs.get("timeout")
+                raise validator.subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+            validator.subprocess.run = timeout_compiler
+            timed_out = validator.validate_project(project_dir)
+            check(
+                not timed_out.is_parseable
+                and "timed out" in timed_out.parse_errors[0].message,
+                "a compiler timeout becomes a blocking diagnostic",
+            )
+            check(
+                seen_timeout["value"] == validator._COMPILER_TIMEOUT_SECONDS,
+                "compiler validation always carries a bounded timeout",
+            )
+
+            def unavailable_compiler(*args, **kwargs):
+                raise OSError("cannot spawn")
+
+            validator.subprocess.run = unavailable_compiler
+            unavailable = validator.validate_project(project_dir)
+            check(
+                not unavailable.is_parseable
+                and "could not be run" in unavailable.parse_errors[0].message,
+                "a compiler launch failure cannot report a clean project",
+            )
+
+            validator.subprocess.run = lambda *args, **kwargs: TypeErrorCompiler()
+            typed = validator.validate_project(project_dir)
+            check(
+                typed.is_parseable
+                and len(typed.type_errors) == 1
+                and not typed.parse_errors,
+                "a nonzero exit with a parsed type-only diagnostic remains usable",
+            )
+
+            validator.subprocess.run = lambda *args, **kwargs: LexicalFailureCompiler()
+            lexical = validator.validate_project(project_dir)
+            check(
+                not lexical.is_parseable and len(lexical.parse_errors) == 2,
+                "#error and invalid integer tokens block validation end to end",
+                f"got {lexical.diagnostics}",
+            )
+
+            validator.subprocess.run = lambda *args, **kwargs: MixedCompiler()
+            mixed = validator.validate_project(project_dir)
+            check(
+                not mixed.is_parseable
+                and "unparsed error diagnostic" in mixed.parse_errors[0].message,
+                "a parsed type error cannot hide a second unparsed fatal error",
+            )
+
+            windows_path = validator._parse_diagnostics(
+                r"C:\work\src\main.c:7: fatal error: missing.h: not found",
+                project_dir,
+            )
+            check(
+                len(windows_path) == 1
+                and windows_path[0]
+                .file.replace("\\", "/")
+                .endswith("C:/work/src/main.c"),
+                "Windows-drive diagnostics are retained across host platforms",
+                f"got {windows_path}",
+            )
+    finally:
+        validator.find_c_compiler = original_find
+        validator.subprocess.run = original_run
+
+
+def test_radare_json_is_normalized_at_the_boundary():
+    """Malformed r2 JSON must not corrupt names, offsets, or list consumers."""
+    print("\nRadare2 boundary normalization")
+
+    class FakeR2:
+        def __init__(self):
+            self.values = {}
+            self.commands = []
+            self.command_values = {}
+
+        def cmdj(self, command):
+            return self.values.get(command)
+
+        def cmd(self, command):
+            self.commands.append(command)
+            return self.command_values.get(command, "")
+
+    fake = FakeR2()
+    analyzer = radare_analyzer.RadareAnalyzer()
+    analyzer.r2 = fake
+    fake.values["aflj"] = [
+        {"name": "main", "offset": "0x1000", "size": "24"},
+        {"name": "duplicate", "offset": 0x2000, "size": 12},
+        {"name": "duplicate", "offset": 0x3000, "size": 13},
+        {"name": "bad", "offset": "not-an-address"},
+        "not-an-object",
+    ]
+    functions = analyzer.get_functions_list()
+    check(len(functions) == 3, "malformed function entries are skipped individually")
+    check(
+        len({item["name"] for item in functions}) == 3
+        and functions[2]["original_name"] == "duplicate",
+        "duplicate symbols receive stable unique keys without losing provenance",
+        f"got {functions}",
+    )
+    check(
+        functions[0]["address"] == "0x1000" and functions[0]["size"] == 24,
+        "integer-like r2 fields are normalized once",
+        f"got {functions[0]}",
+    )
+
+    fake.values["iij"] = {"name": "printf"}
+    check(analyzer.get_imports() == [], "a non-list import result fails closed")
+    fake.values["izj"] = [
+        {"string": "hello", "vaddr": "0x4000", "length": "5"},
+        {"string": 7, "vaddr": 0x5000},
+        {"string": "bad address", "vaddr": "nope"},
+    ]
+    strings = analyzer.get_strings()
+    check(
+        strings == [{"string": "hello", "vaddr": 0x4000, "length": 5, "section": ""}],
+        "malformed string records cannot leak into C generation",
+        f"got {strings}",
+    )
+    analyzer.disassemble_function("0x1000; !echo injected")
+    check(
+        fake.commands == [],
+        "an invalid seek expression is rejected before reaching r2",
+        f"backend received {fake.commands}",
+    )
+    fake.commands.clear()
+    fake.command_values["p8 2"] = "aa"
+    check(
+        analyzer.read_bytes_at("0x1000", 2) == "",
+        "a truncated byte read is never represented as a complete data object",
+    )
+    fake.command_values["p8 2"] = "aabb"
+    check(
+        analyzer.read_bytes_at("0x1000", 2) == "aabb",
+        "an exact-length byte read is accepted",
+    )
+
+    fake.command_values["pdg"] = {"code": "not text"}
+    fake.command_values["pdd"] = "int recovered(void) { return 0; }"
+    check(
+        analyzer.decompile_function("0x1000") == "int recovered(void) { return 0; }"
+        and analyzer.active_decompiler == "pdd",
+        "auto decompilation skips a non-string backend response",
+    )
+    fake.command_values["pdc"] = ["not", "text"]
+    check(
+        analyzer.decompile_function("0x1000", decompiler="pdc") == "",
+        "forced decompilation fails closed on a non-string response",
+    )
+
+    reconstruction = reconstructor.Reconstructor(analyzer, None)
+    check(
+        reconstruction._extract_data_objects(
+            [{"name": "obj.table", "vaddr": 0x5000, "size": 4}],
+            [{"name": ".data", "vaddr": 0x5000, "vsize": 0x100}],
+        )
+        == [],
+        "a failed data-byte read does not fabricate a zero-filled object",
+    )
+
+
+def test_grouping_and_rename_conflicts_are_deterministic():
+    print("\nDeterministic grouping and symbol allocation")
+    decompiled = {
+        "a-b": {"address": "0x10"},
+        "a_one": {"address": "0x11"},
+        "a_two": {"address": "0x12"},
+        "a_b": {"address": "0x20"},
+        "b_one": {"address": "0x21"},
+        "b_two": {"address": "0x22"},
+    }
+    call_graph = {
+        "a-b": ["a_one"],
+        "a_one": ["a_two"],
+        "a_b": ["b_one"],
+        "b_one": ["b_two"],
+    }
+    rename_map = RenameMap()
+    writer = ProjectWriter("unused", {"file_name": "sample"})
+    first = writer.compute_groups(decompiled, call_graph, rename_map)
+    second = writer.compute_groups(decompiled, call_graph, rename_map)
+    check(first == second, "source grouping is stable across repeated runs")
+    check(
+        len(first) == 2
+        and len(set(first)) == 2
+        and set().union(*map(set, first.values())) == set(decompiled),
+        "sanitized filename collisions do not overwrite a component",
+        f"got {first}",
+    )
+
+    rename_map.set_imports(["sym.imp.printf"])
+    rename_map.add_function_rename("fcn.1000", "printf")
+    rename_map.resolve_conflicts()
+    check(
+        rename_map.function_renames["fcn.1000"] != "printf",
+        "an internal function cannot take an imported symbol's name",
+        f"got {rename_map.function_renames}",
+    )
+
+    simultaneous = RenameMap()
+    simultaneous.add_function_rename("foo", "bar")
+    simultaneous.add_function_rename("bar", "baz")
+    simultaneous.resolve_conflicts()
+    check(
+        simultaneous.apply_function_renames("foo(); bar();") == "bar(); baz();",
+        "function renames are simultaneous rather than cascading",
+    )
+    simultaneous.add_variable_renames("f", {"var_1": "var_2", "var_2": "var_1"})
+    check(
+        simultaneous.apply_variable_renames("var_1 = var_2;", "f") == "var_2 = var_1;",
+        "variable swaps are simultaneous rather than destructive",
+    )
+
+    identities = RenameMap()
+    identities.reserve_function_names(["sym.foo", "sym.foo__at_00002000"])
+    first_code = reconstructor.canonicalize_function_definition(
+        "/* { in a comment } */\nint foo(void) { return 1; }",
+        identities.default_function_name("sym.foo"),
+    )
+    second_code = reconstructor.canonicalize_function_definition(
+        "int foo(void) { return 2; }",
+        identities.default_function_name("sym.foo__at_00002000"),
+    )
+    identities.add_function_rename("sym.foo", "first_handler", renamed_by_ai=True)
+    identities.add_function_rename(
+        "sym.foo__at_00002000", "second_handler", renamed_by_ai=True
+    )
+    identities.resolve_conflicts()
+    emitted = [
+        identities.apply_function_renames(first_code),
+        identities.apply_function_renames(second_code),
+    ]
+    check(
+        "first_handler(void)" in emitted[0] and "second_handler(void)" in emitted[1],
+        "duplicate raw symbols retain two address-backed definitions",
+        f"got {emitted}",
+    )
+
+    attributed = reconstructor.canonicalize_function_definition(
+        "int raw_handler(void) __attribute__((noinline))\n{\n    return 0;\n}",
+        "func_00003000",
+    )
+    check(
+        "func_00003000(void) __attribute__((noinline))" in attributed
+        and "raw_handler(void)" not in attributed,
+        "canonicalization finds a function name before a trailing GNU attribute",
+        f"got {attributed!r}",
+    )
+    function_pointer_return = reconstructor.canonicalize_function_definition(
+        "int (*raw_factory(void))(int)\n{\n    return 0;\n}",
+        "func_00004000",
+    )
+    check(
+        "(*func_00004000(void))(int)" in function_pointer_return
+        and "raw_factory(void)" not in function_pointer_return,
+        "canonicalization handles a function returning a function pointer",
+        f"got {function_pointer_return!r}",
+    )
+
+    alias_functions = [
+        {
+            "name": "duplicate",
+            "original_name": "sym.duplicate",
+            "address": "0x1000",
+        },
+        {
+            "name": "duplicate__at_00002000",
+            "original_name": "sym.duplicate",
+            "address": "0x2000",
+        },
+        {"name": "caller_one", "original_name": "caller_one", "address": "0x3000"},
+        {
+            "name": "caller_both",
+            "original_name": "caller_both",
+            "address": "0x4000",
+        },
+    ]
+    alias_decompiled = {
+        "duplicate": {"code": "int duplicate(void) { return 1; }"},
+        "duplicate__at_00002000": {"code": "int duplicate(void) { return 2; }"},
+        "caller_one": {"code": "int caller_one(void) { return duplicate(); }"},
+        "caller_both": {"code": "int caller_both(void) { return duplicate(); }"},
+    }
+    aliases = RenameMap()
+    aliases.reserve_function_names(alias_decompiled, alias_functions)
+    first_default = aliases.default_function_name("duplicate")
+    second_default = aliases.default_function_name("duplicate__at_00002000")
+    check(
+        first_default.endswith("__at_00001000")
+        and second_default.endswith("__at_00002000")
+        and first_default != second_default,
+        "duplicate original aliases receive address-backed default identities",
+        f"got {first_default!r}, {second_default!r}",
+    )
+    reconstructor.Reconstructor._resolve_ambiguous_call_sites(
+        alias_decompiled,
+        {
+            "caller_one": ["duplicate__at_00002000"],
+            "caller_both": ["duplicate", "duplicate__at_00002000"],
+        },
+        alias_functions,
+        aliases,
+    )
+    reconstructor.Reconstructor._backfill_renames(alias_decompiled, aliases)
+    one_target = aliases.apply_function_renames(alias_decompiled["caller_one"]["code"])
+    both_targets = aliases.apply_function_renames(
+        alias_decompiled["caller_both"]["code"]
+    )
+    check(
+        f"{second_default}()" in one_target,
+        "a caller with one graph target resolves to that exact duplicate",
+        f"got {one_target!r}",
+    )
+    check(
+        "duplicate()" in both_targets
+        and f"{first_default}()" not in both_targets
+        and f"{second_default}()" not in both_targets,
+        "a caller reaching both duplicate aliases stays unresolved, never first-wins",
+        f"got {both_targets!r}",
+    )
+
+    priority = RenameMap()
+    priority.reserve_function_names(["fcn.1000", "sym.main"])
+    priority.add_function_rename("fcn.1000", "main", renamed_by_ai=True)
+    priority.add_function_rename("sym.main", priority.default_function_name("sym.main"))
+    priority.resolve_conflicts()
+    check(
+        priority.function_renames["sym.main"] == "main"
+        and priority.function_renames["fcn.1000"] != "main",
+        "an AI suggestion cannot steal a meaningful recovered name",
+        f"got {priority.function_renames}",
+    )
+
+    strings = [{"string": "password", "vaddr": 1}]
+    objects = [{"name": "str_password", "size": 4}]
+    allocated = ProjectWriter.allocate_global_identifiers(strings, objects)
+    check(
+        len(allocated) == 2 and strings[0]["c_name"] != objects[0]["c_name"],
+        "strings and data objects share one collision-free namespace",
+        f"got {strings}, {objects}",
+    )
+
+    global_names = RenameMap()
+    global_names.set_imports(["sym.imp.printf"])
+    global_names.reserve_function_names(["worker"])
+    colliding_objects = [
+        {"name": "printf", "original_name": "sym.printf", "size": 4},
+        {"name": "worker", "original_name": "sym.worker", "size": 4},
+    ]
+    object_aliases = ProjectWriter.allocate_global_identifiers(
+        [], colliding_objects, reserved=global_names.reserved_identifiers
+    )
+    global_names.add_global_renames(object_aliases)
+    rewritten_objects = global_names.apply_global_renames(
+        'printf("message"); return printf[0] + worker[0];'
+    )
+    check(
+        colliding_objects[0]["c_name"] != "printf"
+        and colliding_objects[1]["c_name"] != "worker"
+        and f"{colliding_objects[0]['c_name']}[0]" in rewritten_objects
+        and f"{colliding_objects[1]['c_name']}[0]" in rewritten_objects
+        and 'printf("message")' in rewritten_objects,
+        "global collisions rewrite object references without stealing an import call",
+        f"got {rewritten_objects!r}, objects={colliding_objects}",
+    )
+
+
+def test_function_analysis_persistence_is_atomic():
+    """A resume marker must never outlive a failed child-vulnerability insert."""
+    print("\nAtomic function analysis persistence")
+    with tempfile.TemporaryDirectory(prefix="clawmark-db-") as root:
+        store = database.BinaryDatabase(os.path.join(root, "analysis.db"))
+        try:
+            binary_id = store.add_binary(
+                os.path.join(root, "sample.bin"),
+                {
+                    "file_name": "sample.bin",
+                    "file_size": 1,
+                    "file_hash": "hash",
+                    "architecture": "x86",
+                    "format": "elf",
+                },
+            )
+            function = {
+                "name": "parse_record",
+                "address": "0x1000",
+                "size": 16,
+                "disassembly": "ret",
+                "purpose": "test",
+                "ai_analysis": "test",
+                "confidence": 1.0,
+            }
+            valid_vulnerability = {
+                "type": "buffer_overflow",
+                "severity": "HIGH",
+                "description": "unbounded copy",
+                "recommendation": "bound the copy",
+                "confidence": 0.9,
+            }
+            try:
+                store.add_function_analysis(
+                    binary_id,
+                    function,
+                    [valid_vulnerability, {"type": None, "severity": "LOW"}],
+                )
+                check(False, "an invalid child finding aborts the analysis transaction")
+            except Exception:
+                check(True, "an invalid child finding aborts the analysis transaction")
+
+            function_count = len(store.get_functions_by_binary(binary_id))
+            vulnerability_count = store._conn.execute(
+                "SELECT COUNT(*) FROM vulnerabilities"
+            ).fetchone()[0]
+            check(
+                function_count == 0 and vulnerability_count == 0,
+                "a failed child insert rolls back both function and prior child rows",
+                f"functions={function_count}, vulnerabilities={vulnerability_count}",
+            )
+
+            function_id = store.add_function_analysis(
+                binary_id, function, [valid_vulnerability]
+            )
+            stored_functions = store.get_functions_by_binary(binary_id)
+            stored_findings = store._conn.execute(
+                "SELECT function_id, vulnerability_type FROM vulnerabilities"
+            ).fetchall()
+            check(
+                len(stored_functions) == 1
+                and json.loads(stored_functions[0]["security_vulnerabilities"])
+                == [valid_vulnerability]
+                and stored_findings == [(function_id, "buffer_overflow")],
+                "one atomic call commits a matching function row and child findings",
+                f"functions={stored_functions}, findings={stored_findings}",
+            )
+        finally:
+            store.close()
+
+
+def test_destructive_and_upload_boundaries_fail_closed():
+    print("\nDestructive and upload boundaries")
+    with tempfile.TemporaryDirectory(prefix="clawmark-boundary-") as root:
+        binary = os.path.join(root, "input.bin")
+        with open(binary, "wb") as f:
+            f.write(b"not executed")
+
+        def expect_packaging_error(project_dir, description):
+            try:
+                zeropath_client.package_project(project_dir, "sample")
+                check(False, description)
+            except zeropath_client.PackagingError:
+                check(True, description)
+
+        captured_git = {}
+
+        class SuccessfulGit:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        original_git_run = zeropath_client.subprocess.run
+        poisoned_git_environment = {
+            key: os.environ.get(key)
+            for key in (
+                *zeropath_client._GIT_ENVIRONMENT_KEYS_TO_CLEAR,
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
+            )
+        }
+        try:
+            for key in poisoned_git_environment:
+                os.environ[key] = "attacker-controlled"
+
+            def capture_git(argv, **kwargs):
+                captured_git["argv"] = argv
+                captured_git["env"] = kwargs["env"]
+                return SuccessfulGit()
+
+            zeropath_client.subprocess.run = capture_git
+            zeropath_client._run_git(["status"], cwd=root)
+        finally:
+            zeropath_client.subprocess.run = original_git_run
+            for key, prior in poisoned_git_environment.items():
+                if prior is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prior
+
+        isolated_env = captured_git["env"]
+        check(
+            all(
+                key not in isolated_env
+                for key in zeropath_client._GIT_ENVIRONMENT_KEYS_TO_CLEAR
+            )
+            and "GIT_CONFIG_KEY_0" not in isolated_env
+            and "GIT_CONFIG_VALUE_0" not in isolated_env,
+            "Git packaging strips ambient repository and config redirection",
+        )
+        check(
+            isolated_env.get("GIT_CONFIG_NOSYSTEM") == "1"
+            and isolated_env.get("GIT_CONFIG_GLOBAL") == os.devnull
+            and isolated_env.get("GIT_CONFIG_SYSTEM") == os.devnull
+            and f"core.hooksPath={os.devnull}" in captured_git["argv"],
+            "Git packaging disables global/system config and repository hooks",
+        )
+
+        check(
+            reconstructor._unsafe_force_output_reason(binary, root) is not None,
+            "--force cannot delete a directory containing the input binary",
+        )
+        check(
+            reconstructor._unsafe_force_output_reason(binary, os.getcwd()) is not None,
+            "--force cannot delete the working tree",
+        )
+        check(
+            reconstructor._unsafe_force_output_reason(
+                binary, os.path.join(root, "safe-output")
+            )
+            is None,
+            "a dedicated sibling output directory remains allowed",
+        )
+
+        linked_output = os.path.join(root, "linked-output")
+        os.mkdir(linked_output)
+        input_link = os.path.join(linked_output, "input-link")
+        os.symlink(binary, input_link)
+        check(
+            reconstructor._unsafe_force_output_reason(input_link, linked_output)
+            is not None,
+            "--force checks the lexical input path before deleting a symlink",
+        )
+
+        empty_project = os.path.join(root, "empty-project")
+        os.mkdir(empty_project)
+        try:
+            zeropath_client.package_project(empty_project, "sample")
+            check(False, "an empty reconstruction is never packaged")
+        except zeropath_client.PackagingError:
+            check(True, "an empty reconstruction is never packaged")
+        check(
+            os.listdir(empty_project) == [],
+            "package validation does not mutate an invalid empty project",
+        )
+
+        header_only = os.path.join(root, "header-only")
+        os.mkdir(header_only)
+        with open(os.path.join(header_only, "only.h"), "w", encoding="utf-8") as f:
+            f.write("int declaration_only(void);\n")
+        try:
+            zeropath_client.package_project(header_only, "sample")
+            check(False, "a header-only tree is not treated as a scan target")
+        except zeropath_client.PackagingError:
+            check(True, "a header-only tree is not treated as a scan target")
+
+        marked_project = os.path.join(root, "marked-project")
+        os.mkdir(marked_project)
+        with open(os.path.join(marked_project, "main.c"), "w", encoding="utf-8") as f:
+            f.write("/* @generated */\nint main(void) { return 0; }\n")
+        try:
+            zeropath_client.package_project(marked_project, "sample")
+            check(False, "scanner-excluded source markers block packaging")
+        except zeropath_client.PackagingError:
+            check(True, "scanner-excluded source markers block packaging")
+
+        linked_project = os.path.join(root, "linked-project")
+        os.mkdir(linked_project)
+        external_source = os.path.join(root, "external.c")
+        with open(external_source, "w", encoding="utf-8") as f:
+            f.write("int main(void) { return 0; }\n")
+        os.symlink(external_source, os.path.join(linked_project, "main.c"))
+        try:
+            zeropath_client.package_project(linked_project, "sample")
+            check(False, "a source symlink cannot substitute uncommitted content")
+        except zeropath_client.PackagingError:
+            check(True, "a source symlink cannot substitute uncommitted content")
+
+        root_target = os.path.join(root, "root-target")
+        os.mkdir(root_target)
+        with open(os.path.join(root_target, "main.c"), "w", encoding="utf-8") as f:
+            f.write("int main(void) { return 0; }\n")
+        root_link = os.path.join(root, "root-link")
+        os.symlink(root_target, root_link)
+        expect_packaging_error(
+            root_link, "the project root itself cannot be a symbolic link"
+        )
+        check(
+            not os.path.exists(os.path.join(root_target, "README.md")),
+            "root-symlink rejection happens before metadata is written",
+        )
+
+        for metadata_name in ("README.md", ".gitignore"):
+            metadata_project = os.path.join(
+                root, f"linked-{metadata_name.replace('.', '')}"
+            )
+            os.mkdir(metadata_project)
+            with open(
+                os.path.join(metadata_project, "main.c"), "w", encoding="utf-8"
+            ) as f:
+                f.write("int main(void) { return 0; }\n")
+            external_metadata = os.path.join(
+                root, f"external-{metadata_name.replace('.', '')}.txt"
+            )
+            with open(external_metadata, "w", encoding="utf-8") as f:
+                f.write("sentinel")
+            os.symlink(external_metadata, os.path.join(metadata_project, metadata_name))
+            expect_packaging_error(
+                metadata_project,
+                f"a preexisting {metadata_name} symlink is rejected",
+            )
+            with open(external_metadata, encoding="utf-8") as f:
+                check(
+                    f.read() == "sentinel",
+                    f"rejecting {metadata_name} cannot overwrite its symlink target",
+                )
+
+        existing_repository = os.path.join(root, "existing-repository")
+        os.mkdir(existing_repository)
+        os.mkdir(os.path.join(existing_repository, ".git"))
+        with open(
+            os.path.join(existing_repository, "main.c"), "w", encoding="utf-8"
+        ) as f:
+            f.write("int main(void) { return 0; }\n")
+        expect_packaging_error(
+            existing_repository,
+            "a preexisting .git entry is rejected instead of being repurposed",
+        )
+        check(
+            not os.path.exists(os.path.join(existing_repository, "README.md")),
+            "preexisting-repository rejection happens before metadata mutation",
+        )
+
+        nested_excluded = os.path.join(root, "nested-excluded")
+        os.mkdir(nested_excluded)
+        os.mkdir(os.path.join(nested_excluded, "vendor"))
+        with open(
+            os.path.join(nested_excluded, "vendor", "main.c"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write("int main(void) { return 0; }\n")
+        try:
+            zeropath_client.package_project(nested_excluded, "sample")
+            check(False, "source only under an excluded subtree is rejected")
+        except zeropath_client.PackagingError:
+            check(True, "source only under an excluded subtree is rejected")
+
+        hidden_excluded = os.path.join(root, "hidden-excluded")
+        os.mkdir(hidden_excluded)
+        os.mkdir(os.path.join(hidden_excluded, "vendor"))
+        with open(os.path.join(hidden_excluded, "main.c"), "w", encoding="utf-8") as f:
+            f.write("int main(void) { return 0; }\n")
+        for hidden_name in ("hidden.c", "hidden.H"):
+            with open(
+                os.path.join(hidden_excluded, "vendor", hidden_name),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write("int hidden(void);\n")
+        expect_packaging_error(
+            hidden_excluded,
+            "C or header content hidden under an excluded subtree is rejected",
+        )
+
+        whitespace_project = os.path.join(root, "whitespace-project")
+        os.mkdir(whitespace_project)
+        with open(
+            os.path.join(whitespace_project, "main.c"), "w", encoding="utf-8"
+        ) as f:
+            f.write(" \t\r\n\n")
+        expect_packaging_error(
+            whitespace_project,
+            "a whitespace-only .c file is not a scannable reconstruction",
+        )
+
+        excluded_root = os.path.join(root, "build")
+        os.mkdir(excluded_root)
+        with open(os.path.join(excluded_root, "main.c"), "w", encoding="utf-8") as f:
+            f.write("int main(void) { return 0; }\n")
+        try:
+            zeropath_client.package_project(excluded_root, "sample")
+            check(False, "a scanner-excluded root directory is rejected")
+        except zeropath_client.PackagingError:
+            check(True, "a scanner-excluded root directory is rejected")
+        check(
+            not os.path.exists(os.path.join(excluded_root, ".git")),
+            "excluded-root rejection happens before repository mutation",
+        )
+
+        sarif_path = os.path.join(root, "result.sarif")
+        with open(sarif_path, "w", encoding="utf-8") as f:
+            f.write("stale")
+
+        class SuccessfulWithoutOutput:
+            returncode = 0
+            stdout = "success"
+            stderr = ""
+
+        original_require = zeropath_client.require_zeropath_cli
+        original_run = zeropath_client.subprocess.run
+        zeropath_client.require_zeropath_cli = lambda: "/fake/zeropath"
+        zeropath_client.subprocess.run = lambda *args, **kwargs: (
+            SuccessfulWithoutOutput()
+        )
+        try:
+            try:
+                zeropath_client.scan(empty_project, sarif_path)
+                check(False, "a stale SARIF cannot satisfy a new scan")
+            except zeropath_client.ScanFailed:
+                check(True, "a stale SARIF cannot satisfy a new scan")
+            with open(sarif_path, encoding="utf-8") as f:
+                check(
+                    f.read() == "stale",
+                    "a failed scan leaves the caller's prior result untouched",
+                )
+
+            def write_invalid_sarif(argv, **kwargs):
+                with open(argv[3], "w", encoding="utf-8") as output:
+                    output.write("not JSON")
+                return SuccessfulWithoutOutput()
+
+            zeropath_client.subprocess.run = write_invalid_sarif
+            try:
+                zeropath_client.scan(empty_project, sarif_path)
+                check(False, "malformed scan output is rejected before publication")
+            except zeropath_client.ScanFailed:
+                check(True, "malformed scan output is rejected before publication")
+            with open(sarif_path, encoding="utf-8") as f:
+                check(
+                    f.read() == "stale",
+                    "malformed SARIF cannot replace a prior valid result",
+                )
+
+            def write_malformed_run(argv, **kwargs):
+                with open(argv[3], "w", encoding="utf-8") as output:
+                    json.dump(
+                        {
+                            "version": "2.1.0",
+                            "runs": [{"tool": {"driver": {"name": ""}}}],
+                        },
+                        output,
+                    )
+                return SuccessfulWithoutOutput()
+
+            zeropath_client.subprocess.run = write_malformed_run
+            try:
+                zeropath_client.scan(empty_project, sarif_path)
+                check(False, "a malformed SARIF run is rejected before publication")
+            except zeropath_client.ScanFailed:
+                check(True, "a malformed SARIF run is rejected before publication")
+            with open(sarif_path, encoding="utf-8") as f:
+                check(
+                    f.read() == "stale",
+                    "a malformed SARIF run leaves the prior result untouched",
+                )
+
+            expected_sarif = {"version": "2.1.0", "runs": []}
+
+            def write_valid_sarif(argv, **kwargs):
+                with open(argv[3], "w", encoding="utf-8") as output:
+                    json.dump(expected_sarif, output)
+                return SuccessfulWithoutOutput()
+
+            zeropath_client.subprocess.run = write_valid_sarif
+            published = zeropath_client.scan(empty_project, sarif_path)
+            with open(published.sarif_path, encoding="utf-8") as f:
+                check(
+                    json.load(f) == expected_sarif,
+                    "validated SARIF atomically replaces the requested result",
+                )
+        finally:
+            zeropath_client.require_zeropath_cli = original_require
+            zeropath_client.subprocess.run = original_run
+
+
+def test_unused_dependencies_stay_lazy():
+    """Raw reconstruction should not require SQLite or model credentials."""
+    print("\nLazy command dependencies")
+    captured = {}
+
+    class FakeReconstructor:
+        def __init__(self, radare, analyzer):
+            captured["analyzer"] = analyzer
+
+        def run(self, **kwargs):
+            captured["kwargs"] = kwargs
+            return True
+
+    original_setup = clawmark.ClawMarkAnalyzer.setup_logging
+    original_reconstructor = clawmark.Reconstructor
+    clawmark.ClawMarkAnalyzer.setup_logging = lambda self: None
+    clawmark.Reconstructor = FakeReconstructor
+    try:
+        app = clawmark.ClawMarkAnalyzer(db_path="unused.db")
+        check(
+            app._db is None and app._ai_analyzer is None and app._radare is None,
+            "construction itself leaves every command dependency lazy",
+        )
+        result = app.reconstruct_binary("input.bin", no_rename=True, no_rewrite=True)
+        check(result, "raw reconstruction reaches the reconstruction pipeline")
+        check(
+            app._db is None
+            and app._ai_analyzer is None
+            and captured["analyzer"] is None,
+            "raw reconstruction constructs neither the database nor an AI provider",
+        )
+
+        previous_limit = os.environ.get("MAX_FUNCTION_SIZE")
+        os.environ["MAX_FUNCTION_SIZE"] = "not-an-integer"
+        lazy_app = clawmark.ClawMarkAnalyzer(db_path="unused.db")
+        check(
+            lazy_app._radare is None and lazy_app._max_function_size is None,
+            "irrelevant analysis configuration is not parsed by construction",
+        )
+        try:
+            lazy_app.max_function_size
+            check(False, "an invalid size setting is actionable when consumed")
+        except ValueError as e:
+            check(
+                "MAX_FUNCTION_SIZE" in str(e),
+                "an invalid size setting is actionable when consumed",
+            )
+        if previous_limit is None:
+            del os.environ["MAX_FUNCTION_SIZE"]
+        else:
+            os.environ["MAX_FUNCTION_SIZE"] = previous_limit
+
+        captured_function = {}
+        captured_findings = []
+
+        class DetailRadare:
+            def get_function_details(self, address):
+                return {
+                    "name": "duplicate",
+                    "address": "0xwrong",
+                    "size": 12,
+                    "disassembly": "ret",
+                }
+
+        class StaticAI:
+            def analyze_function(self, function_data):
+                return {
+                    "purpose": "test",
+                    "vulnerabilities": [],
+                    "ai_analysis": "",
+                    "confidence": 1.0,
+                }
+
+        class RecordingDB:
+            def add_function_analysis(self, binary_id, function_data, vulnerabilities):
+                captured_function.update(function_data)
+                captured_findings.extend(vulnerabilities)
+                return 1
+
+            def add_function(self, binary_id, function_data):
+                raise AssertionError("analysis must use the atomic persistence API")
+
+            def add_vulnerability(self, function_id, vulnerability):
+                raise AssertionError("analysis must use the atomic persistence API")
+
+        identity_app = clawmark.ClawMarkAnalyzer(db_path="unused.db")
+        identity_app.radare = DetailRadare()
+        identity_app._ai_analyzer = StaticAI()
+        identity_app._db = RecordingDB()
+        check(
+            identity_app._analyze_single_function(
+                1,
+                {
+                    "name": "duplicate__at_00002000",
+                    "address": "0x2000",
+                    "size": 12,
+                },
+            ),
+            "a normalized function can be persisted",
+        )
+        check(
+            captured_function.get("name") == "duplicate__at_00002000"
+            and captured_function.get("address") == "0x2000",
+            "raw detail JSON cannot overwrite canonical identity or address",
+            f"got {captured_function}",
+        )
+        check(
+            captured_findings == [],
+            "single-function analysis supplies findings to the atomic persistence API",
+            f"got {captured_findings}",
+        )
+
+        class EmptyListDB:
+            def list_binaries(self):
+                return []
+
+        list_app = clawmark.ClawMarkAnalyzer(db_path="unused.db")
+        list_app._db = EmptyListDB()
+        check(
+            list_app.list_analyzed_binaries() is True,
+            "listing an empty database is a successful command",
+        )
+
+        class BrokenListDB:
+            def list_binaries(self):
+                raise RuntimeError("database unavailable")
+
+        list_app._db = BrokenListDB()
+        try:
+            list_app.list_analyzed_binaries()
+            check(False, "a list database failure propagates to the CLI boundary")
+        except RuntimeError as error:
+            check(
+                "database unavailable" in str(error),
+                "a list database failure propagates to the CLI boundary",
+            )
+
+        with tempfile.TemporaryDirectory(prefix="clawmark-resume-") as resume_dir:
+            binary_path = os.path.join(resume_dir, "sample.bin")
+            with open(binary_path, "wb") as binary:
+                binary.write(b"static analysis only")
+            digest = clawmark.ClawMarkAnalyzer._file_sha256(binary_path)
+
+            class ResumeRadare:
+                def __init__(self):
+                    self.closed = False
+
+                def open_binary(self, file_path, deep=False):
+                    return True
+
+                def get_binary_info(self, file_path):
+                    return {
+                        "file_name": "sample.bin",
+                        "file_hash": digest,
+                        "file_size": 20,
+                        "architecture": "x86",
+                        "format": "elf",
+                    }
+
+                def get_functions_list(self):
+                    return [
+                        {"name": "first", "address": "0x1", "size": 10},
+                        {"name": "second", "address": "0x2", "size": 10},
+                    ]
+
+                def close(self):
+                    self.closed = True
+
+            class ResumeDB:
+                def __init__(self):
+                    self.statuses = []
+                    self.added_binary = False
+
+                def get_binary_by_path(self, file_path):
+                    return {
+                        "id": 7,
+                        "file_hash": digest,
+                        "analysis_status": "partial",
+                    }
+
+                def get_functions_by_binary(self, binary_id):
+                    return [{"address": "0x1"}]
+
+                def add_binary(self, file_path, binary_info):
+                    self.added_binary = True
+                    return 7
+
+                def update_analysis_status(self, binary_id, status):
+                    self.statuses.append(status)
+
+                def update_main_function(self, binary_id, name):
+                    pass
+
+                def update_entry_point(self, binary_id, name):
+                    pass
+
+            resume_app = clawmark.ClawMarkAnalyzer(db_path="unused.db")
+            resume_db = ResumeDB()
+            resume_radare = ResumeRadare()
+            analyzed = []
+            resume_app._db = resume_db
+            resume_app.radare = resume_radare
+            resume_app.max_function_size = 100
+            resume_app._analyze_single_function = lambda binary_id, func: (
+                analyzed.append(func["address"]) or True
+            )
+            resume_app._display_analysis_summary = lambda binary_id: None
+            check(
+                resume_app.analyze_binary(binary_path),
+                "an unchanged partial analysis can converge to completed",
+            )
+            check(
+                analyzed == ["0x2"]
+                and not resume_db.added_binary
+                and resume_db.statuses[-1] == "completed"
+                and resume_radare.closed,
+                "resume keeps prior rows and analyzes only missing addresses",
+                f"analyzed={analyzed}, statuses={resume_db.statuses}",
+            )
+    finally:
+        clawmark.ClawMarkAnalyzer.setup_logging = original_setup
+        clawmark.Reconstructor = original_reconstructor
+
+
 def test_unresolved_call_targets_are_legal_identifiers():
     """Calls to functions that were never decompiled keep radare2's raw name.
 
@@ -771,7 +2215,19 @@ def test_unresolved_call_targets_are_legal_identifiers():
     print("\nUnresolved call targets")
     cleaned = clean_decompiler_output("    fcn.0001da64(x);")
     check("fcn.0001da64" not in cleaned, "the dotted call target is rewritten")
-    check("fcn_0001da64(x);" in cleaned, "the address is preserved in the name")
+    check(
+        "func_0001da64(x);" in cleaned,
+        "the call uses the same canonical address name as a definition",
+        f"got {cleaned!r}",
+    )
+
+    rename_map = RenameMap()
+    rename_map.add_function_rename("fcn.0001da64", "parse_record")
+    rename_map.resolve_conflicts()
+    check(
+        "parse_record(x);" in rename_map.apply_function_renames(cleaned),
+        "a model rename reaches an already-canonicalized call site",
+    )
 
     # Ghidra returns a register pair as an array type, which C cannot express.
     definition = ProjectWriter._extract_prototype("uchar [16] f(ulong p)\n{\n}", "f")
@@ -784,6 +2240,49 @@ def test_unresolved_call_targets_are_legal_identifiers():
     check("[16]" not in body, "an array return type is fixed on the definition too")
     local = clean_decompiler_output("    uchar auStack_18 [8];")
     check("[8]" in local, "a genuine local array declaration is untouched")
+
+
+def test_list_command_exit_status_is_truthful():
+    """The command-line status must expose database failures to automation."""
+    print("\nList command exit status")
+    original_analyzer = clawmark.ClawMarkAnalyzer
+    original_load_dotenv = clawmark.load_dotenv
+    original_argv = sys.argv
+    try:
+        clawmark.load_dotenv = lambda: None
+        for failure, expected_status, description in (
+            (None, 0, "a successful list command exits zero"),
+            (
+                RuntimeError("database unavailable"),
+                1,
+                "a list database error exits one",
+            ),
+        ):
+
+            class ListAnalyzer:
+                def __init__(self, db_path, hf_token=None):
+                    pass
+
+                def list_analyzed_binaries(self):
+                    if failure is not None:
+                        raise failure
+                    return True
+
+            clawmark.ClawMarkAnalyzer = ListAnalyzer
+            sys.argv = ["clawmark.py", "list", "--db", "unused.db"]
+            try:
+                clawmark.main()
+                check(False, description)
+            except SystemExit as exit_status:
+                check(
+                    exit_status.code == expected_status,
+                    description,
+                    f"got {exit_status.code}",
+                )
+    finally:
+        clawmark.ClawMarkAnalyzer = original_analyzer
+        clawmark.load_dotenv = original_load_dotenv
+        sys.argv = original_argv
 
 
 def test_refusals_are_not_retried():
@@ -873,6 +2372,23 @@ def test_timeout_defaults_are_per_provider():
     for name in llm_provider.CLI_PROVIDERS:
         check(name in llm_provider.SUPPORTED_PROVIDERS, f"{name} is registered")
 
+    previous_retries = os.environ.get("MAX_RETRIES")
+    os.environ["MAX_RETRIES"] = "0"
+    try:
+        try:
+            ai_analyzer.AIAnalyzer(model_name="test", provider=object())
+            check(False, "a zero retry budget is rejected as misconfiguration")
+        except ValueError as e:
+            check(
+                "MAX_RETRIES" in str(e),
+                "a zero retry budget is rejected as misconfiguration",
+            )
+    finally:
+        if previous_retries is None:
+            del os.environ["MAX_RETRIES"]
+        else:
+            os.environ["MAX_RETRIES"] = previous_retries
+
 
 class _StopBeforeSubprocess(Exception):
     """Signals a test captured the argv it wanted without spawning anything."""
@@ -882,24 +2398,34 @@ def main():
     print("ClawMark reconstruction invariants")
     test_identifiers_are_valid_c()
     test_underscore_prefixed_symbols_are_cleaned()
-    test_frame_bookkeeping_is_removed()
+    test_decompiler_cleanup_preserves_ambiguous_operations()
     test_string_references_are_never_fabricated()
     test_string_escaping()
     test_signature_recovery()
     test_prototype_matches_definition()
     test_libc_is_not_redeclared()
     test_generated_markers_are_absent()
+    test_single_file_project_is_self_consistent()
     test_every_function_gets_an_identifier()
     test_recovered_types_dedupe_by_name()
+    test_variable_rename_sets_reach_a_fixed_point()
     test_hoisted_definitions_are_not_left_inline()
     test_model_output_is_filtered_before_reaching_c()
+    test_adversarial_model_output_is_rejected()
     test_model_verification_is_lazy()
     test_cli_providers_disable_tool_use()
     test_cli_providers_run_outside_the_repo()
     test_cli_provider_response_parsing()
     test_codex_schema_is_tightened_for_strict_mode()
     test_parse_errors_are_distinguished_from_type_errors()
+    test_validation_fails_closed()
+    test_radare_json_is_normalized_at_the_boundary()
+    test_grouping_and_rename_conflicts_are_deterministic()
+    test_function_analysis_persistence_is_atomic()
+    test_destructive_and_upload_boundaries_fail_closed()
+    test_unused_dependencies_stay_lazy()
     test_unresolved_call_targets_are_legal_identifiers()
+    test_list_command_exit_status_is_truthful()
     test_refusals_are_not_retried()
     test_missing_cli_is_actionable()
     test_timeout_defaults_are_per_provider()

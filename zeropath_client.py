@@ -13,14 +13,14 @@ it as such is strong — and acting on it would make the scanner silently skip
 the entire project. See `GENERATED_CODE_MARKERS`.
 """
 
-import logging
+import json
 import os
 import shutil
+import stat
 import subprocess
+import tempfile
 from dataclasses import dataclass
-from typing import List, Optional
-
-logger = logging.getLogger(__name__)
+from typing import Dict, List, Optional
 
 ZEROPATH_CLI = "zeropath"
 
@@ -34,6 +34,22 @@ EXCLUDED_DIRECTORY_NAMES = ("vendor", "generated", "node_modules", "dist", "buil
 # global git config, and so the commit is obviously machine-made.
 _COMMIT_NAME = "ClawMark"
 _COMMIT_EMAIL = "clawmark@localhost"
+
+# Git inherits repository redirection and configuration through its environment.
+# Packaging must operate only on the freshly-created repository below, never on
+# a caller's ambient repository or user-configured hooks and filters.
+_GIT_ENVIRONMENT_KEYS_TO_CLEAR = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_EXEC_PATH",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_TEMPLATE_DIR",
+    "GIT_WORK_TREE",
+)
 
 
 class ZeroPathCliNotFound(RuntimeError):
@@ -74,12 +90,179 @@ def require_zeropath_cli() -> str:
 
 
 def check_output_directory_name(output_dir: str):
-    """Warn when the directory name would make ZeroPath skip the whole project."""
+    """Reject a root directory ZeroPath would silently exclude from analysis."""
     name = os.path.basename(os.path.normpath(output_dir)).lower()
     if name in EXCLUDED_DIRECTORY_NAMES:
-        logger.warning(
+        raise PackagingError(
             f"Output directory is named '{name}', which ZeroPath excludes from "
-            f"deep analysis. Rename it or the scan will return no findings."
+            "deep analysis. Choose a different output directory."
+        )
+
+
+def _is_link_like(metadata: os.stat_result) -> bool:
+    """Return whether metadata describes a symlink or Windows reparse point."""
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    file_attributes = getattr(metadata, "st_file_attributes", 0)
+    return stat.S_ISLNK(metadata.st_mode) or bool(file_attributes & reparse_flag)
+
+
+def _path_is_within(project_root: str, path: str) -> bool:
+    """Return whether a resolved path remains under a resolved project root."""
+    try:
+        common_root = os.path.commonpath((project_root, path))
+    except ValueError:
+        return False
+    return os.path.normcase(common_root) == os.path.normcase(project_root)
+
+
+def _validate_project_root(output_dir: str) -> str:
+    """Return the resolved project root after rejecting links and non-directories."""
+    try:
+        metadata = os.lstat(output_dir)
+    except OSError as e:
+        raise PackagingError(
+            f"Could not inspect project directory {output_dir}: {e}"
+        ) from e
+
+    if _is_link_like(metadata):
+        raise PackagingError(
+            f"Project directory {output_dir} is a symbolic link or reparse point; "
+            "refusing it."
+        )
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise PackagingError(f"Project path {output_dir} is not a directory.")
+    return os.path.realpath(output_dir)
+
+
+def _validate_project_file_target(path: str, project_root: str):
+    """Allow a missing or regular in-project file, never a link or special file."""
+    try:
+        metadata = os.lstat(path)
+    except FileNotFoundError:
+        metadata = None
+    except OSError as e:
+        raise PackagingError(f"Could not inspect output file {path}: {e}") from e
+
+    if metadata is not None:
+        if _is_link_like(metadata):
+            raise PackagingError(f"Output file {path} is a symbolic link; refusing it.")
+        if not stat.S_ISREG(metadata.st_mode):
+            raise PackagingError(
+                f"Output path {path} is not a regular file; refusing it."
+            )
+
+    resolved_path = os.path.realpath(path)
+    if not _path_is_within(project_root, resolved_path):
+        raise PackagingError(
+            f"Output file {path} resolves outside the project root; refusing it."
+        )
+
+
+def _reject_preexisting_git_metadata(output_dir: str):
+    """Reject repositories whose hooks, filters, or config are not ours."""
+    git_path = os.path.join(output_dir, ".git")
+    if os.path.lexists(git_path):
+        raise PackagingError(
+            f"Project {output_dir} already contains .git metadata. Remove it before "
+            "packaging so repository hooks and filters cannot execute."
+        )
+
+
+def _validate_source_file(path: str, project_root: str):
+    """Reject source entries that are not contained regular files."""
+    try:
+        metadata = os.lstat(path)
+    except OSError as e:
+        raise PackagingError(f"Could not inspect source file {path}: {e}") from e
+
+    if _is_link_like(metadata):
+        raise PackagingError(f"Source file {path} is a symbolic link; refusing it.")
+    if not stat.S_ISREG(metadata.st_mode):
+        raise PackagingError(f"Source path {path} is not a regular file; refusing it.")
+
+    resolved_path = os.path.realpath(path)
+    if not _path_is_within(project_root, resolved_path):
+        raise PackagingError(
+            f"Source file {path} resolves outside the project root; refusing it."
+        )
+
+
+def _validate_scannable_project(output_dir: str):
+    """Reject projects that ZeroPath would accept but silently analyze as empty."""
+    project_root = os.path.realpath(output_dir)
+    c_source_files = []
+    has_non_whitespace_c_source = False
+
+    def raise_walk_error(error: OSError):
+        raise PackagingError(
+            f"Could not inspect project directory {error.filename or output_dir}: {error}"
+        ) from error
+
+    for root, directory_names, file_names in os.walk(
+        output_dir, onerror=raise_walk_error
+    ):
+        relative_root = os.path.relpath(root, output_dir)
+        root_parts = () if relative_root == "." else relative_root.split(os.sep)
+        inside_excluded_directory = any(
+            part.lower() in EXCLUDED_DIRECTORY_NAMES for part in root_parts
+        )
+
+        for directory_name in directory_names:
+            if directory_name.lower().endswith((".c", ".h")):
+                _validate_source_file(os.path.join(root, directory_name), project_root)
+        # Excluded subtrees must still be traversed so hidden C/H files produce
+        # an explicit failure instead of disappearing from an otherwise-valid scan.
+        directory_names[:] = [name for name in directory_names if name != ".git"]
+        for file_name in file_names:
+            if not file_name.lower().endswith((".c", ".h")):
+                continue
+            path = os.path.join(root, file_name)
+            _validate_source_file(path, project_root)
+            if inside_excluded_directory:
+                relative = os.path.relpath(path, output_dir)
+                raise PackagingError(
+                    f"Source file {relative} is under a directory ZeroPath excludes "
+                    "from deep analysis. Move it before packaging."
+                )
+
+            is_c_source = file_name.lower().endswith(".c")
+            if is_c_source:
+                c_source_files.append(path)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as source:
+                    header = source.read(4096)
+                    if is_c_source and any(
+                        not character.isspace() for character in header
+                    ):
+                        has_non_whitespace_c_source = True
+                    while is_c_source and not has_non_whitespace_c_source:
+                        chunk = source.read(65536)
+                        if not chunk:
+                            break
+                        if any(not character.isspace() for character in chunk):
+                            has_non_whitespace_c_source = True
+            except OSError as e:
+                raise PackagingError(f"Could not read source file {path}: {e}") from e
+            marker = next(
+                (value for value in GENERATED_CODE_MARKERS if value in header.lower()),
+                None,
+            )
+            if marker:
+                relative = os.path.relpath(path, output_dir)
+                raise PackagingError(
+                    f"Source file {relative} contains {marker!r} near its header; "
+                    "ZeroPath would silently exclude it from deep analysis."
+                )
+
+    if not c_source_files:
+        raise PackagingError(
+            f"No scannable .c source files found in {output_dir}. "
+            "Refusing to package an empty reconstruction."
+        )
+    if not has_non_whitespace_c_source:
+        raise PackagingError(
+            f"No non-whitespace C source found in {output_dir}. "
+            "Refusing to package an empty reconstruction."
         )
 
 
@@ -89,6 +272,10 @@ def write_project_readme(output_dir: str, binary_name: str, sha256: str):
     Deliberately avoids the words ZeroPath treats as generated-code markers —
     see GENERATED_CODE_MARKERS. The wording below is load-bearing, not stylistic.
     """
+    project_root = _validate_project_root(output_dir)
+    path = os.path.join(output_dir, "README.md")
+    _validate_project_file_target(path, project_root)
+
     content = f"""# Reconstructed source: {binary_name}
 
 This C source was recovered from the compiled binary `{binary_name}` by ClawMark,
@@ -114,25 +301,69 @@ expect approximate types and occasional artifacts. Functions excluded from
 reconstruction, and the reason for each, are listed under `skipped_functions` in
 `MANIFEST.json` — nothing there was analyzed.
 """
-    path = os.path.join(output_dir, "README.md")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+    except OSError as e:
+        raise PackagingError(f"Could not write project README {path}: {e}") from e
     return path
 
 
 def _write_gitignore(output_dir: str):
+    project_root = _validate_project_root(output_dir)
     path = os.path.join(output_dir, ".gitignore")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("*.o\n*.a\n*.so\n*.sarif\n")
+    _validate_project_file_target(path, project_root)
+    existing = []
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                existing = f.read().splitlines()
+        except (OSError, UnicodeError) as e:
+            raise PackagingError(f"Could not read existing {path}: {e}") from e
+    required = ("*.o", "*.a", "*.so", "*.sarif")
+    lines = existing + [pattern for pattern in required if pattern not in existing]
+    _validate_project_file_target(path, project_root)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError as e:
+        raise PackagingError(f"Could not write {path}: {e}") from e
     return path
+
+
+def _isolated_git_environment() -> Dict[str, str]:
+    """Remove ambient repository/config overrides from a Git subprocess."""
+    environment = dict(os.environ)
+    for key in _GIT_ENVIRONMENT_KEYS_TO_CLEAR:
+        environment.pop(key, None)
+    for key in list(environment):
+        if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            environment.pop(key)
+
+    environment["GIT_ATTR_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_COUNT"] = "0"
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_SYSTEM"] = os.devnull
+    return environment
 
 
 def _run_git(args: List[str], cwd: str) -> subprocess.CompletedProcess:
     result = subprocess.run(
-        ["git", "-c", f"user.name={_COMMIT_NAME}", "-c", f"user.email={_COMMIT_EMAIL}"]
+        [
+            "git",
+            "--no-pager",
+            "-c",
+            f"user.name={_COMMIT_NAME}",
+            "-c",
+            f"user.email={_COMMIT_EMAIL}",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+        ]
         + args,
         cwd=cwd,
         capture_output=True,
+        env=_isolated_git_environment(),
         text=True,
     )
     if result.returncode != 0:
@@ -150,35 +381,37 @@ def package_project(output_dir: str, binary_name: str, sha256: str = "") -> str:
 
     Returns the commit hash.
     """
-    if not os.path.isdir(output_dir):
-        raise PackagingError(f"No such project directory: {output_dir}")
-
+    project_root = _validate_project_root(output_dir)
     check_output_directory_name(output_dir)
+    _reject_preexisting_git_metadata(output_dir)
+    # Validate before writing README/.gitignore: otherwise those bookkeeping
+    # files make an empty directory appear non-empty and it gets uploaded.
+    _validate_scannable_project(output_dir)
+    # Preflight both fixed output names before either write so one unsafe target
+    # cannot leave the other file partially mutated.
+    _validate_project_file_target(os.path.join(output_dir, "README.md"), project_root)
+    _validate_project_file_target(os.path.join(output_dir, ".gitignore"), project_root)
     write_project_readme(output_dir, binary_name, sha256)
     _write_gitignore(output_dir)
 
-    if not os.path.isdir(os.path.join(output_dir, ".git")):
-        _run_git(["init", "--quiet"], cwd=output_dir)
+    # Recheck immediately before initialization in case the directory changed
+    # while source files were being inspected.
+    _reject_preexisting_git_metadata(output_dir)
+    _run_git(["init", "--quiet"], cwd=output_dir)
 
     _run_git(["add", "-A"], cwd=output_dir)
 
     # An empty commit means nothing was staged, which means there is nothing to
     # scan — surface that instead of uploading an empty repository.
-    staged = subprocess.run(
-        ["git", "diff", "--cached", "--name-only"],
-        cwd=output_dir,
-        capture_output=True,
-        text=True,
-    )
+    staged = _run_git(["diff", "--cached", "--name-only"], cwd=output_dir)
     if not staged.stdout.strip():
-        head = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=output_dir, capture_output=True, text=True
-        )
-        if head.returncode == 0:
-            return head.stdout.strip()
-        raise PackagingError(
-            f"Nothing to commit in {output_dir}; the reconstruction produced no files."
-        )
+        try:
+            return _run_git(["rev-parse", "HEAD"], cwd=output_dir).stdout.strip()
+        except PackagingError as e:
+            raise PackagingError(
+                f"Nothing to commit in {output_dir}; the reconstruction produced "
+                "no files."
+            ) from e
 
     _run_git(
         ["commit", "--quiet", "-m", f"reconstructed source for {binary_name}"],
@@ -186,6 +419,51 @@ def package_project(output_dir: str, binary_name: str, sha256: str = "") -> str:
     )
     head = _run_git(["rev-parse", "HEAD"], cwd=output_dir)
     return head.stdout.strip()
+
+
+def _validate_sarif_result(path: str):
+    """Require the minimal SARIF structure before publishing a scan result."""
+    try:
+        metadata = os.lstat(path)
+    except OSError as e:
+        raise ScanFailed(
+            f"'{ZEROPATH_CLI} scan' reported success but wrote no SARIF result."
+        ) from e
+
+    if _is_link_like(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise ScanFailed(
+            f"'{ZEROPATH_CLI} scan' wrote a SARIF path that is not a regular file."
+        )
+    if metadata.st_size == 0:
+        raise ScanFailed(
+            f"'{ZEROPATH_CLI} scan' reported success but wrote no SARIF result."
+        )
+
+    try:
+        with open(path, encoding="utf-8") as sarif_file:
+            sarif = json.load(sarif_file)
+    except (OSError, UnicodeError, json.JSONDecodeError) as e:
+        raise ScanFailed(f"'{ZEROPATH_CLI} scan' wrote invalid SARIF JSON: {e}") from e
+
+    if (
+        not isinstance(sarif, dict)
+        or sarif.get("version") != "2.1.0"
+        or not isinstance(sarif.get("runs"), list)
+    ):
+        raise ScanFailed(
+            f"'{ZEROPATH_CLI} scan' wrote invalid SARIF: expected an object with "
+            "version '2.1.0' and a runs array."
+        )
+
+    for index, run in enumerate(sarif["runs"]):
+        tool = run.get("tool") if isinstance(run, dict) else None
+        driver = tool.get("driver") if isinstance(tool, dict) else None
+        driver_name = driver.get("name") if isinstance(driver, dict) else None
+        if not isinstance(driver_name, str) or not driver_name.strip():
+            raise ScanFailed(
+                f"'{ZEROPATH_CLI} scan' wrote invalid SARIF: run {index} must "
+                "contain a non-empty tool.driver.name."
+            )
 
 
 def scan(output_dir: str, sarif_path: str, timeout: int = 3600) -> ScanResult:
@@ -196,25 +474,38 @@ def scan(output_dir: str, sarif_path: str, timeout: int = 3600) -> ScanResult:
     cli = require_zeropath_cli()
     sarif_path = os.path.abspath(sarif_path)
 
-    result = subprocess.run(
-        [cli, "scan", os.path.abspath(output_dir), sarif_path],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    destination_dir = os.path.dirname(sarif_path)
+    if not os.path.isdir(destination_dir):
+        raise ScanFailed(f"SARIF output directory does not exist: {destination_dir}")
 
-    if result.returncode != 0:
-        raise ScanFailed(
-            f"'{ZEROPATH_CLI} scan' exited {result.returncode}.\n"
-            f"{result.stderr.strip() or result.stdout.strip()}\n"
-            f"If this is an authentication failure, run "
-            f"'{ZEROPATH_CLI} auth <clientId> <clientSecret>' first."
-        )
+    # Ask the CLI to write a fresh temporary result. Checking only whether the
+    # requested path exists accepts a stale SARIF when a buggy CLI exits zero
+    # without touching it.
+    with tempfile.TemporaryDirectory(
+        prefix=".clawmark-scan-", dir=destination_dir
+    ) as temporary_dir:
+        temporary_sarif = os.path.join(temporary_dir, "result.sarif")
+        try:
+            result = subprocess.run(
+                [cli, "scan", os.path.abspath(output_dir), temporary_sarif],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise ScanFailed(
+                f"'{ZEROPATH_CLI} scan' did not finish within {timeout}s."
+            ) from e
 
-    if not os.path.exists(sarif_path):
-        raise ScanFailed(
-            f"'{ZEROPATH_CLI} scan' reported success but wrote no SARIF to "
-            f"{sarif_path}."
-        )
+        if result.returncode != 0:
+            raise ScanFailed(
+                f"'{ZEROPATH_CLI} scan' exited {result.returncode}.\n"
+                f"{result.stderr.strip() or result.stdout.strip()}\n"
+                f"If this is an authentication failure, run "
+                f"'{ZEROPATH_CLI} auth <clientId> <clientSecret>' first."
+            )
+
+        _validate_sarif_result(temporary_sarif)
+        os.replace(temporary_sarif, sarif_path)
 
     return ScanResult(sarif_path=sarif_path, stdout=result.stdout)
