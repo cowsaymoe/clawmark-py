@@ -618,6 +618,10 @@ def type_definition_names(definition: str) -> Set[str]:
     return names
 
 
+def is_preprocessor_directive(definition: str) -> bool:
+    return _masked_c_syntax(definition).lstrip().startswith("#")
+
+
 def dedupe_type_definitions(
     definitions: List[str], reserved_identifiers: Iterable[str] = ()
 ) -> List[str]:
@@ -631,14 +635,12 @@ def dedupe_type_definitions(
     ``enum menu_option`` for another with identical members.
     """
     best: Dict[str, str] = {}
-    order: List[str] = []
     for definition in definitions:
-        if not definition:
+        if not definition or is_preprocessor_directive(definition):
             continue
         key = type_definition_key(definition)
         if key not in best:
             best[key] = definition
-            order.append(key)
         elif len(definition) > len(best[key]):
             best[key] = definition
 
@@ -649,7 +651,19 @@ def dedupe_type_definitions(
     claimed: Set[str] = {
         name for name in reserved_identifiers if name and " " not in name
     }
-    for key in order:
+    emitted = set()
+    for definition in definitions:
+        if not definition:
+            continue
+        if is_preprocessor_directive(definition):
+            # Repeated push/pop and conditional directives carry scope. They
+            # must survive even when the surrounding declarations are deduped.
+            kept.append(definition)
+            continue
+        key = type_definition_key(definition)
+        if key in emitted:
+            continue
+        emitted.add(key)
         definition = best[key]
         introduced = type_definition_names(definition) or {key}
         if introduced & claimed:
@@ -2237,7 +2251,7 @@ class ProjectWriter:
                     )
                     continue
                 lines.append(typedef)
-                if not typedef.endswith(";"):
+                if not typedef.endswith(";") and not is_preprocessor_directive(typedef):
                     lines.append(";")
                 lines.append("")
 

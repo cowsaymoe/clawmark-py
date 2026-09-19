@@ -25,6 +25,45 @@ from clawmark.backends.ghidra_evidence import (
 )
 
 
+def split_type_definitions(text: str) -> List[str]:
+    """Keep top-level declarations, directives, and trailing native annotations."""
+    masked = _masked_c_syntax(text)
+    definitions = []
+    depth, start, index, line_start = 0, 0, 0, 0
+    while index < len(masked):
+        char = masked[index]
+        if char == "#" and depth == 0 and not masked[line_start:index].strip():
+            prefix = text[start:index].strip()
+            if prefix:
+                definitions.append(prefix)
+            end = index
+            while True:
+                newline = masked.find("\n", end)
+                if newline < 0:
+                    end = len(masked)
+                    break
+                end = newline + 1
+                if not masked[index:newline].rstrip("\r").endswith("\\"):
+                    break
+            definitions.append(text[index:end].strip())
+            start = index = line_start = end
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        elif char == ";" and depth == 0:
+            definitions.append(text[start : index + 1].strip())
+            start = index + 1
+        if char == "\n":
+            line_start = index + 1
+        index += 1
+    remainder = text[start:].strip()
+    if remainder:
+        definitions.append(remainder)
+    return definitions
+
+
 class GhidraSession:
     def __init__(self):
         self.resources = ExitStack()
@@ -300,18 +339,8 @@ class GhidraSession:
         DataTypeWriter(manager, output).write(manager, TaskMonitor.DUMMY)
         text = str(output.toString())
         (self.directory / "recovered-types.h").write_text(text, encoding="utf-8")
-        masked = _masked_c_syntax(text)
-        definitions, depth, start = [], 0, 0
-        for index, char in enumerate(masked):
-            if char == "{":
-                depth += 1
-            elif char == "}":
-                depth -= 1
-            elif char == ";" and depth == 0:
-                definitions.append(text[start : index + 1].strip())
-                start = index + 1
         return dedupe_type_definitions(
-            definitions, reserved_identifiers=BUILTIN_TYPE_NAMES
+            split_type_definitions(text), reserved_identifiers=BUILTIN_TYPE_NAMES
         )
 
     def decompile(self, address: str, seconds: int, normalized: bool = False) -> Dict:

@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from clawmark.reconstruction.symbols import ReferenceMatcher
+from clawmark.backends.ghidra_worker import split_type_definitions
 from clawmark.reconstruction.context import dependency_order, pack_context
 from clawmark.validation.quality import compare_function
 from clawmark.reconstruction.store import ReconstructionStore
@@ -481,6 +482,48 @@ class AccuracyTests(unittest.TestCase):
                 [
                     find_clang(),
                     *compiler_flags(info, clang=True),
+                    str(root / "check.c"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_type_directives_preserve_packing_and_trailing_constants(self):
+        import subprocess
+
+        definitions = dedupe_type_definitions(
+            split_type_definitions(
+                "#pragma pack(push, 1)\n"
+                "typedef struct first { char c; unsigned int i; } first;\n"
+                "#pragma pack(pop)\n"
+                "typedef struct normal { char c; unsigned int i; } normal;\n"
+                "#pragma pack(push, 1)\n"
+                "typedef struct second { char c; unsigned int i; } second;\n"
+                "#pragma pack(pop)\n"
+                "#define TRAILING_VALUE 7\n"
+                "/* end of native types */"
+            )
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "decompiler_intrinsics.h").write_text(generate_intrinsics_header())
+            (root / "types.h").write_text(
+                ProjectWriter(str(root), INFO)._generate_types_header([], definitions)
+            )
+            (root / "check.c").write_text(
+                '#include "types.h"\n'
+                '_Static_assert(sizeof(first) == 5, "first packed layout");\n'
+                '_Static_assert(sizeof(second) == 5, "second packed layout");\n'
+                '_Static_assert(sizeof(normal) == 8, "natural layout");\n'
+                '_Static_assert(TRAILING_VALUE == 7, "trailing macro");\n'
+                "struct after { char c; unsigned int i; };\n"
+                '_Static_assert(sizeof(struct after) == 8, "packing restored");\n'
+            )
+            result = subprocess.run(
+                [
+                    find_clang(),
+                    *compiler_flags(INFO, clang=True),
                     str(root / "check.c"),
                 ],
                 capture_output=True,
