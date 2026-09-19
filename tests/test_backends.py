@@ -7,14 +7,121 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from clawmark.backends.base import BinaryBackend, select_backend
 from clawmark.backends.ghidra import GhidraBackend
+from clawmark.backends.ghidra_worker import GhidraSession
 from clawmark.backends.radare2 import RadareAnalyzer
 
 
 class BackendTests(unittest.TestCase):
+    def test_high_addresses_keep_calls_and_metadata_in_one_address_space(self):
+        base = 0x8000000000000000
+        space = object()
+
+        def address(offset):
+            return Mock(
+                getOffset=Mock(return_value=base + offset - (1 << 64)),
+                getAddressSpace=Mock(return_value=space),
+            )
+
+        def function(name, offset):
+            value = Mock()
+            value.getName.return_value = name
+            value.getEntryPoint.return_value = address(offset)
+            value.getSymbol.return_value.getSource.return_value = "USER_DEFINED"
+            value.getBody.return_value.getNumAddresses.return_value = 16
+            value.getBody.return_value.getAddressRanges.return_value = [
+                Mock(
+                    getMinAddress=Mock(return_value=address(offset)),
+                    getMaxAddress=Mock(return_value=address(offset + 15)),
+                )
+            ]
+            value.isThunk.return_value = False
+            value.getCalledFunctions.return_value = []
+            return value
+
+        caller, callee = function("caller", 0x1000), function("callee", 0x2000)
+        caller.getCalledFunctions.return_value = [callee]
+        program = Mock()
+        program.getAddressFactory.return_value.getDefaultAddressSpace.return_value = (
+            space
+        )
+        manager = program.getFunctionManager.return_value
+        manager.getFunctions.return_value = [caller, callee]
+        manager.getExternalFunctions.return_value = []
+        program.getBookmarkManager.return_value.getBookmarks.return_value = []
+        symbols = program.getSymbolTable.return_value
+        symbols.getSymbols.return_value = []
+        symbols.getAllSymbols.return_value = [
+            Mock(
+                getName=Mock(return_value="caller"),
+                getAddress=Mock(return_value=address(0x1000)),
+                isExternalEntryPoint=Mock(return_value=True),
+            )
+        ]
+        symbols.getExternalEntryPointIterator.return_value = [address(0x1000)]
+        block = Mock()
+        block.getStart.return_value = address(0)
+        block.getSize.return_value = 0x10000
+        block.isExecute.return_value = False
+        block.isInitialized.return_value = True
+        program.getMemory.return_value.getBlocks.return_value = [block]
+        program.getMemory.return_value.getBlock.return_value = block
+        data = []
+        for offset, is_string in ((0x3000, True), (0x4000, False)):
+            value = Mock(is_string=is_string)
+            value.getAddress.return_value = address(offset)
+            value.getPrimarySymbol.return_value.getName.return_value = (
+                f"data_{offset:x}"
+            )
+            value.getLength.return_value = 4
+            data.append(value)
+        program.getListing.return_value.getDefinedData.return_value = data
+        program.getLanguage.return_value.getLanguageDescription.return_value.getSize.return_value = 64
+        organization = (
+            program.getDataTypeManager.return_value.getDataOrganization.return_value
+        )
+        organization.getPointerSize.return_value = 8
+        organization.getLongSize.return_value = 8
+        organization.getIntegerSize.return_value = 4
+        program.getImageBase.return_value = address(0)
+        strings = Mock()
+        strings.isString.side_effect = lambda value: value.is_string
+        strings.getStringDataInstance.return_value.getStringValue.return_value = "text"
+        session = GhidraSession()
+        session.program = program
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "ghidra.program.model.data": SimpleNamespace(
+                        StringDataInstance=strings
+                    ),
+                    "ghidra.program.model.symbol": SimpleNamespace(
+                        SourceType=SimpleNamespace(DEFAULT="DEFAULT")
+                    ),
+                    "ghidra.util.task": SimpleNamespace(
+                        TaskMonitor=SimpleNamespace(DUMMY=None)
+                    ),
+                },
+            ),
+            patch.object(session, "recovered_types", return_value=[]),
+            patch("clawmark.backends.ghidra_worker.type_layouts", return_value={}),
+        ):
+            facts = session.metadata()
+        self.assertEqual(facts["call_graph"], {"caller": ["callee"], "callee": []})
+        self.assertEqual(facts["functions"][0]["offset"], base + 0x1000)
+        self.assertEqual(facts["functions"][0]["ranges"][0]["end"], hex(base + 0x1010))
+        self.assertEqual(facts["exports"][0]["vaddr"], base + 0x1000)
+        self.assertEqual(facts["sections"][0]["vaddr"], base)
+        self.assertEqual(facts["strings"][0]["vaddr"], base + 0x3000)
+        self.assertEqual(facts["data_symbols"][0]["vaddr"], base + 0x4000)
+        self.assertEqual(facts["binary_info"]["image_base"], hex(base))
+        self.assertEqual(facts["binary_info"]["entry_point"], hex(base + 0x1000))
+
     def test_adapters_implement_the_same_contract(self):
         self.assertIsInstance(RadareAnalyzer(), BinaryBackend)
         self.assertIsInstance(GhidraBackend(), BinaryBackend)
