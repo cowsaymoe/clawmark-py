@@ -1,14 +1,3 @@
--r requirements-ghidra.txt
-r2pipe>=1.7.4
-huggingface-hub>=0.20.0
-requests>=2.31.0
-colorama>=0.4.6
-tqdm>=4.65.0
-python-dotenv>=1.0.0
-ruff>=0.15.10
-
-# Optional: install for your chosen AI_PROVIDER
-# pip install openai      # for openai, ollama, or openai-compatible providers
-# pip install anthropic   # for anthropic provider
-openai>=1.0.0
-anthropic>=0.30.0
+# Compatibility installer for a development checkout.
+# Application dependencies and optional development tools live in pyproject.toml.
+-e .[dev]

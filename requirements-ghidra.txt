@@ -1,3 +1,0 @@
-# Default backend bindings, paired with Ghidra 12.1.3 PUBLIC and JDK 21+ (see GHIDRA.md).
-pyghidra==3.1.0
-JPype1==1.5.2

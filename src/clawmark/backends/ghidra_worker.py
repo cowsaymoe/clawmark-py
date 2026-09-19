@@ -1,0 +1,427 @@
+"""Headless PyGhidra worker. Only this subprocess imports Java/Ghidra modules."""
+
+from contextlib import ExitStack
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import traceback
+from typing import Dict, List
+
+from clawmark.reconstruction.store import atomic_json
+from clawmark.reconstruction.writer import (
+    BUILTIN_TYPE_NAMES,
+    _masked_c_syntax,
+    dedupe_type_definitions,
+)
+from clawmark.backends.ghidra_evidence import (
+    c_declaration,
+    function_evidence,
+    type_layouts,
+)
+
+
+class GhidraSession:
+    def __init__(self):
+        self.resources = ExitStack()
+        self.program = None
+        self.decompiler = None
+
+    def open(self, request: Dict) -> Dict:
+        import pyghidra
+
+        directory = Path(request["project_dir"]).resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        lock = self.resources.enter_context((directory / "writer.lock").open("a"))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(
+                "This native Ghidra project already has a writer"
+            ) from error
+
+        pyghidra.start(install_dir=Path(request["install_dir"]))
+        project = self.resources.enter_context(
+            pyghidra.open_project(str(directory), "program", create=True)
+        )
+        if project.getProjectData().getFile("/binary") is None:
+            loader = (
+                pyghidra.program_loader()
+                .project(project)
+                .source(request["source"])
+                .name("binary")
+            )
+            with loader.load() as loaded:
+                loaded.save(pyghidra.task_monitor())
+        program = self.resources.enter_context(
+            pyghidra.program_context(project, "/binary")
+        )
+        self.program = program
+        self.directory = directory
+        marker = directory / "analysis-complete.json"
+        if not marker.exists():
+            with pyghidra.transaction(program, "ClawMark analysis configuration"):
+                options = pyghidra.analysis_properties(program)
+                for key, value in request["options"].items():
+                    if not options.contains(key):
+                        raise ValueError(f"Unknown Ghidra analysis option: {key}")
+                    if type(value) is bool:
+                        options.setBoolean(key, value)
+                    elif type(value) is int:
+                        options.setInt(key, value)
+                    else:
+                        options.setString(key, value)
+            started = time.monotonic()
+            seconds = request["analysis_timeout"]
+            log = pyghidra.analyze(program, pyghidra.task_monitor(seconds))
+            # PyGhidra also cancels its monitor on successful completion, so
+            # monitor.isCancelled() alone cannot distinguish a timeout.
+            if time.monotonic() - started >= seconds:
+                raise TimeoutError("Native analysis reached its deadline")
+            program.save("ClawMark static analysis", pyghidra.task_monitor())
+            (directory / "analysis.log").write_text(str(log), encoding="utf-8")
+            atomic_json(
+                marker,
+                {"completed": True, "analysis_seconds": time.monotonic() - started},
+            )
+
+        from ghidra.app.decompiler import DecompInterface, DecompileOptions
+
+        self.decompiler = DecompInterface()
+        options = DecompileOptions()
+        options.grabFromProgram(program)
+        # Preserve the native convention in provenance; custom convention names
+        # such as processEntry are not C type specifiers.
+        options.setConventionPrint(False)
+        self.decompiler.setOptions(options)
+        self.decompiler.toggleCCode(True)
+        self.decompiler.toggleSyntaxTree(True)
+        if not self.decompiler.openProgram(program):
+            raise RuntimeError(str(self.decompiler.getLastMessage()))
+        return self.metadata()
+
+    def metadata(self) -> Dict:
+        from ghidra.program.model.data import StringDataInstance
+        from ghidra.program.model.symbol import SourceType
+        from ghidra.util.task import TaskMonitor
+
+        program = self.program
+        address_space = program.getAddressFactory().getDefaultAddressSpace()
+        manager = program.getFunctionManager()
+        functions, native = [], {}
+        used = set()
+        for function in manager.getFunctions(True):
+            entry = function.getEntryPoint()
+            address = hex(int(entry.getOffset()) & ((1 << 64) - 1))
+            original = str(function.getName())
+            source = str(function.getSymbol().getSource())
+            base = (
+                f"fcn.{int(address, 16):08x}"
+                if function.getSymbol().getSource() == SourceType.DEFAULT
+                else original
+            )
+            name = base if base not in used else f"{base}__at_{int(address, 16):08x}"
+            used.add(name)
+            target = function.getThunkedFunction(True) if function.isThunk() else None
+            bookmarks = [
+                {"category": str(mark.getCategory()), "comment": str(mark.getComment())}
+                for mark in program.getBookmarkManager().getBookmarks(entry)
+            ]
+            record = {
+                "name": name,
+                "original_name": original,
+                "aliases": [
+                    str(symbol.getName())
+                    for symbol in program.getSymbolTable().getSymbols(entry)
+                ],
+                "address": address,
+                "offset": int(address, 16),
+                "size": int(function.getBody().getNumAddresses()),
+                "ranges": [
+                    {
+                        "start": hex(
+                            int(span.getMinAddress().getOffset()) & ((1 << 64) - 1)
+                        ),
+                        "end": hex(
+                            (int(span.getMaxAddress().getOffset()) & ((1 << 64) - 1))
+                            + 1
+                        ),
+                    }
+                    for span in function.getBody().getAddressRanges()
+                ],
+                "is_import": bool(target is not None and target.isExternal()),
+                "is_thunk": bool(function.isThunk()),
+                "thunk_target": {
+                    "name": str(target.getName()),
+                    "address": hex(
+                        int(target.getEntryPoint().getOffset()) & ((1 << 64) - 1)
+                    ),
+                    "external": bool(target.isExternal()),
+                }
+                if target is not None
+                else None,
+                "signature": str(function.getPrototypeString(True, False)),
+                "provenance": {
+                    "symbol_source": source,
+                    "namespace": str(function.getParentNamespace()),
+                    "bookmarks": bookmarks,
+                    "signature_source": str(function.getSignatureSource()),
+                    "calling_convention": str(function.getCallingConventionName()),
+                },
+            }
+            functions.append(record)
+            native[address] = function
+        by_address = {int(item["address"], 16): item["name"] for item in functions}
+        calls = {}
+        for item in functions:
+            calls[item["name"]] = sorted(
+                {
+                    by_address[int(callee.getEntryPoint().getOffset())]
+                    for callee in native[item["address"]].getCalledFunctions(
+                        TaskMonitor.DUMMY
+                    )
+                    if int(callee.getEntryPoint().getOffset()) in by_address
+                }
+            )
+        imports = [
+            {
+                "name": str(function.getName()),
+                "signature": c_declaration(
+                    function.getSignature(), str(function.getName())
+                ),
+                "library": str(function.getParentNamespace()),
+                "signature_source": str(function.getSignatureSource()),
+            }
+            for function in manager.getExternalFunctions()
+        ]
+        exports = [
+            {
+                "name": str(symbol.getName()),
+                "vaddr": int(symbol.getAddress().getOffset()),
+            }
+            for symbol in program.getSymbolTable().getAllSymbols(True)
+            if symbol.isExternalEntryPoint()
+        ]
+        sections = [
+            {
+                "name": str(block.getName()),
+                "vaddr": int(block.getStart().getOffset()),
+                "size": int(block.getSize()),
+                "vsize": int(block.getSize()),
+                "initialized": bool(block.isInitialized()),
+                "read": bool(block.isRead()),
+                "write": bool(block.isWrite()),
+                "execute": bool(block.isExecute()),
+            }
+            for block in program.getMemory().getBlocks()
+            if block.getStart().getAddressSpace() == address_space
+        ]
+        strings, data_symbols = [], []
+        for data in program.getListing().getDefinedData(True):
+            # Ghidra also models ELF/PE file headers in the OTHER space. Their
+            # offsets are file metadata, not program global-memory addresses.
+            if data.getAddress().getAddressSpace() != address_space:
+                continue
+            symbol = data.getPrimarySymbol()
+            name = str(symbol.getName()) if symbol else ""
+            block = program.getMemory().getBlock(data.getAddress())
+            address = int(data.getAddress().getOffset())
+            if StringDataInstance.isString(data):
+                instance = StringDataInstance.getStringDataInstance(data)
+                value = instance.getStringValue()
+                if value is not None:
+                    strings.append(
+                        {
+                            "name": name,
+                            "string": str(value),
+                            "vaddr": address,
+                            "length": int(data.getLength()),
+                            "section": str(block.getName()) if block else "",
+                        }
+                    )
+            elif (
+                name
+                and block is not None
+                and block.isInitialized()
+                and not block.isExecute()
+            ):
+                data_symbols.append(
+                    {
+                        "name": name,
+                        "vaddr": address,
+                        "size": int(data.getLength()),
+                        "type": str(data.getDataType().getName()),
+                    }
+                )
+        language = program.getLanguage()
+        entries = list(program.getSymbolTable().getExternalEntryPointIterator())
+        return {
+            "binary_info": {
+                "architecture": str(language.getProcessor()),
+                "bits": int(language.getLanguageDescription().getSize()),
+                "endianness": "big" if language.isBigEndian() else "little",
+                "format": str(program.getExecutableFormat()),
+                "language_id": str(program.getLanguageID()),
+                "compiler_spec": str(program.getCompilerSpec().getCompilerSpecID()),
+                "abi": {
+                    "pointer_size": int(
+                        program.getDataTypeManager()
+                        .getDataOrganization()
+                        .getPointerSize()
+                    ),
+                    "long_size": int(
+                        program.getDataTypeManager().getDataOrganization().getLongSize()
+                    ),
+                    "int_size": int(
+                        program.getDataTypeManager()
+                        .getDataOrganization()
+                        .getIntegerSize()
+                    ),
+                },
+                "image_base": hex(int(program.getImageBase().getOffset())),
+                "entry_point": hex(int(entries[0].getOffset())) if entries else None,
+            },
+            "functions": functions,
+            "imports": imports,
+            "exports": exports,
+            "strings": strings,
+            "str_map": {},
+            "data_symbols": data_symbols,
+            "sections": sections,
+            "call_graph": calls,
+            "types": self.recovered_types(),
+            "layouts": type_layouts(program),
+        }
+
+    def recovered_types(self) -> List[str]:
+        from ghidra.program.model.data import DataTypeWriter
+        from ghidra.util.task import TaskMonitor
+        from java.io import StringWriter
+
+        output = StringWriter()
+        manager = self.program.getDataTypeManager()
+        DataTypeWriter(manager, output).write(manager, TaskMonitor.DUMMY)
+        text = str(output.toString())
+        (self.directory / "recovered-types.h").write_text(text, encoding="utf-8")
+        masked = _masked_c_syntax(text)
+        definitions, depth, start = [], 0, 0
+        for index, char in enumerate(masked):
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+            elif char == ";" and depth == 0:
+                definitions.append(text[start : index + 1].strip())
+                start = index + 1
+        return dedupe_type_definitions(
+            definitions, reserved_identifiers=BUILTIN_TYPE_NAMES
+        )
+
+    def decompile(self, address: str, seconds: int, normalized: bool = False) -> Dict:
+        from ghidra.util.task import TaskMonitor
+
+        location = (
+            self.program.getAddressFactory()
+            .getDefaultAddressSpace()
+            .getAddress(address)
+        )
+        function = self.program.getFunctionManager().getFunctionAt(location)
+        if function is None:
+            raise ValueError(f"No function at {address}")
+        if normalized:
+            self.decompiler.setSimplificationStyle("normalize")
+        try:
+            result = self.decompiler.decompileFunction(
+                function, seconds, TaskMonitor.DUMMY
+            )
+        finally:
+            if normalized:
+                self.decompiler.setSimplificationStyle("decompile")
+        if not result.decompileCompleted():
+            raise RuntimeError(str(result.getErrorMessage()))
+        output = result.getDecompiledFunction()
+        if output is None and not normalized:
+            raise RuntimeError("Decompiler returned no C")
+        return {
+            "code": str(output.getC()) if output is not None else "",
+            "signature": str(output.getSignature())
+            if output is not None
+            else str(function.getPrototypeString(True, False)),
+            "warnings": str(result.getErrorMessage()),
+            "evidence": function_evidence(
+                self.program, function, result, normalized=normalized
+            ),
+        }
+
+    def read_bytes(self, address: str, size: int) -> str:
+        from jpype import JArray, JByte
+
+        if not 0 < size <= 65536:
+            raise ValueError("Invalid static memory read")
+        location = (
+            self.program.getAddressFactory()
+            .getDefaultAddressSpace()
+            .getAddress(address)
+        )
+        buffer = JArray(JByte)(size)
+        count = self.program.getMemory().getBytes(location, buffer)
+        if count != size:
+            raise ValueError("Incomplete memory read")
+        return bytes(int(value) & 255 for value in buffer).hex()
+
+    def close(self):
+        if self.decompiler is not None:
+            self.decompiler.dispose()
+            self.decompiler = None
+        self.resources.close()
+        self.program = None
+
+
+def main():
+    # Java/native libraries can write directly to fd 1. Reserve a protocol fd
+    # before redirecting all incidental stdout to the worker's diagnostic log.
+    protocol = os.fdopen(
+        os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1
+    )
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    sys.stdout = sys.stderr
+    session = GhidraSession()
+    try:
+        for line in sys.stdin:
+            request = json.loads(line)
+            operation = request.get("operation")
+            try:
+                if operation == "open":
+                    result = session.open(request)
+                elif operation == "decompile":
+                    result = session.decompile(
+                        request["address"],
+                        request["seconds"],
+                        request.get("normalized", False),
+                    )
+                elif operation == "read_bytes":
+                    result = session.read_bytes(request["address"], request["size"])
+                elif operation == "close":
+                    session.close()
+                    result = True
+                else:
+                    raise ValueError("Unknown worker operation")
+                response = {"id": request["id"], "result": result}
+            except Exception as error:
+                traceback.print_exc(file=sys.stderr)
+                response = {
+                    "id": request["id"],
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            protocol.write(json.dumps(response, ensure_ascii=False) + "\n")
+            if operation == "close":
+                break
+    finally:
+        session.close()
+        protocol.close()
+
+
+if __name__ == "__main__":
+    main()

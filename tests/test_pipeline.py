@@ -1,0 +1,670 @@
+"""Offline reconstruction contracts. Fake providers never contact a service."""
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+from clawmark.llm.analyzer import AIAnalyzer
+from clawmark.llm.runtime import (
+    BudgetExhausted,
+    Completion,
+    PromptLimits,
+    RequestLedger,
+)
+from clawmark.reconstruction.store import (
+    ReconstructionStore,
+    fingerprint,
+    publish_output,
+    verify_output,
+)
+from clawmark.reconstruction.writer import ProjectWriter, Reconstructor, RenameMap
+from clawmark.reconstruction.repair_guard import (
+    apply_anchored_edits,
+    preserves_operations,
+)
+from clawmark.validation.upload import validate_upload
+from clawmark.zeropath import PackagingError
+from clawmark.llm.provider import ClaudeCodeProvider, CodexProvider, LocalCliProvider
+
+
+from tests.support import FakeBackend
+
+
+class RecordingProvider:
+    def __init__(self, payload=None):
+        self.payload = payload or {"edits": []}
+        self.calls = []
+
+    def chat(self, **kwargs):
+        self.calls.append(kwargs)
+        return Completion(json.dumps(self.payload), input_tokens=10, output_tokens=5)
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="clawmark-contract-")
+        self.root = Path(self.temporary.name)
+        self.binary = self.root / "input.bin"
+        self.binary.write_bytes(b"static fixture")
+        self.output = self.root / "out"
+        self.cache = self.root / "cache"
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def run_pipeline(self, backend=None, ai=None, **kwargs):
+        backend = backend or FakeBackend()
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = Reconstructor(backend, ai).run(
+                str(self.binary), str(self.output), cache_dir=str(self.cache), **kwargs
+            )
+        return result, backend
+
+    def manifest(self):
+        return json.loads((self.output / "MANIFEST.json").read_text())
+
+    def test_valid_output_does_not_initialize_model(self):
+        def forbidden():
+            self.fail("valid C must not construct a provider")
+
+        result, backend = self.run_pipeline(ai_factory=forbidden)
+        self.assertTrue(result)
+        self.assertEqual(backend.opens, 1)
+        self.assertTrue(self.manifest()["coverage"]["complete"])
+        self.assertEqual(self.manifest()["functions"][0]["disposition"], "parseable")
+
+    def test_resume_skips_extraction_and_requests(self):
+        provider = RecordingProvider()
+        ai = AIAnalyzer(model_name="fixture", provider=provider)
+        result, backend = self.run_pipeline(ai=ai)
+        self.assertTrue(result)
+        result, _ = self.run_pipeline(backend, ai, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(backend.opens, 1)
+        self.assertEqual(len(backend.decompilations), 1)
+        self.assertEqual(provider.calls, [])
+        store = ReconstructionStore(str(self.cache))
+        self.assertEqual(
+            store.connection.execute(
+                "SELECT COUNT(*) FROM artifacts WHERE stage='metrics'"
+            ).fetchone()[0],
+            2,
+        )
+        store.close()
+
+    def test_partial_extraction_resumes_only_missing_function(self):
+        backend = FakeBackend(
+            {
+                "0x1000": "int main(void) { return 0; }",
+                "0x2000": "int other(void) { return 1; }",
+            }
+        )
+        backend.fail.add("0x2000")
+        result, _ = self.run_pipeline(backend, no_rewrite=True)
+        self.assertFalse(result)
+        self.assertEqual(self.manifest()["coverage"]["unresolved_functions"], 1)
+        backend.fail.clear()
+        result, _ = self.run_pipeline(backend, no_rewrite=True, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(backend.decompilations.count("0x1000"), 1)
+        self.assertEqual(self.manifest()["coverage"]["emitted_functions"], 2)
+
+    def test_model_change_does_not_reextract(self):
+        result, backend = self.run_pipeline(no_rewrite=True)
+        self.assertTrue(result)
+        ai = AIAnalyzer(model_name="new-model", provider=RecordingProvider())
+        result, _ = self.run_pipeline(backend, ai, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(backend.opens, 1)
+
+    def test_backend_version_change_invalidates_extraction(self):
+        _, backend = self.run_pipeline(no_rewrite=True)
+        backend.version = "fixture-2"
+        result, _ = self.run_pipeline(backend, no_rewrite=True, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(backend.opens, 2)
+
+    def test_manual_output_edits_are_protected(self):
+        self.run_pipeline(no_rewrite=True)
+        source = next((self.output / "src").glob("*.c"))
+        source.write_text(source.read_text() + "\n/* manual change */\n")
+        result, _ = self.run_pipeline(no_rewrite=True, resume=True)
+        self.assertFalse(result)
+        self.assertIn("manual change", source.read_text())
+
+    def test_accepted_repair_is_cached_and_source_span_is_true(self):
+        backend = FakeBackend(
+            {"0x1000": "int main(void) {\n int x = 0;\n x += 1\n return x;\n}"}
+        )
+        provider = RecordingProvider(
+            {"edits": [{"old": "x += 1\n", "new": "x += 1;\n"}]}
+        )
+        ai = AIAnalyzer(model_name="fixture", provider=provider)
+        result, _ = self.run_pipeline(backend, ai)
+        self.assertTrue(result)
+        self.assertEqual(len(provider.calls), 1)
+        record = self.manifest()["functions"][0]
+        self.assertTrue(record["rewritten_by_ai"])
+        lines = (self.output / record["source_file"]).read_text().splitlines()
+        self.assertIn("int main", lines[record["start_line"] - 1])
+        self.assertEqual(lines[record["end_line"] - 1], "}")
+        result, _ = self.run_pipeline(backend, ai, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_rejected_repairs_preserve_original_and_stop_after_two_rounds(self):
+        code = "int main(void) {\n int x = 0;\n x += 1\n return x;\n}"
+        backend = FakeBackend({"0x1000": code})
+        provider = RecordingProvider(
+            {"edits": [{"old": "x += 1\n", "new": "x += 2;\n"}]}
+        )
+        ai = AIAnalyzer(model_name="fixture", provider=provider)
+        result, _ = self.run_pipeline(backend, ai)
+        self.assertFalse(result)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertIn("x += 1\n", next((self.output / "src").glob("*.c")).read_text())
+        result, _ = self.run_pipeline(backend, ai, resume=True)
+        self.assertFalse(result)
+        self.assertEqual(len(provider.calls), 2)
+
+    def test_zero_budget_never_constructs_provider(self):
+        backend = FakeBackend({"0x1000": "int main(void) { return 0 }"})
+        result, _ = self.run_pipeline(
+            backend, max_llm_calls=0, ai_factory=lambda: self.fail("provider created")
+        )
+        self.assertFalse(result)
+        self.assertFalse(self.manifest()["coverage"]["complete"])
+
+    def test_large_function_is_not_excluded(self):
+        code = "int main(void) {\n int x=0;\n" + " x += 1;\n" * 2000 + " return x;\n}"
+        result, _ = self.run_pipeline(
+            FakeBackend({"0x1000": code}), no_rewrite=True, max_function_size=100
+        )
+        self.assertTrue(result)
+        self.assertEqual(self.manifest()["coverage"]["emitted_functions"], 1)
+
+    def test_corrupt_cached_object_is_not_success(self):
+        store = ReconstructionStore(str(self.cache))
+        value = {"code": "valid"}
+        store.put("function", "key", value)
+        (self.cache / "objects" / (fingerprint(value) + ".json")).write_text(
+            '{"code":"wrong"}'
+        )
+        self.assertIsNone(store.get("function", "key"))
+        store.put("function", "key", value)
+        self.assertEqual(store.get("function", "key"), value)
+        store.close()
+
+    def test_upload_validates_hashes_coverage_and_compiler(self):
+        self.run_pipeline(no_rewrite=True)
+        validate_upload(str(self.output))
+        source = next((self.output / "src").glob("*.c"))
+        source.write_text(source.read_text() + "\n/* edited */")
+        with self.assertRaises(PackagingError):
+            validate_upload(str(self.output))
+        with contextlib.redirect_stdout(io.StringIO()):
+            validate_upload(str(self.output), allow_partial=True)
+        with patch("clawmark.validation.compiler.find_c_compiler", return_value=None):
+            with self.assertRaises(PackagingError):
+                validate_upload(str(self.output))
+
+    def test_legacy_upload_needs_override(self):
+        self.run_pipeline(no_rewrite=True)
+        (self.output / "MANIFEST.json").unlink()
+        with self.assertRaises(PackagingError):
+            validate_upload(str(self.output))
+
+    def test_header_error_precedes_body_repairs(self):
+        backend = FakeBackend({"0x1000": "missing_t main(void) { return 0; }"})
+        provider = RecordingProvider()
+        result, _ = self.run_pipeline(
+            backend, AIAnalyzer(model_name="fixture", provider=provider)
+        )
+        self.assertFalse(result)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertTrue(
+            all("#ifndef" in c["messages"][0]["content"] for c in provider.calls)
+        )
+
+    def test_layout_change_removes_obsolete_sources(self):
+        self.run_pipeline(no_rewrite=True)
+        result, _ = self.run_pipeline(no_rewrite=True, resume=True, single_file=True)
+        self.assertTrue(result)
+        self.assertEqual(
+            [str(p.relative_to(self.output)) for p in self.output.rglob("*.c")],
+            ["reconstructed.c"],
+        )
+
+    def test_cached_proposal_survives_interruption(self):
+        backend = FakeBackend({"0x1000": "int main(void) {\n return 0\n}"})
+        provider = RecordingProvider(
+            {"edits": [{"old": "return 0\n", "new": "return 0;\n"}]}
+        )
+        ai = AIAnalyzer(model_name="fixture", provider=provider)
+        with patch(
+            "clawmark.reconstruction.pipeline.ReconstructionPipeline._validate_candidate",
+            side_effect=KeyboardInterrupt,
+        ):
+            result, _ = self.run_pipeline(backend, ai)
+        self.assertFalse(result)
+        self.assertEqual(len(provider.calls), 1)
+        result, _ = self.run_pipeline(backend, ai, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_header_repair_is_cached_before_body_repairs(self):
+        backend = FakeBackend({"0x1000": "missing_t main(void) { return 0; }"})
+        provider = RecordingProvider(
+            {
+                "edits": [
+                    {
+                        "old": '#include "types.h"',
+                        "new": '#include "types.h"\ntypedef int missing_t;',
+                    }
+                ]
+            }
+        )
+        ai = AIAnalyzer(model_name="fixture", provider=provider)
+        result, _ = self.run_pipeline(backend, ai)
+        self.assertTrue(result)
+        result, _ = self.run_pipeline(backend, ai, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_oversized_failure_does_not_block_smaller_repair(self):
+        codes = {
+            "0x1000": "int main(void) {\n" + " /* huge */\n" * 6000 + " return 0\n}",
+            "0x2000": "int other(void) {\n return 0\n}",
+        }
+        provider = RecordingProvider(
+            {"edits": [{"old": "return 0\n", "new": "return 0;\n"}]}
+        )
+        result, _ = self.run_pipeline(
+            FakeBackend(codes), AIAnalyzer(model_name="fixture", provider=provider)
+        )
+        self.assertFalse(result)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(self.manifest()["coverage"]["parseable_functions"], 1)
+
+    def test_model_change_invalidates_repair_without_reextracting(self):
+        backend = FakeBackend({"0x1000": "int main(void) {\n return 0\n}"})
+        provider = RecordingProvider(
+            {"edits": [{"old": "return 0\n", "new": "return 0;\n"}]}
+        )
+        result, _ = self.run_pipeline(
+            backend, AIAnalyzer(model_name="one", provider=provider)
+        )
+        self.assertTrue(result)
+        result, _ = self.run_pipeline(
+            backend, AIAnalyzer(model_name="two", provider=provider), resume=True
+        )
+        self.assertTrue(result)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(backend.opens, 1)
+
+    def test_provider_outage_does_not_permanently_consume_repair_rounds(self):
+        class Broken:
+            def chat(self, **kwargs):
+                raise ConnectionError("offline")
+
+        backend = FakeBackend({"0x1000": "int main(void) {\n return 0\n}"})
+        ai = AIAnalyzer(model_name="fixture", provider=Broken())
+        with patch("clawmark.llm.analyzer.time.sleep"):
+            for resume in (False, True):
+                result, _ = self.run_pipeline(backend, ai, resume=resume)
+                self.assertFalse(result)
+        provider = RecordingProvider(
+            {"edits": [{"old": "return 0\n", "new": "return 0;\n"}]}
+        )
+        ai.provider = provider
+        result, _ = self.run_pipeline(backend, ai, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_interrupted_publishing_accepts_only_recorded_hashes(self):
+        self.output.mkdir()
+        (self.output / "old.c").write_text("old")
+        draft = self.root / "draft"
+        draft.mkdir()
+        (draft / "new.c").write_text("new")
+        store = ReconstructionStore(str(self.cache))
+        replace = os.replace
+
+        def interrupt_export(source, target):
+            if Path(target).parent == self.output:
+                raise KeyboardInterrupt
+            return replace(source, target)
+
+        with patch(
+            "clawmark.reconstruction.store.os.replace", side_effect=interrupt_export
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                publish_output(store, "key", "hash", str(draft), str(self.output))
+        journal = store.get("output", "key")
+        verify_output(
+            str(self.output), journal["inventory"], journal["previous_inventory"]
+        )
+        (self.output / "old.c").write_text("manual edit")
+        with self.assertRaises(ValueError):
+            verify_output(
+                str(self.output), journal["inventory"], journal["previous_inventory"]
+            )
+        store.close()
+
+    def test_void_definition_wins_over_backend_signature(self):
+        backend = FakeBackend({"0x1000": "void main(void) {}"})
+        backend.get_function_signature = lambda address: "int main(int value);"
+        result, _ = self.run_pipeline(backend, no_rewrite=True)
+        self.assertTrue(result)
+        self.assertIn(
+            "void main(void);", (self.output / "include/functions.h").read_text()
+        )
+
+    def test_native_type_aliases_and_forward_declarations_are_retained(self):
+        backend = FakeBackend({"0x1000": "node_t *main(void) { return 0; }"})
+        backend.get_detected_types = lambda: [
+            "typedef struct node node_t;",
+            "typedef int (*compare_fn)(const void *, const void *);",
+            "struct node { compare_fn compare; node_t *next; };",
+        ]
+        result, _ = self.run_pipeline(backend, no_rewrite=True)
+        self.assertTrue(result)
+        types = (self.output / "include/types.h").read_text()
+        self.assertIn("typedef struct node node_t;", types)
+        self.assertIn("(*compare_fn)", types)
+        self.assertIn("node_t *next;", types)
+
+    def test_compiler_echoed_source_is_not_a_fatal_diagnostic(self):
+        from types import SimpleNamespace
+        from clawmark.validation import compiler as validator
+
+        self.output.mkdir()
+        (self.output / "main.c").write_text(
+            'int main(void) { puts("Fatal error:"); return 0; }'
+        )
+        compiler = SimpleNamespace(
+            returncode=1,
+            stderr=(
+                "main.c:1:1: error: implicit declaration of function 'puts'\n"
+                '  1 | int main(void) { puts("Fatal error:"); return 0; }\n'
+                "    |                  ^\n"
+            ),
+            stdout="",
+        )
+        with (
+            patch(
+                "clawmark.validation.compiler.find_c_compiler", return_value="/fake/gcc"
+            ),
+            patch("clawmark.validation.compiler.subprocess.run", return_value=compiler),
+        ):
+            report = validator.validate_project(str(self.output))
+        self.assertTrue(report.is_parseable)
+        self.assertEqual(len(report.type_errors), 1)
+
+
+class RequestTests(unittest.TestCase):
+    def test_full_rewrite_input_and_oversized_rejection(self):
+        code = (
+            "int sample(void) {\n"
+            + " /* padding */\n" * 300
+            + " tail_call(); return 0; }"
+        )
+        provider = RecordingProvider(
+            {
+                "code": code,
+                "signature": "int sample(void)",
+                "defines": [],
+                "structs": [],
+            }
+        )
+        ai = AIAnalyzer(model_name="fixture", provider=provider)
+        self.assertIsNotNone(ai.rewrite_function(code, "sample"))
+        self.assertIn("tail_call", provider.calls[0]["messages"][0]["content"])
+        ai.prompt_limits = PromptLimits(request_bytes=100)
+        self.assertIsNone(ai.rewrite_function(code, "sample"))
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_type_samples_continue_and_empty_input_costs_nothing(self):
+        provider = RecordingProvider({"types": []})
+        ai = AIAnalyzer(model_name="fixture", provider=provider)
+        ai.infer_types(["x" * 100000, "int smaller(void) { return 1; }"])
+        self.assertIn("smaller", provider.calls[0]["messages"][0]["content"])
+        ai.infer_types(["x" * 100000])
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_context_is_bounded_in_bytes(self):
+        context = Reconstructor._build_context(
+            {}, [], [], [{"string": "界" * 100000}], []
+        )
+        self.assertLessEqual(len(context.encode()), 8000)
+
+    def test_atomic_attempt_limit_under_concurrency(self):
+        ledger = RequestLedger(7)
+
+        def attempt(_):
+            try:
+                return ledger.reserve()
+            except BudgetExhausted:
+                return None
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            values = list(executor.map(attempt, range(100)))
+        self.assertEqual(sum(value is not None for value in values), 7)
+        self.assertEqual(ledger.snapshot()["attempts"], 7)
+
+    def test_retry_attempts_share_budget(self):
+        class Broken:
+            def chat(self, **kwargs):
+                raise ConnectionError("offline")
+
+        ai = AIAnalyzer(
+            model_name="fixture", provider=Broken(), ledger=RequestLedger(2)
+        )
+        with patch("clawmark.llm.analyzer.time.sleep"):
+            with self.assertRaises(BudgetExhausted):
+                ai._call_api(
+                    messages=[{"role": "user", "content": "x"}], model="fixture"
+                )
+        self.assertEqual(ai.ledger.snapshot()["attempts"], 2)
+        self.assertIsNone(ai.ledger.snapshot()["usage"]["input_tokens"])
+
+    def test_interrupted_request_usage_stays_unknown(self):
+        ledger = RequestLedger(2)
+        first = ledger.reserve()
+        ledger.record(
+            first,
+            "repair",
+            0.1,
+            Completion("{}", input_tokens=10, output_tokens=3, cost_usd=0.01),
+        )
+        ledger.reserve()  # provider was interrupted before a response was recorded
+        metrics = ledger.snapshot()
+        self.assertEqual(metrics["unfinished_attempts"], 1)
+        self.assertIsNone(metrics["usage"]["cost_usd"])
+        self.assertEqual(metrics["usage"]["cost_usd_reported"], 0.01)
+        self.assertFalse(metrics["usage"]["cost_usd_complete"])
+
+    def test_incomplete_provider_output_is_rejected(self):
+        class Incomplete:
+            def chat(self, **kwargs):
+                return Completion("{}", finish_reason="length")
+
+        ai = AIAnalyzer(model_name="fixture", provider=Incomplete())
+        with self.assertRaises(ValueError):
+            ai._call_api(messages=[{"role": "user", "content": "x"}], model="fixture")
+        self.assertEqual(ai.ledger.snapshot()["attempts"], 1)
+
+    def test_anchored_edits_and_operation_guard(self):
+        original = "int f(int x) { dangerous(x); return x < 10; }"
+        self.assertIsNone(apply_anchored_edits(original, [{"old": "x", "new": "y"}]))
+        self.assertFalse(
+            preserves_operations(original, original.replace("dangerous(x);", ""))
+        )
+        self.assertFalse(
+            preserves_operations(original, original.replace("< 10", "<= 10"))
+        )
+        self.assertFalse(
+            preserves_operations(original, original.replace("int f", "long f"))
+        )
+        self.assertTrue(
+            preserves_operations(
+                original, original.replace("return", "/* comment */ return")
+            )
+        )
+        self.assertFalse(
+            preserves_operations(
+                original, original.replace("dangerous(x)", "dangerous(y)")
+            )
+        )
+        pointer = "int f(int *p, int *q, int x) { p[x] = x; return 0; }"
+        self.assertFalse(preserves_operations(pointer, pointer.replace("p[x]", "q[x]")))
+        conditional = "int f(int x) { if (x) dangerous(x); return 0; }"
+        self.assertFalse(
+            preserves_operations(conditional, conditional.replace("if (x)", "if (x);"))
+        )
+        self.assertFalse(
+            preserves_operations("extern int x;", "extern int x = 9;", header=True)
+        )
+
+    def test_permanent_errors_stop_future_requests(self):
+        class Unauthorized(Exception):
+            def __init__(self):
+                self.status_code = 401
+
+        class Broken:
+            def chat(self, **kwargs):
+                raise Unauthorized()
+
+        ai = AIAnalyzer(
+            model_name="fixture", provider=Broken(), ledger=RequestLedger(100)
+        )
+        with self.assertRaises(Unauthorized):
+            ai._call_api(messages=[], model="fixture")
+        self.assertEqual(ai.ledger.snapshot()["attempts"], 1)
+        self.assertFalse(ai.ledger.can_schedule)
+
+    def test_transient_circuit_and_unknown_usage(self):
+        class Broken:
+            def chat(self, **kwargs):
+                raise ConnectionError("offline")
+
+        ai = AIAnalyzer(
+            model_name="fixture", provider=Broken(), ledger=RequestLedger(100)
+        )
+        with patch("clawmark.llm.analyzer.time.sleep"):
+            for _ in range(3):
+                with self.assertRaises(ConnectionError):
+                    ai._call_api(messages=[], model="fixture")
+        self.assertFalse(ai.ledger.can_schedule)
+        self.assertEqual(ai.ledger.snapshot()["attempts"], 3 * ai.max_retries)
+        ledger = RequestLedger(2)
+        ledger.record(ledger.reserve(), "test", 0, error="ConnectionError")
+        ledger.record(ledger.reserve(), "test", 0, Completion("", input_tokens=10))
+        self.assertIsNone(ledger.snapshot()["usage"]["input_tokens"])
+        self.assertEqual(ledger.snapshot()["usage"]["input_tokens_reported"], 10)
+
+    def test_codex_usage_is_retained_with_the_final_answer(self):
+        from types import SimpleNamespace
+
+        captured = []
+
+        def run(provider, argv, prompt):
+            captured.extend(argv)
+            Path(argv[argv.index("--output-last-message") + 1]).write_text(
+                '{"edits": []}'
+            )
+            return SimpleNamespace(
+                stdout='{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":12}}\n'
+            )
+
+        with (
+            patch("clawmark.llm.provider.shutil.which", return_value="/fake/codex"),
+            patch.object(LocalCliProvider, "_run", run),
+        ):
+            provider = CodexProvider()
+            try:
+                result = provider.chat(
+                    [{"role": "user", "content": "fixture"}], "configured-model"
+                )
+            finally:
+                provider._workspace.cleanup()
+        self.assertIn("--json", captured)
+        self.assertEqual(json.loads(result), {"edits": []})
+        self.assertEqual(result.input_tokens, 100)
+        self.assertEqual(result.cached_input_tokens, 80)
+        self.assertEqual(result.output_tokens, 12)
+        self.assertIsNone(result.cost_usd)
+        self.assertIsNone(CodexProvider._reported_usage("unreported")["input_tokens"])
+
+    def test_cli_configuration_error_stops_after_one_attempt(self):
+        from types import SimpleNamespace
+        from clawmark.llm.runtime import PermanentProviderError
+
+        response = SimpleNamespace(
+            stdout=json.dumps(
+                {
+                    "is_error": True,
+                    "result": "The model 'configured-model' does not exist",
+                }
+            )
+        )
+        with (
+            patch("clawmark.llm.provider.shutil.which", return_value="/fake/claude"),
+            patch.object(LocalCliProvider, "_run", return_value=response) as run,
+        ):
+            provider = ClaudeCodeProvider()
+            try:
+                ai = AIAnalyzer(
+                    model_name="configured-model",
+                    provider=provider,
+                    ledger=RequestLedger(100),
+                )
+                with self.assertRaises(PermanentProviderError):
+                    ai._call_api(messages=[], model=ai.model_name)
+                self.assertEqual(run.call_count, 1)
+                self.assertFalse(ai.ledger.can_schedule)
+            finally:
+                provider._workspace.cleanup()
+
+    def test_ten_thousand_functions_have_bounded_groups(self):
+        data = {
+            f"f_{n}": {
+                "address": hex(n + 4096),
+                "code": f"int f_{n}(void) {{ return 0; }}",
+            }
+            for n in range(10000)
+        }
+        graph = {"f_0": list(data)[1:]}
+        groups = ProjectWriter("unused", {}).compute_groups(data, graph, RenameMap())
+        self.assertEqual(sum(map(len, groups.values())), 10000)
+        self.assertTrue(all(len(group) <= 100 for group in groups.values()))
+
+    def test_rename_cache_invalidates_on_changes(self):
+        names = RenameMap()
+        names.add_function_rename("fcn.1000", "first")
+        self.assertIn("first", names.apply_function_renames("fcn.1000();"))
+        cached = names._function_cache
+        names.apply_function_renames("fcn.1000();")
+        self.assertIs(cached, names._function_cache)
+        names.add_function_rename("fcn.1000", "second")
+        self.assertIn("second", names.apply_function_renames("fcn.1000();"))
+
+    def test_rename_lookup_preserves_boundaries_and_versioned_symbols(self):
+        names = RenameMap()
+        names.add_function_rename("sym.handle", "handle_input")
+        names.add_function_rename("sym.handle@VER_1", "handle_v1")
+        code = 'sym.handle@VER_1(x); sym.handle(x); obj.handle(x); "sym.handle(x)"; /* sym.handle */'
+        self.assertEqual(
+            names.apply_function_renames(code),
+            'handle_v1(x); handle_input(x); obj.handle(x); "sym.handle(x)"; /* sym.handle */',
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

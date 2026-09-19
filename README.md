@@ -13,6 +13,27 @@ binary so that a *source-level* SAST scanner can analyze it — and **`scan`** t
 one step further, submitting the recovered source to ZeroPath SAST and writing the
 findings back as SARIF.
 
+## Project layout
+
+```text
+src/clawmark/          Application package
+  backends/           radare2 and headless Ghidra extraction
+  reconstruction/     Pipeline, C emission, caching, and repair planning
+  validation/         Compiler checks, evidence, and upload gates
+  llm/                Providers, prompts, and request budgets
+tests/                Local regression tests and shared fixtures
+  manual/             Explicit integration tests that can use a real LLM
+benchmarks/           Accuracy and performance experiments
+  fixtures/           Trusted C sources used by the benchmarks
+scripts/              Environment setup and repository maintenance
+docs/                 Guides, design decisions, and measurement reports
+```
+
+Start with the [module map](docs/architecture.md) to find the code for a specific
+part of the process. The [documentation index](docs/README.md),
+[test guide](tests/README.md), and [benchmark guide](benchmarks/README.md) describe
+the commands for each area. Packaging and dependencies live in `pyproject.toml`.
+
 ## Scanning a binary with ZeroPath
 
 ```bash
@@ -20,10 +41,10 @@ findings back as SARIF.
 zeropath auth <clientId> <clientSecret>
 
 # Decompile, recover source, upload, and write findings to SARIF
-python clawmark.py scan ./firmware_daemon --sarif findings.sarif
+python -m clawmark scan ./firmware_daemon --sarif findings.sarif
 ```
 
-After [setting up Ghidra](GHIDRA.md), this extracts and caches binary facts,
+After [setting up Ghidra](docs/guides/GHIDRA.md), this extracts and caches binary facts,
 emits C using recovered names and types,
 validates shared headers and source files, and uses the configured model only for
 eligible diagnostic repairs. Complete output can require zero model calls. A
@@ -33,8 +54,8 @@ binary addresses and source line spans.
 To inspect the recovered source before sending anything to an external service:
 
 ```bash
-python clawmark.py scan ./firmware_daemon --no-upload
-python clawmark.py upload ./firmware_daemon_reconstructed --sarif findings.sarif
+python -m clawmark scan ./firmware_daemon --no-upload
+python -m clawmark upload ./firmware_daemon_reconstructed --sarif findings.sarif
 ```
 
 ### What lands in the output directory
@@ -67,10 +88,10 @@ confirmed mismatches; unknown evidence is reported separately. `--allow-partial`
 explicitly permits incomplete or legacy output; `--strict` remains an alias for
 the default scan policy.
 
-See [the scalability review](SCALABILITY_REVIEW.md), [implementation plan](IMPLEMENTATION_PLAN.md),
-[benchmark results](BENCHMARK_RESULTS.md), and the
-[radare2/Ghidra comparison](BACKEND_COMPARISON.md) for design decisions and measured limits.
-The [fidelity follow-up](FIDELITY_RESULTS.md) measures the latest implementation,
+See [the scalability review](docs/design/SCALABILITY_REVIEW.md), [implementation plan](docs/design/IMPLEMENTATION_PLAN.md),
+[benchmark results](docs/benchmarks/BENCHMARK_RESULTS.md), and the
+[radare2/Ghidra comparison](docs/benchmarks/BACKEND_COMPARISON.md) for design decisions and measured limits.
+The [fidelity follow-up](docs/benchmarks/FIDELITY_RESULTS.md) measures the latest implementation,
 including call preservation, target declarations, evidence checks, and resume performance.
 
 ## Features
@@ -111,7 +132,7 @@ including call preservation, target declarations, evidence checks, and resume pe
 - Python 3.9 or higher
 - Linux, or WSL on Windows; run project commands in the POSIX virtualenv
 - Ghidra 12.1.3 PUBLIC, PyGhidra 3.1.0, and a full JDK 21 or later;
-  see the [Ghidra setup guide](GHIDRA.md)
+  see the [Ghidra setup guide](docs/guides/GHIDRA.md)
 - radare2 when using `analyze` or `--backend radare2` (with a decompiler for reconstruction)
 - Clang recommended for target-aware validation and evidence checks; GCC remains a syntax fallback
 - A configured provider only when model work is requested
@@ -132,18 +153,31 @@ including call preservation, target declarations, evidence checks, and resume pe
 
 3. **Install Ghidra and a full JDK**
 
-   Follow [GHIDRA.md](GHIDRA.md) for the pinned toolchain, then set
+   Follow [GHIDRA.md](docs/guides/GHIDRA.md) for the pinned toolchain, then set
    `GHIDRA_INSTALL_DIR` and `JAVA_HOME` in your environment or `.env`.
 
 4. **Run the setup script**
    ```bash
-   python setup.py
+   python scripts/setup_environment.py
    ```
 
-   This installs Python dependencies, including PyGhidra, creates `.env` if
-   needed, and verifies the Ghidra/JDK launcher. Ghidra and the JDK are separate
-   downloads. Use `python setup.py --backend radare2` to install and verify
+   This installs the package in editable mode with development dependencies,
+   including PyGhidra, creates `.env` if needed, and verifies the Ghidra/JDK
+   launcher. Ghidra and the JDK are separate downloads. Use
+   `python scripts/setup_environment.py --backend radare2` to install and verify
    radare2 instead; select it explicitly when reconstructing or scanning.
+
+If the native tools are already configured, install the Python package directly:
+
+```bash
+python -m pip install -e ".[dev]"
+```
+
+Use `clawmark` or `python -m clawmark` to run the application. The existing
+`python clawmark.py` command remains available through a small compatibility
+launcher. `clawmark-db` provides database maintenance and `clawmark-quality`
+replays exported evidence checks. The main CLI reads `.env` from the working
+directory or its parents; environment variables take precedence.
 
 ## Configuration
 
@@ -173,43 +207,43 @@ via `zeropath auth <clientId> <clientSecret>`.
 
 Analyze a binary file:
 ```bash
-python clawmark.py analyze /path/to/binary.exe
+python -m clawmark analyze /path/to/binary.exe
 ```
 
 Force re-analysis of an already analyzed binary:
 ```bash
-python clawmark.py analyze /path/to/binary.exe --force
+python -m clawmark analyze /path/to/binary.exe --force
 ```
 
 ### List Analyzed Binaries
 
 View all previously analyzed binaries:
 ```bash
-python clawmark.py list
+python -m clawmark list
 ```
 
 ### Export Results
 
 Export analysis results to JSON:
 ```bash
-python clawmark.py export /path/to/binary.exe
-python clawmark.py export /path/to/binary.exe --output report.json
+python -m clawmark export /path/to/binary.exe
+python -m clawmark export /path/to/binary.exe --output report.json
 ```
 
 ### Reconstruct Source Without Scanning
 
 ```bash
 # Emit and validate with Ghidra/PyGhidra, without any LLM requests
-python clawmark.py reconstruct /path/to/binary -o ./out --repair off --max-llm-calls 0
+python -m clawmark reconstruct /path/to/binary -o ./out --repair off --max-llm-calls 0
 
 # Reuse extraction and accepted repairs; protect manually edited output
-python clawmark.py reconstruct /path/to/binary -o ./out --resume --max-llm-calls 100
+python -m clawmark reconstruct /path/to/binary -o ./out --resume --max-llm-calls 100
 
 # Opt into naming, with bounded concurrent model work
-python clawmark.py reconstruct /path/to/binary -o ./named --rename --llm-workers 2
+python -m clawmark reconstruct /path/to/binary -o ./named --rename --llm-workers 2
 
 # Select radare2 and its Ghidra decompiler plugin explicitly
-python clawmark.py reconstruct /path/to/binary --backend radare2 --decompiler pdg --repair off
+python -m clawmark reconstruct /path/to/binary --backend radare2 --decompiler pdg --repair off
 ```
 
 `reconstruct` and `scan` default to Ghidra/PyGhidra. `--decompiler` selects a
@@ -245,17 +279,17 @@ decompilation; `--evidence selective --max-evidence-functions 25` adds bounded
 CFG/P-code extraction. `QUALITY_REPORT.json` distinguishes checked properties,
 confirmed mismatches, and unknowns. Confirmed mismatches block scan/upload unless
 `--allow-partial` is explicit. Clang enables target-aware AST checks, with GCC
-available as a syntax fallback. See [FIDELITY.md](FIDELITY.md) for setup, cache
+available as a syntax fallback. See [FIDELITY.md](docs/guides/FIDELITY.md) for setup, cache
 behavior, evidence replay, and the limits of these checks.
 
 ### Advanced Options
 
 ```bash
 # Use custom database file
-python clawmark.py analyze binary.exe --db custom.db
+python -m clawmark analyze binary.exe --db custom.db
 
 # Refuse to upload if any recovered source file fails to parse
-python clawmark.py scan binary.exe --strict
+python -m clawmark scan binary.exe --strict
 ```
 
 ## Example Output
@@ -409,10 +443,22 @@ flags distinguish partial accounting from known totals. `--repair off
 Enable detailed logging by setting the environment variable:
 ```bash
 export LOG_LEVEL=DEBUG
-python clawmark.py analyze binary.exe
+python -m clawmark analyze binary.exe
 ```
 
 ## Contributing
+
+After installing the development dependencies, run these from the repository root:
+
+```bash
+python -m unittest discover -s tests -t .
+ruff check .
+ruff format . --check
+```
+
+Discovery includes the reconstruction invariant suite. Native Ghidra tests require
+explicit opt-in; the manual LLM smoke test is separate. See the
+[test guide](tests/README.md) for those commands and requirements.
 
 1. Fork the repository
 2. Create a feature branch
