@@ -124,9 +124,21 @@ automatic model escalation remain outside these two implementation phases.
 
 ## Follow-up from the backend comparison
 
+The deterministic follow-up and the ReAgent-inspired recommendations are now
+implemented on `feature/scalable-reconstruction`; see [FIDELITY.md](FIDELITY.md).
+They include address-backed aliases/thunks, target declarations and callback
+types, token matching, native evidence and quality gating, SQLite reference
+retrieval, dependency scheduling, preflight planning, compiler/AST caches, and
+static replay. Clang and cross-target source fixtures were added. Optional extra
+LLM investigation/review remains deferred. The list below records the original
+problems; individual decompiler limitations and actual scanner recall still
+require measurement rather than being inferred from implementation.
+
 The known-source experiment in [BACKEND_COMPARISON.md](BACKEND_COMPARISON.md)
 exposed correctness gaps that function counts and local parse coverage did not
-catch. The following improvements remain after the requested default change:
+catch. The following list records the follow-up requirements from that comparison;
+the implementation above addresses them, with measured outcomes and remaining
+limitations in [FIDELITY_RESULTS.md](FIDELITY_RESULTS.md):
 
 1. Preserve every native function alias at definitions, direct calls, and
    function-pointer references. Resolve Ghidra's `FUN_...` names to the same

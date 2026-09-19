@@ -21,6 +21,12 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
+from dataclasses import asdict
+from pathlib import Path
+
+from reconstruction_store import file_hash, fingerprint
+from target_c import compiler_flags, find_clang, project_info, target_triple
+from source_evidence import compiler_identity
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +83,9 @@ class ValidationReport:
     compiler: str
     files_checked: int
     diagnostics: Tuple[Diagnostic, ...]
+    target: Optional[str] = None
+    target_verified: bool = False
+    cached_files: int = 0
 
     @property
     def parse_errors(self) -> List[Diagnostic]:
@@ -155,7 +164,7 @@ def _blocking_diagnostic(file: str, project_dir: str, message: str) -> Diagnosti
     )
 
 
-def validate_project(project_dir: str) -> ValidationReport:
+def validate_project(project_dir: str, *, store=None) -> ValidationReport:
     """Syntax-check every source file in a reconstructed project.
 
     Raises:
@@ -164,7 +173,9 @@ def validate_project(project_dir: str) -> ValidationReport:
             reporting a clean project it never actually checked.
     """
     project_dir = os.path.abspath(project_dir)
-    compiler = find_c_compiler()
+    info = project_info(project_dir)
+    clang = find_clang() if info.get("abi") else None
+    compiler = clang or find_c_compiler()
     if compiler is None:
         raise CompilerNotFound(
             "No C compiler found (tried: "
@@ -188,10 +199,35 @@ def validate_project(project_dir: str) -> ValidationReport:
         if name.endswith(".h")
     )
     files_checked = 0
+    cached_files = 0
+    flags = compiler_flags(info, clang=bool(clang))
+    header_hashes = {
+        str(Path(path).relative_to(project_dir)): file_hash(path) for path in headers
+    }
+    identity = compiler_identity(compiler) if store else None
     for source in [*headers, *sources]:
+        key = fingerprint(
+            [
+                2,
+                str(Path(source).relative_to(project_dir)),
+                file_hash(source),
+                header_hashes,
+                identity,
+                flags,
+            ]
+        )
+        cached = store.get("compiler", key) if store else None
+        if cached is not None:
+            diagnostics.extend(Diagnostic(**item) for item in cached)
+            cached_files += 1
+            files_checked += int(source in sources)
+            if source in headers and any(d.blocks_parsing for d in diagnostics):
+                break
+            continue
+        previous_count = len(diagnostics)
         try:
             result = subprocess.run(
-                [compiler, *_COMPILER_FLAGS, "-x", "c", f"-I{include_dir}", source],
+                [compiler, *flags, "-x", "c", f"-I{include_dir}", source],
                 capture_output=True,
                 text=True,
                 cwd=project_dir,
@@ -244,6 +280,10 @@ def validate_project(project_dir: str) -> ValidationReport:
                 )
             )
 
+        if store:
+            store.put(
+                "compiler", key, [asdict(item) for item in diagnostics[previous_count:]]
+            )
         if source in headers and any(d.blocks_parsing for d in diagnostics):
             break
 
@@ -251,6 +291,9 @@ def validate_project(project_dir: str) -> ValidationReport:
         compiler=os.path.basename(compiler),
         files_checked=files_checked,
         diagnostics=tuple(diagnostics),
+        target=target_triple(info),
+        target_verified=bool(clang and target_triple(info)),
+        cached_files=cached_files,
     )
 
 

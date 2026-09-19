@@ -12,6 +12,7 @@ from typing import Dict, List
 
 from reconstruction_store import atomic_json
 from reconstructor import BUILTIN_TYPE_NAMES, _masked_c_syntax, dedupe_type_definitions
+from ghidra_evidence import c_declaration, function_evidence, type_layouts
 
 
 class GhidraSession:
@@ -123,6 +124,10 @@ class GhidraSession:
             record = {
                 "name": name,
                 "original_name": original,
+                "aliases": [
+                    str(symbol.getName())
+                    for symbol in program.getSymbolTable().getSymbols(entry)
+                ],
                 "address": address,
                 "offset": int(address, 16),
                 "size": int(function.getBody().getNumAddresses()),
@@ -140,6 +145,15 @@ class GhidraSession:
                 ],
                 "is_import": bool(target is not None and target.isExternal()),
                 "is_thunk": bool(function.isThunk()),
+                "thunk_target": {
+                    "name": str(target.getName()),
+                    "address": hex(
+                        int(target.getEntryPoint().getOffset()) & ((1 << 64) - 1)
+                    ),
+                    "external": bool(target.isExternal()),
+                }
+                if target is not None
+                else None,
                 "signature": str(function.getPrototypeString(True, False)),
                 "provenance": {
                     "symbol_source": source,
@@ -166,8 +180,11 @@ class GhidraSession:
         imports = [
             {
                 "name": str(function.getName()),
-                "signature": str(function.getPrototypeString(True, False)),
+                "signature": c_declaration(
+                    function.getSignature(), str(function.getName())
+                ),
                 "library": str(function.getParentNamespace()),
+                "signature_source": str(function.getSignatureSource()),
             }
             for function in manager.getExternalFunctions()
         ]
@@ -240,6 +257,21 @@ class GhidraSession:
                 "format": str(program.getExecutableFormat()),
                 "language_id": str(program.getLanguageID()),
                 "compiler_spec": str(program.getCompilerSpec().getCompilerSpecID()),
+                "abi": {
+                    "pointer_size": int(
+                        program.getDataTypeManager()
+                        .getDataOrganization()
+                        .getPointerSize()
+                    ),
+                    "long_size": int(
+                        program.getDataTypeManager().getDataOrganization().getLongSize()
+                    ),
+                    "int_size": int(
+                        program.getDataTypeManager()
+                        .getDataOrganization()
+                        .getIntegerSize()
+                    ),
+                },
                 "image_base": hex(int(program.getImageBase().getOffset())),
                 "entry_point": hex(int(entries[0].getOffset())) if entries else None,
             },
@@ -252,6 +284,7 @@ class GhidraSession:
             "sections": sections,
             "call_graph": calls,
             "types": self.recovered_types(),
+            "layouts": type_layouts(program),
         }
 
     def recovered_types(self) -> List[str]:
@@ -278,7 +311,7 @@ class GhidraSession:
             definitions, reserved_identifiers=BUILTIN_TYPE_NAMES
         )
 
-    def decompile(self, address: str, seconds: int) -> Dict:
+    def decompile(self, address: str, seconds: int, normalized: bool = False) -> Dict:
         from ghidra.util.task import TaskMonitor
 
         location = (
@@ -289,16 +322,29 @@ class GhidraSession:
         function = self.program.getFunctionManager().getFunctionAt(location)
         if function is None:
             raise ValueError(f"No function at {address}")
-        result = self.decompiler.decompileFunction(function, seconds, TaskMonitor.DUMMY)
+        if normalized:
+            self.decompiler.setSimplificationStyle("normalize")
+        try:
+            result = self.decompiler.decompileFunction(
+                function, seconds, TaskMonitor.DUMMY
+            )
+        finally:
+            if normalized:
+                self.decompiler.setSimplificationStyle("decompile")
         if not result.decompileCompleted():
             raise RuntimeError(str(result.getErrorMessage()))
         output = result.getDecompiledFunction()
-        if output is None:
+        if output is None and not normalized:
             raise RuntimeError("Decompiler returned no C")
         return {
-            "code": str(output.getC()),
-            "signature": str(output.getSignature()),
+            "code": str(output.getC()) if output is not None else "",
+            "signature": str(output.getSignature())
+            if output is not None
+            else str(function.getPrototypeString(True, False)),
             "warnings": str(result.getErrorMessage()),
+            "evidence": function_evidence(
+                self.program, function, result, normalized=normalized
+            ),
         }
 
     def read_bytes(self, address: str, size: int) -> str:
@@ -342,7 +388,11 @@ def main():
                 if operation == "open":
                     result = session.open(request)
                 elif operation == "decompile":
-                    result = session.decompile(request["address"], request["seconds"])
+                    result = session.decompile(
+                        request["address"],
+                        request["seconds"],
+                        request.get("normalized", False),
+                    )
                 elif operation == "read_bytes":
                     result = session.read_bytes(request["address"], request["size"])
                 elif operation == "close":

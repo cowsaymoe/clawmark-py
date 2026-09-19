@@ -51,6 +51,12 @@ IMPLEMENTATION_FILES = (
     "llm_runtime.py",
     "llm_provider.py",
     "repair_guard.py",
+    "c_symbols.py",
+    "target_c.py",
+    "source_evidence.py",
+    "ghidra_evidence.py",
+    "reconstruction_quality.py",
+    "evidence_context.py",
 )
 
 
@@ -198,13 +204,17 @@ def terminate_owned_tree(process: subprocess.Popen):
     process.wait(timeout=10)
 
 
-def extracted_facts(cache: Path) -> Optional[Dict]:
+def extracted_facts(
+    cache: Path, extraction_key: Optional[str] = None
+) -> Optional[Dict]:
     database = cache / "state.sqlite3"
     if not database.exists():
         return None
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
         row = connection.execute(
             "SELECT digest FROM artifacts WHERE stage='extraction'"
+            + (" AND key=?" if extraction_key else ""),
+            (extraction_key,) if extraction_key else (),
         ).fetchone()
         if row is None:
             return None
@@ -270,9 +280,14 @@ def recovery_counts(expected: Set, actual: Set) -> Dict:
 def score_accuracy(output: Path, cache: Path, oracle_path: str) -> Dict:
     oracle = json.loads(Path(oracle_path).read_text())
     manifest = json.loads((output / "MANIFEST.json").read_text())
-    facts = extracted_facts(cache)
+    facts = extracted_facts(cache, manifest.get("extraction_key"))
     if facts is None:
         return {"error": "No completed extraction to score"}
+    if manifest.get("failure") or not manifest.get("binary", {}).get("image_base"):
+        return {
+            "error": "Reconstruction failed before source provenance was available",
+            "failure": manifest.get("failure"),
+        }
     truth = {
         int(address, 16): entry["name"]
         for address, entry in oracle["functions"].items()
@@ -383,6 +398,27 @@ def score_accuracy(output: Path, cache: Path, oracle_path: str) -> Dict:
         entry["strict_compiler_pass"] = checked.returncode == 0
         entry["strict_compiler_diagnostics"] = checked.stderr
         evidence[name] = entry
+    # Retain the literal edge score, and separately account for proven omitted
+    # import thunks whose incoming calls now resolve to the recorded external.
+    redirected_edges = set()
+    for function in facts["functions"]:
+        destination = function.get("thunk_target")
+        address = int(function["address"], 16)
+        if (
+            address not in truth
+            or not function.get("is_import")
+            or not destination
+            or not destination.get("external")
+        ):
+            continue
+        for caller, targets in facts["call_graph"].items():
+            caller_name = native_names.get(caller)
+            if function["name"] in targets and caller_name in evidence:
+                if any(
+                    called == destination["name"]
+                    for called, _ in evidence[caller_name].get("calls", [])
+                ):
+                    redirected_edges.add((caller_name, truth[address]))
     expected_edges = {tuple(edge) for edge in oracle["direct_edges"]}
     result = {
         "application_entries": recovery_counts(set(truth), found & set(truth)),
@@ -390,6 +426,10 @@ def score_accuracy(output: Path, cache: Path, oracle_path: str) -> Dict:
         "native_direct_edges": recovery_counts(expected_edges, native_edges),
         "raw_c_direct_edges": recovery_counts(expected_edges, raw_edges),
         "emitted_direct_edges": recovery_counts(expected_edges, emitted_edges),
+        "emitted_edges_with_thunk_redirection": recovery_counts(
+            expected_edges, emitted_edges | redirected_edges
+        ),
+        "thunk_redirected_edges": sorted(redirected_edges),
         "sink_argument_checks": {
             "passed": sum(
                 entry.get("sink_check", {}).get("retained_with_expected_arity", False)

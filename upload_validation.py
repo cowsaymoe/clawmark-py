@@ -45,6 +45,34 @@ def validate_upload(project_dir: str, *, allow_partial: bool = False):
     }
     if not isinstance(expected, dict) or expected != actual:
         reasons.append("source files differ from the provenance record")
+    if manifest.get("schema_version", 0) >= 3:
+        quality = manifest.get("quality", {})
+        try:
+            checked = json.loads(
+                (root / "QUALITY_REPORT.json").read_text(encoding="utf-8")
+            )
+            current = (
+                quality.get("report_sha256")
+                == file_hash(str(root / "QUALITY_REPORT.json"))
+                and quality.get("evidence_sha256")
+                == file_hash(str(root / "EVIDENCE.json"))
+                and quality.get("target_sha256") == file_hash(str(root / "TARGET.json"))
+                and checked.get("source_hashes") == actual
+                and checked.get("schema_version") == 1
+            )
+            if not current:
+                reasons.append("quality evidence is stale or inconsistent")
+            if any(
+                item.get("status") == "mismatch"
+                for row in checked["functions"]
+                for item in row["checks"]
+            ) or any(
+                item.get("status") == "mismatch"
+                for item in checked.get("layout_checks", [])
+            ):
+                reasons.append("confirmed behavioral mismatches are present")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            reasons.append("quality report or evidence is missing or invalid")
     if reasons:
         message = "; ".join(reasons)
         if not allow_partial:

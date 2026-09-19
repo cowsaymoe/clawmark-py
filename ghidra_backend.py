@@ -83,6 +83,11 @@ class GhidraBackend:
             "pyghidra": binding_version,
             "revision": fields.get("application.revision.ghidra"),
             "worker_schema": WORKER_SCHEMA,
+            "evidence_schema": 1,
+            "type_export_schema": 2,
+            "evidence_sha256": file_hash(
+                str(Path(__file__).with_name("ghidra_evidence.py"))
+            ),
             "worker_sha256": file_hash(
                 str(Path(__file__).with_name("ghidra_worker.py"))
             ),
@@ -105,7 +110,14 @@ class GhidraBackend:
         project_identity = {
             key: value
             for key, value in identity.items()
-            if key not in ("worker_sha256", "decompile_timeout")
+            if key
+            not in (
+                "worker_sha256",
+                "decompile_timeout",
+                "evidence_schema",
+                "evidence_sha256",
+                "type_export_schema",
+            )
         }
         key = fingerprint([file_hash(file_path), project_identity, deep])
         self.project_dir = self.cache_dir / "ghidra" / key
@@ -234,9 +246,26 @@ class GhidraBackend:
             "signature", ""
         )
 
+    def get_type_layouts(self) -> Dict:
+        return self.facts["layouts"]
+
+    def get_function_evidence(self, address: str, *, normalized: bool = False) -> Dict:
+        address = hex(int(address, 0))
+        if normalized:
+            return self._rpc(
+                "decompile",
+                address=address,
+                seconds=self.decompile_timeout,
+                normalized=True,
+            )["evidence"]
+        return self.decompiled[address]["evidence"]
+
     @property
     def active_decompiler(self) -> str:
         return "ghidra"
+
+    def is_alive(self) -> bool:
+        return self.process is not None and self.process.poll() is None
 
     def _terminate(self):
         if self.process is not None and self.process.poll() is None:

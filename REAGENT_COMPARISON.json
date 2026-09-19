@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "reagent_commit": "d12cea338c61898b06a86fe8adb25275fa9d5615",
+  "clawmark_commit": "eae7bb6",
+  "scope": "Isolated deterministic structural verifier and ClawMark repair guard on supplied C strings and synthetic evidence; not an end-to-end reconstruction benchmark. No C was compiled, executed or emulated, and no model or external scan was invoked.",
+  "cases": [
+    {
+      "case": "unchanged",
+      "original": "void f(char *d, char *s) { memcpy(d, s, 16); }",
+      "candidate": "void f(char *d, char *s) { memcpy(d, s, 16); }",
+      "evidence_callee_count": 1,
+      "evidence_opcodes": [
+        "CALL",
+        "RETURN"
+      ],
+      "reagent_structural_verdict": "PASS",
+      "findings": [],
+      "clawmark_repair_guard_accepts": true
+    },
+    {
+      "case": "changed_call_argument",
+      "original": "void f(char *d, char *s) { memcpy(d, s, 16); }",
+      "candidate": "void f(char *d, char *s) { memcpy(d, s, 4); }",
+      "evidence_callee_count": 1,
+      "evidence_opcodes": [
+        "CALL",
+        "RETURN"
+      ],
+      "reagent_structural_verdict": "PASS",
+      "findings": [],
+      "clawmark_repair_guard_accepts": false
+    },
+    {
+      "case": "changed_call_target",
+      "original": "void f(int x) { sink_a(x); }",
+      "candidate": "void f(int x) { sink_b(x); }",
+      "evidence_callee_count": 1,
+      "evidence_opcodes": [
+        "CALL",
+        "RETURN"
+      ],
+      "reagent_structural_verdict": "PASS",
+      "findings": [],
+      "clawmark_repair_guard_accepts": false
+    },
+    {
+      "case": "changed_memory_offset",
+      "original": "void f(char *p) { *(unsigned int *)(p + 8) = 1; }",
+      "candidate": "void f(char *p) { *(unsigned int *)(p + 16) = 1; }",
+      "evidence_callee_count": 0,
+      "evidence_opcodes": [
+        "STORE",
+        "RETURN"
+      ],
+      "reagent_structural_verdict": "PASS",
+      "findings": [],
+      "clawmark_repair_guard_accepts": false
+    },
+    {
+      "case": "removed_single_call",
+      "original": "void f(int x) { sink_a(x); }",
+      "candidate": "void f(int x) { (void)x; }",
+      "evidence_callee_count": 1,
+      "evidence_opcodes": [
+        "CALL",
+        "RETURN"
+      ],
+      "reagent_structural_verdict": "PASS",
+      "findings": [],
+      "clawmark_repair_guard_accepts": false
+    },
+    {
+      "case": "lost_return_value",
+      "original": "int f(int x) { return x; }",
+      "candidate": "int f(int x) { (void)x; }",
+      "evidence_callee_count": 0,
+      "evidence_opcodes": [
+        "RETURN"
+      ],
+      "reagent_structural_verdict": "PASS",
+      "findings": [],
+      "clawmark_repair_guard_accepts": false
+    },
+    {
+      "case": "removed_four_calls",
+      "original": "void f(void) { a(); b(); c(); d(); }",
+      "candidate": "void f(void) { }",
+      "evidence_callee_count": 4,
+      "evidence_opcodes": [
+        "CALL",
+        "CALL",
+        "CALL",
+        "CALL",
+        "RETURN"
+      ],
+      "reagent_structural_verdict": "FAIL",
+      "findings": [
+        "Call count mismatch: decompile reports 4 callees, candidate has 0 calls",
+        "P-code call mismatch: normalized IR has 4 calls, candidate has 0"
+      ],
+      "clawmark_repair_guard_accepts": false
+    },
+    {
+      "case": "changed_constant_return",
+      "original": "int f(void) { return 7; }",
+      "candidate": "int f(void) { return 8; }",
+      "evidence_callee_count": 0,
+      "evidence_opcodes": [
+        "RETURN"
+      ],
+      "reagent_structural_verdict": "FAIL",
+      "findings": [
+        "Constant return value differs from decompiled evidence"
+      ],
+      "clawmark_repair_guard_accepts": false
+    }
+  ],
+  "review_date": "2026-09-19",
+  "bridge_commit": "faaf05363796cbc43eac7924f3b6981cd5e40619",
+  "configuration": {
+    "reagent_call_count_tolerance": 3,
+    "reagent_control_flow_tolerance": 2,
+    "evidence_channels": [
+      "decompiled C",
+      "callee count",
+      "P-code opcodes"
+    ],
+    "llm_checker_run": false,
+    "candidate_builds_run": false,
+    "parity_engine_run": false
+  },
+  "interpretation": "ClawMark guard results concern allowed edits relative to the supplied original C. They do not establish binary equivalence. ReAgent full-pipeline acceptance was not tested."
+}

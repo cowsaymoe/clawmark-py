@@ -97,6 +97,43 @@ class BackendTests(unittest.TestCase):
             process.wait()
             adapter.r2 = None
 
+    def test_radare_structured_xrefs_support_current_and_legacy_records(self):
+        from unittest.mock import Mock
+
+        adapter = RadareAnalyzer()
+        functions = [
+            {"name": "a", "address": "0x1000", "offset": 4096},
+            {"name": "b", "address": "0x2000", "offset": 8192},
+        ]
+        adapter.r2 = Mock()
+        adapter.r2.cmdj.side_effect = [
+            [{"ref": 8192, "type": "CALL"}, {"ref": 4096, "type": "DATA"}],
+            [],
+        ]
+        self.assertEqual(adapter.get_call_graph(functions), {"a": ["b"], "b": []})
+        adapter._function_records = {
+            "0x1000": {"callrefs": [{"addr": 8192}]},
+            "0x2000": {"callrefs": []},
+        }
+        self.assertEqual(adapter.get_call_graph(functions), {"a": ["b"], "b": []})
+        adapter._function_records = {}
+        adapter.r2.cmdj.side_effect = [None]
+        with self.assertRaisesRegex(RuntimeError, "Cross-references unavailable"):
+            adapter.get_call_graph(functions)
+
+    def test_radare_close_allows_r2pipe_to_remove_its_process(self):
+        class Pipe:
+            process = None
+
+            def quit(self):
+                del self.process
+
+        adapter = RadareAnalyzer()
+        adapter.r2 = Pipe()
+        adapter.r2.process = object()
+        adapter.close()
+        self.assertIsNone(adapter.r2)
+
 
 @unittest.skipUnless(
     os.getenv("CLAWMARK_TEST_GHIDRA") == "1",
@@ -141,6 +178,19 @@ class NativeGhidraTests(unittest.TestCase):
                 self.assertIn("strcpy", code)
                 self.assertIn("return", code)
                 self.assertTrue(first.get_function_signature(target["address"]))
+                evidence = first.get_function_evidence(target["address"])
+                self.assertTrue(
+                    any(
+                        call.get("source_token") == "strcpy"
+                        for call in evidence["calls"]
+                    )
+                )
+                normalized = first.get_function_evidence(
+                    target["address"], normalized=True
+                )
+                self.assertTrue(normalized["cfg"])
+                self.assertTrue(normalized["operations"])
+                self.assertEqual(first.decompile_function(target["address"]), code)
                 self.assertEqual(first.get_binary_info(str(binary))["bits"], 64)
                 self.assertIn(target["name"], first.get_call_graph(functions))
                 marker = first.project_dir / "analysis-complete.json"

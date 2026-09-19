@@ -504,6 +504,9 @@ class ClawMarkAnalyzer:
         llm_workers: int = 1,
         allow_partial: bool = False,
         backend: str = DEFAULT_BACKEND,
+        plan_only: bool = False,
+        evidence: str = "basic",
+        max_evidence_functions: int = 100,
     ) -> bool:
         """Emit and validate C before lazily constructing an AI repair provider."""
         if repair not in ("auto", "off"):
@@ -537,6 +540,9 @@ class ClawMarkAnalyzer:
             llm_workers=llm_workers,
             allow_partial=allow_partial,
             ai_factory=lambda: self.ai_analyzer,
+            plan_only=plan_only,
+            evidence=evidence,
+            max_evidence_functions=max_evidence_functions,
         )
 
     def scan_binary(
@@ -560,6 +566,8 @@ class ClawMarkAnalyzer:
         llm_workers: int = 1,
         allow_partial: bool = False,
         backend: str = DEFAULT_BACKEND,
+        evidence: str = "basic",
+        max_evidence_functions: int = 100,
     ) -> bool:
         """Reconstruct, then require verified coverage before a ZeroPath upload."""
         if strict and allow_partial:
@@ -589,6 +597,8 @@ class ClawMarkAnalyzer:
             llm_workers=llm_workers,
             allow_partial=allow_partial,
             backend=backend,
+            evidence=evidence,
+            max_evidence_functions=max_evidence_functions,
         ):
             return False
         if no_upload:
@@ -933,6 +943,18 @@ Examples:
         reconstruction_parser.add_argument(
             "--llm-workers", type=int, default=int(os.getenv("LLM_WORKERS", "1"))
         )
+        reconstruction_parser.add_argument(
+            "--evidence",
+            choices=("basic", "selective"),
+            default="basic",
+            help="Reuse basic evidence or request bounded additional CFG/P-code evidence",
+        )
+        reconstruction_parser.add_argument(
+            "--max-evidence-functions",
+            type=int,
+            default=100,
+            help="Maximum selected functions for additional evidence (default: 100)",
+        )
         gate = reconstruction_parser.add_mutually_exclusive_group()
         gate.add_argument(
             "--strict",
@@ -944,6 +966,11 @@ Examples:
             action="store_true",
             help="Explicitly allow incomplete reconstruction/scan coverage",
         )
+    recon_parser.add_argument(
+        "--plan-only",
+        action="store_true",
+        help="Emit and validate a deterministic project and repair plan without model calls",
+    )
     upload_parser.add_argument(
         "--allow-partial",
         action="store_true",
@@ -988,6 +1015,9 @@ Examples:
                 llm_workers=args.llm_workers,
                 allow_partial=args.allow_partial,
                 backend=args.backend,
+                plan_only=args.plan_only,
+                evidence=args.evidence,
+                max_evidence_functions=args.max_evidence_functions,
             )
             sys.exit(0 if success else 1)
 
@@ -1011,6 +1041,8 @@ Examples:
                 llm_workers=args.llm_workers,
                 allow_partial=args.allow_partial,
                 backend=args.backend,
+                evidence=args.evidence,
+                max_evidence_functions=args.max_evidence_functions,
             )
             sys.exit(0 if success else 1)
 
