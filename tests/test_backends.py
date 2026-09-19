@@ -201,7 +201,8 @@ class NativeGhidraTests(unittest.TestCase):
                 second.close()
                 first._terminate()  # Simulate a hard interruption after native analysis.
                 first.close()
-                self.assertTrue(second.open_binary(str(binary)))
+                self.assertTrue(second.open_binary(str(binary), deep=True))
+                self.assertEqual(second.project_dir, first.project_dir)
                 self.assertEqual(marker.stat().st_mtime_ns, before)
                 self.assertEqual(second.decompile_function(target["address"]), code)
                 self.assertTrue((second.project_dir / "recovered-types.h").is_file())

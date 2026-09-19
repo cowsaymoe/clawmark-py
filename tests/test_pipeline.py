@@ -185,6 +185,24 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(backend.opens, 2)
 
+    def test_deep_analysis_invalidates_only_radare_extraction(self):
+        for backend_name, opens in (("ghidra", 1), ("radare2", 2)):
+            with self.subTest(backend=backend_name):
+                self.output = self.root / f"out-{backend_name}"
+                self.cache = self.root / f"cache-{backend_name}"
+                backend = FakeBackend()
+                with patch.object(
+                    backend, "identity", return_value={"backend": backend_name}
+                ):
+                    for deep, resume in (("false", False), ("true", True)):
+                        with patch.dict(os.environ, RECONSTRUCTION_DEEP_ANALYSIS=deep):
+                            result, _ = self.run_pipeline(
+                                backend, no_rewrite=True, resume=resume
+                            )
+                        self.assertTrue(result)
+                self.assertEqual(backend.opens, opens)
+                self.assertEqual(len(backend.decompilations), opens)
+
     def test_manual_output_edits_are_protected(self):
         self.run_pipeline(no_rewrite=True)
         source = next((self.output / "src").glob("*.c"))

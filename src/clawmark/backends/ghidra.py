@@ -103,6 +103,7 @@ class GhidraBackend:
         yield
 
     def open_binary(self, file_path: str, deep: bool = False) -> bool:
+        """Open with configured Ghidra options; deep only applies to radare2."""
         self.close()
         identity = self.identity()
         # Exporter changes invalidate extracted facts without repeating native
@@ -119,7 +120,9 @@ class GhidraBackend:
                 "type_export_schema",
             )
         }
-        key = fingerprint([file_hash(file_path), project_identity, deep])
+        # Retain the historical default key so existing native projects remain
+        # reusable. The shared interface's radare2-only flag cannot change it.
+        key = fingerprint([file_hash(file_path), project_identity, False])
         self.project_dir = self.cache_dir / "ghidra" / key
         self.project_dir.mkdir(parents=True, exist_ok=True)
         self.log = (self.project_dir / "worker.log").open("a", encoding="utf-8")

@@ -163,14 +163,16 @@ class ReconstructionPipeline:
             self.store = store
             binary_hash = file_hash(str(source))
             backend_identity = self.backend.identity()
+            self.deep_analysis = backend_identity["backend"] == "radare2" and os.getenv(
+                "RECONSTRUCTION_DEEP_ANALYSIS", "false"
+            ).lower() in ("true", "1", "yes")
             self.extraction_key = fingerprint(
                 {
                     "binary": binary_hash,
                     "backend": backend_identity,
                     "decompiler": decompiler,
                     "schema": EXTRACTION_SCHEMA,
-                    "deep": os.getenv("RECONSTRUCTION_DEEP_ANALYSIS", "false").lower()
-                    in ("true", "1", "yes"),
+                    "deep": self.deep_analysis,
                 }
             )
             output_key = fingerprint(str(output.resolve()))
@@ -371,16 +373,11 @@ class ReconstructionPipeline:
             self.extraction_stats["binary_cache_hits"] += 1
             print("Reusing completed binary extraction")
             return cached
-        deep = os.getenv("RECONSTRUCTION_DEEP_ANALYSIS", "false").lower() in (
-            "1",
-            "true",
-            "yes",
-        )
         timeout = int(os.getenv("ANALYSIS_TIMEOUT", "60"))
         if timeout < 1:
             raise ValueError("ANALYSIS_TIMEOUT must be positive")
         with self.backend.deadline(timeout):
-            if not self.backend.open_binary(source, deep=deep):
+            if not self.backend.open_binary(source, deep=self.deep_analysis):
                 raise RuntimeError("Binary analysis did not complete")
         metadata = self.store.get("metadata", self.extraction_key)
         if metadata is None:
@@ -726,10 +723,9 @@ class ReconstructionPipeline:
                     else:
                         try:
                             if not opened:
-                                deep = os.getenv(
-                                    "RECONSTRUCTION_DEEP_ANALYSIS", "false"
-                                ).lower() in ("1", "true", "yes")
-                                if not self.backend.open_binary(source, deep=deep):
+                                if not self.backend.open_binary(
+                                    source, deep=self.deep_analysis
+                                ):
                                     raise RuntimeError(
                                         "Binary analysis did not complete"
                                     )
