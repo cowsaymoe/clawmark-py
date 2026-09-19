@@ -209,6 +209,73 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(ordered[0], [str(count - 1)])
         self.assertEqual(len(ordered), count)
 
+    def test_selective_evidence_worker_failure_is_reported_and_retryable(self):
+        class EvidenceFixture(FakeBackend):
+            def __init__(self):
+                super().__init__(
+                    {
+                        "0x1000": "int main(void){return 0;}",
+                        "0x2000": "int other(void){return 1;}",
+                    }
+                )
+                self.queries = []
+                self.crash = True
+                self.alive = False
+
+            def open_binary(self, source, deep=False):
+                self.alive = True
+                return super().open_binary(source, deep)
+
+            def is_alive(self):
+                return self.alive
+
+            def close(self):
+                self.alive = False
+
+            def get_function_evidence(self, address, normalized=False):
+                if normalized:
+                    self.queries.append(address)
+                    if self.crash:
+                        self.alive = False
+                        raise RuntimeError("worker crashed")
+                return {"origin": "fixture", "address": address, "calls": [], "cfg": []}
+
+            def get_type_layouts(self):
+                return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "binary"
+            binary.write_bytes(b"fixture")
+            backend = EvidenceFixture()
+
+            def run(resume):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    Reconstructor(backend, None).run(
+                        str(binary),
+                        str(root / "out"),
+                        cache_dir=str(root / "cache"),
+                        resume=resume,
+                        evidence="selective",
+                        max_evidence_functions=100,
+                        max_llm_calls=0,
+                    )
+                return json.loads((root / "out/EVIDENCE.json").read_text())["selective"]
+
+            packets = run(False)
+            self.assertEqual(backend.queries, ["0x1000"])
+            self.assertEqual(packets["0x1000"]["gaps"][0]["kind"], "query_failed")
+            self.assertEqual(
+                packets["0x2000"]["gaps"][0]["kind"], "backend_unavailable"
+            )
+            self.assertIn("worker crashed", packets["0x2000"]["gaps"][0]["reason"])
+            backend.crash = False
+            packets = run(True)
+            self.assertEqual(backend.queries, ["0x1000", "0x1000", "0x2000"])
+            self.assertTrue(all(not packet.get("gaps") for packet in packets.values()))
+            run(True)
+            self.assertEqual(backend.queries, ["0x1000", "0x1000", "0x2000"])
+
     def test_context_keeps_complete_records_and_omission_counts(self):
         records = [
             {"kind": "type", "declaration": "typedef int needed;"},
