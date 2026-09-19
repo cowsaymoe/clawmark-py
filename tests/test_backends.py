@@ -12,11 +12,25 @@ from unittest.mock import Mock, patch
 
 from clawmark.backends.base import BinaryBackend, select_backend
 from clawmark.backends.ghidra import GhidraBackend
-from clawmark.backends.ghidra_worker import GhidraSession
+from clawmark.backends.ghidra_worker import GhidraSession, split_type_definitions
 from clawmark.backends.radare2 import RadareAnalyzer
 
 
 class BackendTests(unittest.TestCase):
+    def test_native_type_split_preserves_directives_and_trailing_annotations(self):
+        text = (
+            "#define FIRST 1\n"
+            "/* a comment with misleading syntax: { ; */\n"
+            "typedef struct record { const char *text; } record;\n"
+            "#define LAST \\\n (FIRST + 1)\n"
+            "/* final native annotation */"
+        )
+        declarations = split_type_definitions(text)
+        self.assertEqual(declarations[0], "#define FIRST 1")
+        self.assertEqual(declarations[-2], "#define LAST \\\n (FIRST + 1)")
+        self.assertEqual(declarations[-1], "/* final native annotation */")
+        self.assertTrue(declarations[1].endswith("} record;"))
+
     def test_high_addresses_keep_calls_and_metadata_in_one_address_space(self):
         base = 0x8000000000000000
         space = object()

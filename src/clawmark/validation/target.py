@@ -152,6 +152,22 @@ def target_declarations(imports: List[Dict], definitions: List[str]) -> str:
 
 
 def order_type_declarations(declarations: List[str]) -> List[str]:
+    """Order dependencies within each preprocessor scope, never across directives."""
+    from clawmark.reconstruction.writer import is_preprocessor_directive
+
+    result, block = [], []
+    for declaration in declarations:
+        if is_preprocessor_directive(declaration):
+            result.extend(_order_type_block(block))
+            result.append(declaration)
+            block = []
+        else:
+            block.append(declaration)
+    result.extend(_order_type_block(block))
+    return result
+
+
+def _order_type_block(declarations: List[str]) -> List[str]:
     """Order typedef dependencies, retaining cycles for truthful diagnostics."""
     from clawmark.reconstruction.writer import type_definition_names
 
