@@ -82,6 +82,8 @@ only counts or byte totals.
   a further 10-second transport allowance.
 - `GHIDRA_ANALYSIS_OPTIONS={}`: a JSON object of existing Ghidra analyzer options.
   Unknown names fail visibly and settings participate in cache identity.
+- `RECONSTRUCTION_DEEP_ANALYSIS` affects radare2 only. Changing it does not alter
+  Ghidra's analysis or invalidate its native project and extracted facts.
 - The transport rejects responses larger than 128 MiB rather than truncating C.
 - `--decompiler auto|pdc|pdd|pdg` selects a radare2 plugin and requires
   `--backend radare2`; it cannot be used with the default Ghidra backend.
