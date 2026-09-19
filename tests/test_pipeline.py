@@ -31,6 +31,7 @@ from clawmark.reconstruction.repair_guard import (
     preserves_operations,
 )
 from clawmark.validation.upload import validate_upload
+from clawmark.validation import compiler as validator
 from clawmark.zeropath import PackagingError, ScanResult, package_project
 from clawmark.llm.provider import ClaudeCodeProvider, CodexProvider, LocalCliProvider
 
@@ -75,7 +76,12 @@ class PipelineTests(unittest.TestCase):
         def forbidden():
             self.fail("valid C must not construct a provider")
 
-        result, backend = self.run_pipeline(ai_factory=forbidden)
+        with patch(
+            "clawmark.reconstruction.pipeline.validator.validate_project",
+            wraps=validator.validate_project,
+        ) as validate:
+            result, backend = self.run_pipeline(ai_factory=forbidden)
+        self.assertEqual(validate.call_count, 1)
         self.assertTrue(result)
         self.assertEqual(backend.opens, 1)
         self.assertTrue(self.manifest()["coverage"]["complete"])
@@ -195,7 +201,12 @@ class PipelineTests(unittest.TestCase):
             {"edits": [{"old": "x += 1\n", "new": "x += 1;\n"}]}
         )
         ai = AIAnalyzer(model_name="fixture", provider=provider)
-        result, _ = self.run_pipeline(backend, ai)
+        with patch(
+            "clawmark.reconstruction.pipeline.validator.validate_project",
+            wraps=validator.validate_project,
+        ) as validate:
+            result, _ = self.run_pipeline(backend, ai)
+        self.assertEqual(validate.call_count, 2)
         self.assertTrue(result)
         self.assertEqual(len(provider.calls), 1)
         record = self.manifest()["functions"][0]
@@ -203,7 +214,12 @@ class PipelineTests(unittest.TestCase):
         lines = (self.output / record["source_file"]).read_text().splitlines()
         self.assertIn("int main", lines[record["start_line"] - 1])
         self.assertEqual(lines[record["end_line"] - 1], "}")
-        result, _ = self.run_pipeline(backend, ai, resume=True)
+        with patch(
+            "clawmark.reconstruction.pipeline.validator.validate_project",
+            wraps=validator.validate_project,
+        ) as validate:
+            result, _ = self.run_pipeline(backend, ai, resume=True)
+        self.assertEqual(validate.call_count, 2)
         self.assertTrue(result)
         self.assertEqual(len(provider.calls), 1)
 
