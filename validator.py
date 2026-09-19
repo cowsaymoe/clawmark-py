@@ -5,11 +5,10 @@ not a compiler — so the point of this module is not to prove correctness. It i
 to answer one question the rest of the pipeline depends on: *can a SAST scanner
 parse this?*
 
-That distinction drives the whole design. A SAST scanner builds its call graph
-and data-flow model from a parse tree. A file that fails to parse contributes
-nothing, silently. A file that parses but has type errors is still fully
-analyzable. So diagnostics are split into those two buckets and only the first
-is treated as a coverage problem.
+Diagnostics distinguish blocking syntax/declaration failures from other type
+diagnostics. This is a local eligibility check, not evidence of ZeroPath's
+actual parse coverage, call graph, or vulnerability recall. Type uncertainty
+can still affect a scanner even when the local gate passes.
 
 Validation is compile-only (``-fsyntax-only``). Nothing is linked, and nothing
 is ever executed.
@@ -41,7 +40,8 @@ _PARSE_ERROR_PATTERNS = re.compile(
     r"|expected (?:expression|identifier|declaration|statement|specifier)"
     r"|stray |unterminated |invalid preprocessing"
     r"|unknown type name|missing binary operator"
-    r"|declaration specifiers|invalid suffix .*constant|^#error\b",
+    r"|declaration specifiers|invalid suffix .*constant|^#error\b"
+    r"|conflicting types for|conflicting type qualifiers",
 )
 
 # "-std=gnu17" matters: under C23 rules an empty parameter list "()" means
@@ -80,17 +80,17 @@ class ValidationReport:
 
     @property
     def parse_errors(self) -> List[Diagnostic]:
-        """Errors that stop a file from parsing, and therefore cost scan coverage."""
+        """Syntax/declaration diagnostics that block the local eligibility gate."""
         return [d for d in self.diagnostics if d.blocks_parsing]
 
     @property
     def type_errors(self) -> List[Diagnostic]:
-        """Errors that leave the file parseable — expected in decompiled code."""
+        """Other type diagnostics, retained as unresolved interpretation risks."""
         return [d for d in self.diagnostics if not d.blocks_parsing]
 
     @property
     def is_parseable(self) -> bool:
-        """True when every source file produced a usable parse tree."""
+        """True when no blocking diagnostic was reported by the local compiler."""
         return not self.parse_errors
 
     @property
@@ -182,10 +182,16 @@ def validate_project(project_dir: str) -> ValidationReport:
             )
         )
 
-    for source in sources:
+    headers = sorted(
+        os.path.join(include_dir, name)
+        for name in os.listdir(include_dir)
+        if name.endswith(".h")
+    )
+    files_checked = 0
+    for source in [*headers, *sources]:
         try:
             result = subprocess.run(
-                [compiler, *_COMPILER_FLAGS, f"-I{include_dir}", source],
+                [compiler, *_COMPILER_FLAGS, "-x", "c", f"-I{include_dir}", source],
                 capture_output=True,
                 text=True,
                 cwd=project_dir,
@@ -208,6 +214,8 @@ def validate_project(project_dir: str) -> ValidationReport:
             )
             continue
 
+        if source in sources:
+            files_checked += 1
         parsed = _parse_diagnostics(result.stderr or "", project_dir)
         diagnostics.extend(parsed)
         unparsed_errors = [
@@ -215,6 +223,7 @@ def validate_project(project_dir: str) -> ValidationReport:
             for line in (result.stderr or "").splitlines()
             if re.search(r"\b(?:fatal\s+)?error\s*:", line, re.IGNORECASE)
             and _DIAGNOSTIC_RE.match(line.strip()) is None
+            and re.match(r"^\s*(?:\d+\s*)?\|", line) is None
         ]
         if unparsed_errors:
             diagnostics.append(
@@ -235,9 +244,12 @@ def validate_project(project_dir: str) -> ValidationReport:
                 )
             )
 
+        if source in headers and any(d.blocks_parsing for d in diagnostics):
+            break
+
     return ValidationReport(
         compiler=os.path.basename(compiler),
-        files_checked=len(sources),
+        files_checked=files_checked,
         diagnostics=tuple(diagnostics),
     )
 
@@ -281,17 +293,17 @@ def render_report(report: ValidationReport, binary_name: str) -> str:
         "## Parseability",
         "",
         (
-            "Every source file parses. A SAST scanner can build a complete "
-            "call graph and data-flow model from this project."
+            "Every source file passed the local syntax/declaration gate. "
+            "Scanner coverage and semantic fidelity still require separate evaluation."
             if report.is_parseable
-            else "**Some files do not parse.** A scanner will silently skip "
-            "these, so any vulnerability in them goes unreported."
+            else "**Some files failed the syntax/declaration gate.** "
+            "Their scanner coverage is unresolved."
         ),
         "",
         f"- Compiler: `{report.compiler}` (`-fsyntax-only`; nothing is linked or run)",
         f"- Files checked: {report.files_checked}",
         f"- Parse-blocking errors: {len(report.parse_errors)}",
-        f"- Type errors (file still parses): {len(report.type_errors)}",
+        f"- Other type diagnostics: {len(report.type_errors)}",
         "",
     ]
 
@@ -313,10 +325,9 @@ def render_report(report: ValidationReport, binary_name: str) -> str:
             [
                 "## Type errors",
                 "",
-                "Expected in decompiled code: the decompiler recovers control "
-                "flow far more reliably than it recovers types. These do not "
-                "stop a scanner from analyzing the file. The AI rewrite pass "
-                "is what reduces them.",
+                "These diagnostics are retained as type uncertainty. They do "
+                "not block the local gate, but may affect scanner interpretation "
+                "or data flow. No live scanner result is inferred from them.",
                 "",
             ]
         )

@@ -16,6 +16,7 @@ from radare_analyzer import RadareAnalyzer
 from ai_analyzer import AIAnalyzer
 from llm_provider import create_provider
 from reconstructor import DEFAULT_MIN_FUNCTION_SIZE, Reconstructor
+from binary_backend import DEFAULT_BACKEND, select_backend
 from dotenv import load_dotenv
 
 
@@ -489,34 +490,53 @@ class ClawMarkAnalyzer:
         self,
         file_path: str,
         output_dir: Optional[str] = None,
-        decompiler: str = "auto",
-        no_rename: bool = False,
+        decompiler: Optional[str] = None,
+        no_rename: bool = True,
         no_rewrite: bool = False,
         single_file: bool = False,
         force: bool = False,
         min_function_size: Optional[int] = None,
+        *,
+        repair: str = "auto",
+        resume: bool = False,
+        cache_dir: str = ".clawmark-cache",
+        max_llm_calls: int = 100,
+        llm_workers: int = 1,
+        allow_partial: bool = False,
+        backend: str = DEFAULT_BACKEND,
     ) -> bool:
-        """Reconstruct a binary into a SAST-scanner-friendly source project."""
+        """Emit and validate C before lazily constructing an AI repair provider."""
+        if repair not in ("auto", "off"):
+            raise ValueError("repair must be auto or off")
         if output_dir is None:
-            binary_name = os.path.splitext(os.path.basename(file_path))[0]
-            output_dir = f"{binary_name}_reconstructed"
+            output_dir = (
+                f"{os.path.splitext(os.path.basename(file_path))[0]}_reconstructed"
+            )
+        selected = select_backend(backend, decompiler)
+        if selected == "ghidra":
+            from ghidra_backend import GhidraBackend
 
-        ai_analyzer = None if no_rename and no_rewrite else self.ai_analyzer
-        reconstructor = Reconstructor(self.radare, ai_analyzer)
+            adapter = GhidraBackend(cache_dir=cache_dir)
+        else:
+            adapter = self.radare
+        reconstructor = Reconstructor(adapter, None)
         return reconstructor.run(
             file_path=file_path,
             output_dir=output_dir,
-            decompiler=decompiler,
+            decompiler=decompiler or "auto",
             no_rename=no_rename,
-            no_rewrite=no_rewrite,
+            no_rewrite=no_rewrite or repair == "off",
             single_file=single_file,
             force=force,
-            max_function_size=self.max_function_size,
-            min_function_size=(
-                self.min_function_size
-                if min_function_size is None
-                else min_function_size
-            ),
+            min_function_size=self.min_function_size
+            if min_function_size is None
+            else min_function_size,
+            resume=resume,
+            cache_dir=cache_dir,
+            max_llm_calls=max_llm_calls,
+            llm_workers=llm_workers,
+            allow_partial=allow_partial,
+            ai_factory=lambda: self.ai_analyzer,
         )
 
     def scan_binary(
@@ -524,66 +544,64 @@ class ClawMarkAnalyzer:
         file_path: str,
         output_dir: Optional[str] = None,
         sarif_path: Optional[str] = None,
-        decompiler: str = "auto",
-        no_rename: bool = False,
+        decompiler: Optional[str] = None,
+        no_rename: bool = True,
         single_file: bool = False,
         force: bool = False,
         strict: bool = False,
         no_upload: bool = False,
         min_function_size: Optional[int] = None,
+        *,
+        repair: str = "auto",
+        no_rewrite: bool = False,
+        resume: bool = False,
+        cache_dir: str = ".clawmark-cache",
+        max_llm_calls: int = 100,
+        llm_workers: int = 1,
+        allow_partial: bool = False,
+        backend: str = DEFAULT_BACKEND,
     ) -> bool:
-        """Reconstruct a binary and submit the recovered source to ZeroPath SAST.
-
-        The AI rewrite pass is mandatory here. Without it the output is raw
-        decompiler text, which parses badly and wastes a scan; the pipeline
-        aborts rather than uploading it.
-        """
+        """Reconstruct, then require verified coverage before a ZeroPath upload."""
+        if strict and allow_partial:
+            raise ValueError("--strict conflicts with --allow-partial")
         binary_name = os.path.splitext(os.path.basename(file_path))[0]
-        if output_dir is None:
-            output_dir = f"{binary_name}_reconstructed"
-        if sarif_path is None:
-            sarif_path = f"{binary_name}.sarif"
-
-        # Fail before spending money on LLM calls if the upload cannot succeed.
+        output_dir = output_dir or f"{binary_name}_reconstructed"
+        sarif_path = sarif_path or f"{binary_name}.sarif"
         if not no_upload:
             try:
                 zeropath_client.require_zeropath_cli()
-            except zeropath_client.ZeroPathCliNotFound as e:
-                print(f"{Fore.RED}{e}{Style.RESET_ALL}")
+            except zeropath_client.ZeroPathCliNotFound as error:
+                print(str(error))
                 return False
-
-        reconstructor = Reconstructor(self.radare, self.ai_analyzer)
-        reconstructed = reconstructor.run(
-            file_path=file_path,
-            output_dir=output_dir,
-            decompiler=decompiler,
-            no_rename=no_rename,
-            no_rewrite=False,
-            single_file=single_file,
-            force=force,
-            max_function_size=self.max_function_size,
-            min_function_size=(
-                self.min_function_size
-                if min_function_size is None
-                else min_function_size
-            ),
-            require_rewrite=True,
-            require_parseable=strict,
-        )
-        if not reconstructed:
+        if not self.reconstruct_binary(
+            file_path,
+            output_dir,
+            decompiler,
+            no_rename,
+            no_rewrite,
+            single_file,
+            force,
+            min_function_size,
+            repair=repair,
+            resume=resume,
+            cache_dir=cache_dir,
+            max_llm_calls=max_llm_calls,
+            llm_workers=llm_workers,
+            allow_partial=allow_partial,
+            backend=backend,
+        ):
             return False
-
         if no_upload:
-            print(
-                f"{Fore.YELLOW}Skipping upload (--no-upload). Project is at "
-                f"{output_dir}{Style.RESET_ALL}"
-            )
+            print(f"Reconstruction retained at {output_dir}; upload disabled")
             return True
-
-        return self.upload_project(output_dir, sarif_path)
+        return self.upload_project(output_dir, sarif_path, allow_partial=allow_partial)
 
     def upload_project(
-        self, project_dir: str, sarif_path: Optional[str] = None
+        self,
+        project_dir: str,
+        sarif_path: Optional[str] = None,
+        *,
+        allow_partial: bool = False,
     ) -> bool:
         """Package an existing reconstruction and scan it with ZeroPath."""
         provenance = self._read_manifest_provenance(project_dir)
@@ -592,6 +610,9 @@ class ClawMarkAnalyzer:
             sarif_path = f"{os.path.splitext(binary_name)[0]}.sarif"
 
         try:
+            from upload_validation import validate_upload
+
+            validate_upload(project_dir, allow_partial=allow_partial)
             commit = zeropath_client.package_project(
                 project_dir, binary_name, provenance.get("sha256", "")
             )
@@ -787,19 +808,9 @@ Examples:
     )
     recon_parser.add_argument(
         "--decompiler",
-        default="auto",
+        default=None,
         choices=["auto", "pdc", "pdd", "pdg"],
-        help="Radare2 decompiler to use (default: auto)",
-    )
-    recon_parser.add_argument(
-        "--no-rename",
-        action="store_true",
-        help="Skip AI renaming, output raw decompiled code",
-    )
-    recon_parser.add_argument(
-        "--no-rewrite",
-        action="store_true",
-        help="Skip AI code rewrite and type inference (faster, lower quality)",
+        help="Radare2 plugin; requires --backend radare2 (default for radare2: auto)",
     )
     recon_parser.add_argument(
         "--single-file",
@@ -837,14 +848,9 @@ Examples:
     )
     scan_parser.add_argument(
         "--decompiler",
-        default="auto",
+        default=None,
         choices=["auto", "pdc", "pdd", "pdg"],
-        help="Radare2 decompiler to use (default: auto)",
-    )
-    scan_parser.add_argument(
-        "--no-rename",
-        action="store_true",
-        help="Skip AI renaming (the AI rewrite pass is always required for scans)",
+        help="Radare2 plugin; requires --backend radare2 (default for radare2: auto)",
     )
     scan_parser.add_argument(
         "--single-file",
@@ -853,11 +859,6 @@ Examples:
     )
     scan_parser.add_argument(
         "--force", action="store_true", help="Overwrite output directory if it exists"
-    )
-    scan_parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Fail instead of uploading when any emitted source file does not parse",
     )
     scan_parser.add_argument(
         "--no-upload",
@@ -887,6 +888,67 @@ Examples:
         "--sarif", help="Where to write scan results (default: <binary>.sarif)"
     )
     upload_parser.add_argument("--db", default=default_db, help="Database file path")
+
+    for reconstruction_parser in (recon_parser, scan_parser):
+        reconstruction_parser.add_argument(
+            "--backend",
+            choices=["radare2", "ghidra"],
+            default=DEFAULT_BACKEND,
+            help=f"Static analysis backend (default: {DEFAULT_BACKEND}, via PyGhidra)",
+        )
+        naming = reconstruction_parser.add_mutually_exclusive_group()
+        naming.add_argument(
+            "--rename",
+            dest="no_rename",
+            action="store_false",
+            help="Opt into AI function and variable naming",
+        )
+        naming.add_argument(
+            "--no-rename",
+            dest="no_rename",
+            action="store_true",
+            help="Keep stable recovered names (default)",
+        )
+        reconstruction_parser.set_defaults(no_rename=True)
+        repairs = reconstruction_parser.add_mutually_exclusive_group()
+        repairs.add_argument(
+            "--repair",
+            choices=["auto", "off"],
+            default="auto",
+            help="Repair validation failures (default: auto)",
+        )
+        repairs.add_argument(
+            "--no-rewrite", action="store_true", help="Alias for --repair off"
+        )
+        reconstruction_parser.add_argument(
+            "--resume", action="store_true", help="Resume an owned output directory"
+        )
+        reconstruction_parser.add_argument(
+            "--cache-dir",
+            default=os.getenv("RECONSTRUCTION_CACHE_DIR", ".clawmark-cache"),
+        )
+        reconstruction_parser.add_argument(
+            "--max-llm-calls", type=int, default=int(os.getenv("MAX_LLM_CALLS", "100"))
+        )
+        reconstruction_parser.add_argument(
+            "--llm-workers", type=int, default=int(os.getenv("LLM_WORKERS", "1"))
+        )
+        gate = reconstruction_parser.add_mutually_exclusive_group()
+        gate.add_argument(
+            "--strict",
+            action="store_true",
+            help="Require validation and complete coverage (default)",
+        )
+        gate.add_argument(
+            "--allow-partial",
+            action="store_true",
+            help="Explicitly allow incomplete reconstruction/scan coverage",
+        )
+    upload_parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Allow incomplete or unknown legacy coverage",
+    )
 
     args = parser.parse_args()
 
@@ -919,6 +981,13 @@ Examples:
                 single_file=args.single_file,
                 force=args.force,
                 min_function_size=args.min_function_size,
+                repair=args.repair,
+                resume=args.resume,
+                cache_dir=args.cache_dir,
+                max_llm_calls=args.max_llm_calls,
+                llm_workers=args.llm_workers,
+                allow_partial=args.allow_partial,
+                backend=args.backend,
             )
             sys.exit(0 if success else 1)
 
@@ -933,12 +1002,22 @@ Examples:
                 force=args.force,
                 strict=args.strict,
                 no_upload=args.no_upload,
+                no_rewrite=args.no_rewrite,
                 min_function_size=args.min_function_size,
+                repair=args.repair,
+                resume=args.resume,
+                cache_dir=args.cache_dir,
+                max_llm_calls=args.max_llm_calls,
+                llm_workers=args.llm_workers,
+                allow_partial=args.allow_partial,
+                backend=args.backend,
             )
             sys.exit(0 if success else 1)
 
         elif args.command == "upload":
-            success = analyzer.upload_project(args.project_dir, args.sarif)
+            success = analyzer.upload_project(
+                args.project_dir, args.sarif, allow_partial=args.allow_partial
+            )
             sys.exit(0 if success else 1)
 
         elif args.command == "list":

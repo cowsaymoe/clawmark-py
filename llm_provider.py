@@ -16,17 +16,20 @@ Local CLI backends (reuse the CLI's own logged-in session, no API key):
 The CLI backends exist so ClawMark can run against an existing Claude or
 ChatGPT subscription instead of separately-billed API credits.  They are
 markedly slower than the API backends -- each call pays process startup on top
-of inference -- which matters because reconstruction issues at least one call
-per function.
+of inference. Reconstruction limits these calls to opt-in naming and diagnostic
+repairs after deterministic extraction and emission.
 """
 
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 from typing import Dict, List, Optional
+
+from llm_runtime import Completion, PermanentProviderError
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +127,13 @@ class HuggingFaceProvider(LLMProvider):
             kwargs["response_format"] = response_format
 
         response = self.client.chat.completions.create(**kwargs)
-        return response.choices[0].message["content"].strip()
+        usage = response.usage
+        return Completion(
+            response.choices[0].message["content"].strip(),
+            input_tokens=usage.prompt_tokens if usage else None,
+            output_tokens=usage.completion_tokens if usage else None,
+            finish_reason=response.choices[0].finish_reason,
+        )
 
 
 class OpenAIProvider(LLMProvider):
@@ -138,7 +147,7 @@ class OpenAIProvider(LLMProvider):
                 "The 'openai' package is required for the OpenAI provider. "
                 "Install it with: pip install openai"
             )
-        kwargs = dict(api_key=api_key, timeout=timeout)
+        kwargs = dict(api_key=api_key, timeout=timeout, max_retries=0)
         if base_url:
             kwargs["base_url"] = base_url
         self.client = OpenAI(**kwargs)
@@ -174,7 +183,13 @@ class OpenAIProvider(LLMProvider):
                 kwargs["response_format"] = rf
 
         response = self.client.chat.completions.create(**kwargs)
-        return response.choices[0].message.content.strip()
+        usage = response.usage
+        return Completion(
+            response.choices[0].message.content.strip(),
+            input_tokens=usage.prompt_tokens if usage else None,
+            output_tokens=usage.completion_tokens if usage else None,
+            finish_reason=response.choices[0].finish_reason,
+        )
 
 
 class AnthropicProvider(LLMProvider):
@@ -188,7 +203,7 @@ class AnthropicProvider(LLMProvider):
                 "The 'anthropic' package is required for the Anthropic provider. "
                 "Install it with: pip install anthropic"
             )
-        self.client = Anthropic(api_key=api_key, timeout=timeout)
+        self.client = Anthropic(api_key=api_key, timeout=timeout, max_retries=0)
 
     def chat(
         self, messages, model, max_tokens=3000, temperature=0.3, response_format=None
@@ -230,7 +245,12 @@ class AnthropicProvider(LLMProvider):
             kwargs["system"] = "\n\n".join(system_parts)
 
         response = self.client.messages.create(**kwargs)
-        return strip_json_fences(response.content[0].text)
+        return Completion(
+            strip_json_fences(response.content[0].text),
+            input_tokens=response.usage.input_tokens,
+            output_tokens=response.usage.output_tokens,
+            finish_reason=response.stop_reason,
+        )
 
 
 class OllamaProvider(LLMProvider):
@@ -252,6 +272,7 @@ class OllamaProvider(LLMProvider):
             api_key="ollama",  # Ollama doesn't need a real key
             base_url=base_url,
             timeout=timeout,
+            max_retries=0,
         )
 
     def chat(
@@ -272,11 +293,22 @@ class OllamaProvider(LLMProvider):
         # entire generation.  This prevents read-timeouts on slow local models.
         stream = self.client.chat.completions.create(**kwargs)
         chunks = []
+        usage = None
+        finish_reason = None
         for chunk in stream:
-            delta = chunk.choices[0].delta
-            if delta.content:
-                chunks.append(delta.content)
-        return "".join(chunks).strip()
+            if chunk.usage:
+                usage = chunk.usage
+            if chunk.choices:
+                choice = chunk.choices[0]
+                finish_reason = choice.finish_reason or finish_reason
+                if choice.delta.content:
+                    chunks.append(choice.delta.content)
+        return Completion(
+            "".join(chunks).strip(),
+            input_tokens=usage.prompt_tokens if usage else None,
+            output_tokens=usage.completion_tokens if usage else None,
+            finish_reason=finish_reason,
+        )
 
 
 class OpenAICompatibleProvider(LLMProvider):
@@ -293,7 +325,9 @@ class OpenAICompatibleProvider(LLMProvider):
                 "The 'openai' package is required for OpenAI-compatible providers. "
                 "Install it with: pip install openai"
             )
-        self.client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
+        self.client = OpenAI(
+            api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0
+        )
 
     def chat(
         self, messages, model, max_tokens=3000, temperature=0.3, response_format=None
@@ -311,11 +345,22 @@ class OpenAICompatibleProvider(LLMProvider):
 
         stream = self.client.chat.completions.create(**kwargs)
         chunks = []
+        usage = None
+        finish_reason = None
         for chunk in stream:
-            delta = chunk.choices[0].delta
-            if delta.content:
-                chunks.append(delta.content)
-        return "".join(chunks).strip()
+            if chunk.usage:
+                usage = chunk.usage
+            if chunk.choices:
+                choice = chunk.choices[0]
+                finish_reason = choice.finish_reason or finish_reason
+                if choice.delta.content:
+                    chunks.append(choice.delta.content)
+        return Completion(
+            "".join(chunks).strip(),
+            input_tokens=usage.prompt_tokens if usage else None,
+            output_tokens=usage.completion_tokens if usage else None,
+            finish_reason=finish_reason,
+        )
 
 
 class LocalCliProvider(LLMProvider):
@@ -427,11 +472,26 @@ class LocalCliProvider(LLMProvider):
                     f"Reconstructing deliberately vulnerable code can trigger "
                     f"this; the function is left as raw decompiler output."
                 )
+            if self._configuration_failure(detail):
+                raise PermanentProviderError(
+                    f"{os.path.basename(self.executable)} authentication/model configuration failed: {detail[:300]}"
+                )
             raise RuntimeError(
                 f"{os.path.basename(self.executable)} exited "
                 f"{result.returncode}: {detail[:500]}"
             )
         return result
+
+    @staticmethod
+    def _configuration_failure(detail: str) -> bool:
+        return bool(
+            re.search(
+                r"not (?:logged|signed) in|authentication (?:failed|required)|invalid[ _-]api[ _-]key"
+                r"|unauthorized|unknown model|model[^\r\n]{0,100}(?:not found|does not exist|not available)",
+                detail,
+                re.IGNORECASE,
+            )
+        )
 
 
 class ClaudeCodeProvider(LocalCliProvider):
@@ -492,19 +552,34 @@ class ClaudeCodeProvider(LocalCliProvider):
             ) from e
 
         if payload.get("is_error"):
-            raise RuntimeError(
+            message = (
                 f"Claude Code reported an error "
                 f"({payload.get('subtype', 'unknown')}): "
                 f"{str(payload.get('result', ''))[:300]}"
             )
+            error_class = (
+                PermanentProviderError
+                if self._configuration_failure(message)
+                else RuntimeError
+            )
+            raise error_class(message)
 
         self.total_cost_usd += payload.get("total_cost_usd") or 0.0
 
         # With a schema, structured_output is the already-validated object --
         # more trustworthy than re-parsing the text form.
         if schema and isinstance(payload.get("structured_output"), dict):
-            return json.dumps(payload["structured_output"])
-        return strip_json_fences(str(payload.get("result", "")))
+            text = json.dumps(payload["structured_output"])
+        else:
+            text = strip_json_fences(str(payload.get("result", "")))
+        usage = payload.get("usage") or {}
+        return Completion(
+            text,
+            input_tokens=usage.get("input_tokens"),
+            output_tokens=usage.get("output_tokens"),
+            cost_usd=payload.get("total_cost_usd"),
+            finish_reason=payload.get("stop_reason"),
+        )
 
 
 class CodexProvider(LocalCliProvider):
@@ -560,6 +635,7 @@ class CodexProvider(LocalCliProvider):
                 self.executable,
                 "exec",
                 "-",  # read the prompt from stdin
+                "--json",  # retain the CLI's structured turn usage
                 "--sandbox",
                 "read-only",  # never let it modify the working tree
                 "--skip-git-repo-check",
@@ -575,14 +651,48 @@ class CodexProvider(LocalCliProvider):
                     json.dump(self.to_strict_schema(schema), f)
                 argv += ["--output-schema", schema_path]
 
-            self._run(argv, prompt)
+            result = self._run(argv, prompt)
 
             if not os.path.exists(answer_path):
                 raise RuntimeError(
                     "Codex exited successfully but wrote no final message."
                 )
             with open(answer_path, encoding="utf-8") as f:
-                return strip_json_fences(f.read())
+                return Completion(
+                    strip_json_fences(f.read()), **self._reported_usage(result.stdout)
+                )
+
+    @staticmethod
+    def _reported_usage(events: str) -> Dict:
+        """Read turn.completed usage; unknown fields remain unknown, not zero.
+
+        Official event contract: https://learn.chatgpt.com/docs/non-interactive-mode
+        The answer still comes exclusively from --output-last-message.
+        """
+        turns = []
+        for line in events.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "turn.completed":
+                turns.append(
+                    event.get("usage") if isinstance(event.get("usage"), dict) else {}
+                )
+        usage = {"finish_reason": "turn.completed" if turns else None}
+        for field in (
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "reasoning_output_tokens",
+        ):
+            values = [turn.get(field) for turn in turns]
+            usage[field] = (
+                sum(values)
+                if values and all(type(value) is int and value >= 0 for value in values)
+                else None
+            )
+        return usage
 
 
 # Provider names that talk to a locally installed CLI rather than an HTTP API.

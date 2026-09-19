@@ -3,16 +3,19 @@
 Setup script for ClawMark - AI-Powered Binary Reverse Engineering Tool
 """
 
+import argparse
 import sys
 import subprocess
 import platform
 from pathlib import Path
 
+from binary_backend import DEFAULT_BACKEND
 
-def check_python_version():
+
+def check_python_version() -> None:
     """Check if Python version is compatible."""
-    if sys.version_info < (3, 8):
-        print("❌ Python 3.8 or higher is required")
+    if sys.version_info < (3, 9):
+        print("❌ Python 3.9 or higher is required")
         sys.exit(1)
     print(f"✅ Python {sys.version.split()[0]} detected")
 
@@ -102,21 +105,9 @@ def create_config_file():
         print("ℹ️  Configuration file already exists")
 
 
-def verify_installation():
+def verify_installation(backend: str = DEFAULT_BACKEND) -> bool:
     """Verify that everything is installed correctly."""
     print("\n🔍 Verifying installation...")
-
-    # Check radare2
-    try:
-        result = subprocess.run(["r2", "-v"], capture_output=True, text=True)
-        if result.returncode == 0:
-            print("✅ radare2 is working")
-        else:
-            print("❌ radare2 verification failed")
-            return False
-    except FileNotFoundError:
-        print("❌ radare2 not found in PATH")
-        return False
 
     # Check Python modules
     required_modules = [
@@ -137,41 +128,90 @@ def verify_installation():
             print(f"❌ {module} module not available")
             return False
 
+    if backend == "ghidra":
+        from dotenv import load_dotenv
+        from ghidra_backend import GhidraBackend
+
+        load_dotenv()
+        try:
+            adapter = GhidraBackend()
+            adapter.identity()
+            # Verify the native launcher/JDK in isolation without opening a binary.
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; from pathlib import Path; import pyghidra; "
+                    "pyghidra.start(install_dir=Path(sys.argv[1]))",
+                    str(adapter.install_dir),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            )
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"❌ Ghidra/PyGhidra verification failed: {error}")
+            if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                print(error.stderr.strip())
+            print("   Configure GHIDRA_INSTALL_DIR and a full JDK 21+; see GHIDRA.md")
+            return False
+        print("✅ Headless Ghidra/PyGhidra is working")
+        return True
+
+    try:
+        subprocess.run(["r2", "-v"], capture_output=True, check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"❌ radare2 verification failed: {error}")
+        return False
+    print("✅ radare2 is working")
     return True
 
 
-def main():
+def main() -> int:
     """Main setup function."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--backend",
+        choices=("ghidra", "radare2"),
+        default=DEFAULT_BACKEND,
+        help=f"Backend to set up and verify (default: {DEFAULT_BACKEND})",
+    )
+    args = parser.parse_args()
     print("🚀 ClawMark Setup")
     print("=" * 40)
 
     # Check Python version
     check_python_version()
 
-    # Install radare2
-    r2_success = install_radare2()
+    # Ghidra and its JDK are installed separately; see GHIDRA.md.
+    if args.backend == "radare2" and not install_radare2():
+        print("\n❌ Setup failed; install radare2 and try again")
+        return 1
 
     # Install Python dependencies
-    py_success = install_python_dependencies()
+    if not install_python_dependencies():
+        print("\n❌ Setup failed; check the dependency errors above")
+        return 1
 
     # Create config file
     create_config_file()
 
     # Verify installation
-    if r2_success and py_success:
-        if verify_installation():
-            print("\n🎉 Setup completed successfully!")
-            print("\n📚 Quick start:")
-            print("   python clawmark.py analyze /path/to/binary")
-            print("   python clawmark.py list")
-            print("   python clawmark.py export /path/to/binary")
-        else:
-            print("\n⚠️  Setup completed with warnings")
-            print("   Some components may not work correctly")
-    else:
-        print("\n❌ Setup failed")
-        print("   Please check the errors above and try again")
+    if not verify_installation(args.backend):
+        print("\n❌ Setup incomplete; check the toolchain configuration above")
+        return 1
+
+    print("\n🎉 Setup completed successfully!")
+    print("\n📚 Quick start:")
+    backend_flag = " --backend radare2" if args.backend == "radare2" else ""
+    print(
+        f"   python clawmark.py reconstruct /path/to/binary{backend_flag} "
+        "--repair off --max-llm-calls 0"
+    )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

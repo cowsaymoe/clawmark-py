@@ -2,7 +2,10 @@
 
 **AI-Powered Binary Reverse Engineering Tool**
 
-ClawMark is an automated binary analysis tool that combines the power of radare2 with artificial intelligence to identify function purposes and detect security vulnerabilities in binary files.
+ClawMark reconstructs C from binaries using headless Ghidra/PyGhidra by default,
+with selective AI assistance for naming and repairs. radare2 remains available
+through `--backend radare2`; the separate `analyze` command uses radare2 and an LLM
+to identify function purposes and potential vulnerabilities.
 
 It has two ways of finding bugs. **`analyze`** asks an LLM to review each function's
 disassembly directly. **`reconstruct`** recovers a readable C source project from the
@@ -20,10 +23,12 @@ zeropath auth <clientId> <clientSecret>
 python clawmark.py scan ./firmware_daemon --sarif findings.sarif
 ```
 
-This decompiles the binary, uses an LLM to recover names and types, checks that the
-emitted C actually parses, commits it as a git repository, and uploads it. Every
-finding can be traced back to a binary address through the `MANIFEST.json` written
-alongside the source.
+After [setting up Ghidra](GHIDRA.md), this extracts and caches binary facts,
+emits C using recovered names and types,
+validates shared headers and source files, and uses the configured model only for
+eligible diagnostic repairs. Complete output can require zero model calls. A
+successful scan packages and uploads the C; `MANIFEST.json` maps findings back to
+binary addresses and source line spans.
 
 To inspect the recovered source before sending anything to an external service:
 
@@ -36,18 +41,30 @@ python clawmark.py upload ./firmware_daemon_reconstructed --sarif findings.sarif
 
 | Path | What it is |
 |---|---|
-| `src/*.c`, `include/*.h` | The recovered source, grouped into files by call-graph connectivity |
+| `src/*.c`, `include/*.h` | Recovered C grouped by the call graph, limited to 100 functions or 256 KiB per group; oversized functions remain intact |
 | `MANIFEST.json` | Maps every emitted function back to its original symbol, address, and size — and lists every function that was *not* reconstructed, with the reason |
 | `RECONSTRUCTION_REPORT.md` | Whether the source parses, and what the remaining errors are |
+| `DIAGNOSTICS.json` | Compiler diagnostics, including unresolved type uncertainty |
+| `RECONSTRUCTION_STATUS.json` | Completed, partial, failed, or interrupted status |
+| `RECONSTRUCTION_METRICS.json` | Stage times, request attempts, reported tokens/cost, and process memory observations |
 | `Makefile`, `CMakeLists.txt` | Build files, so scanners that discover sources via the build system pick everything up |
 
 ### A caveat worth understanding
 
-Decompilers recover control flow far more reliably than they recover types, so the
-output contains approximate types and occasional artifacts. That is expected and
-does not stop a scanner from working: what matters is whether a file *parses*, since
-an unparseable file is skipped silently. `RECONSTRUCTION_REPORT.md` reports those two
-categories separately for exactly this reason.
+Decompiled C retains type and control-flow uncertainty. Compiler validation is a
+local eligibility check; it does not prove semantic equivalence or ZeroPath
+recall. Blocking syntax/declaration errors and other type diagnostics are reported
+separately. Discovery coverage means coverage of the backend's inventory, not proof
+that the backend found every function in the binary.
+
+`reconstruct` and `scan` return nonzero for incomplete output while retaining
+artifacts. `scan` and `upload` require current validation, matching source hashes,
+and complete recorded coverage. `--allow-partial` explicitly permits incomplete or
+legacy output; `--strict` remains an alias for the default scan policy.
+
+See [the scalability review](SCALABILITY_REVIEW.md), [implementation plan](IMPLEMENTATION_PLAN.md),
+[benchmark results](BENCHMARK_RESULTS.md), and the
+[radare2/Ghidra comparison](BACKEND_COMPARISON.md) for design decisions and measured limits.
 
 ## Features
 
@@ -84,9 +101,13 @@ categories separately for exactly this reason.
 
 ## Prerequisites
 
-- Python 3.8 or higher
-- radare2 (r2pipe)
-- Internet connection (for AI model downloads)
+- Python 3.9 or higher
+- Linux, or WSL on Windows; run project commands in the POSIX virtualenv
+- Ghidra 12.1.3 PUBLIC, PyGhidra 3.1.0, and a full JDK 21 or later;
+  see the [Ghidra setup guide](GHIDRA.md)
+- radare2 when using `analyze` or `--backend radare2` (with a decompiler for reconstruction)
+- GCC or Clang for local validation
+- A configured provider only when model work is requested
 
 ## Installation
 
@@ -96,24 +117,26 @@ categories separately for exactly this reason.
    cd clawmark-py
    ```
 
-2. **Run the setup script**
+2. **Create and activate a Python environment inside Linux/WSL**
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   ```
+
+3. **Install Ghidra and a full JDK**
+
+   Follow [GHIDRA.md](GHIDRA.md) for the pinned toolchain, then set
+   `GHIDRA_INSTALL_DIR` and `JAVA_HOME` in your environment or `.env`.
+
+4. **Run the setup script**
    ```bash
    python setup.py
    ```
-   
-   This will:
-   - Check Python version
-   - Install radare2 (on Linux/macOS) or provide instructions (Windows)
-   - Install Python dependencies
-   - Create configuration file
 
-3. **Manual radare2 installation (Windows)**
-   ```bash
-   # Using chocolatey
-   choco install radare2
-   
-   # Or download from: https://github.com/radareorg/radare2/releases
-   ```
+   This installs Python dependencies, including PyGhidra, creates `.env` if
+   needed, and verifies the Ghidra/JDK launcher. Ghidra and the JDK are separate
+   downloads. Use `python setup.py --backend radare2` to install and verify
+   radare2 instead; select it explicitly when reconstructing or scanning.
 
 ## Configuration
 
@@ -121,6 +144,10 @@ Copy `.env.example` to `.env` and edit it. Every supported variable is documente
 there; the ones you will almost certainly set are:
 
 ```bash
+# Default reconstruction/scan backend
+GHIDRA_INSTALL_DIR=/path/to/ghidra_12.1.3_PUBLIC
+JAVA_HOME=/path/to/jdk-21
+
 # Provider: huggingface, openai, anthropic, ollama, or openai-compatible
 AI_PROVIDER=anthropic
 AI_API_KEY=your_key_here
@@ -165,14 +192,45 @@ python clawmark.py export /path/to/binary.exe --output report.json
 ### Reconstruct Source Without Scanning
 
 ```bash
-python clawmark.py reconstruct /path/to/binary --output ./out --force
+# Emit and validate with Ghidra/PyGhidra, without any LLM requests
+python clawmark.py reconstruct /path/to/binary -o ./out --repair off --max-llm-calls 0
 
-# Cheap pass over a large binary: skip the AI passes
-python clawmark.py reconstruct /path/to/binary --no-rename --no-rewrite
+# Reuse extraction and accepted repairs; protect manually edited output
+python clawmark.py reconstruct /path/to/binary -o ./out --resume --max-llm-calls 100
 
-# Recover smaller functions than the default 8-byte floor
-python clawmark.py reconstruct /path/to/binary --min-function-size 4
+# Opt into naming, with bounded concurrent model work
+python clawmark.py reconstruct /path/to/binary -o ./named --rename --llm-workers 2
+
+# Select radare2 and its Ghidra decompiler plugin explicitly
+python clawmark.py reconstruct /path/to/binary --backend radare2 --decompiler pdg --repair off
 ```
+
+`reconstruct` and `scan` default to Ghidra/PyGhidra. `--decompiler` selects a
+radare2 plugin and requires `--backend radare2`. When resuming an existing
+radare2 export, include `--backend radare2` to reuse its extraction cache.
+
+Naming is off by default. Repairs default to `auto`, one worker, and at most 100
+provider attempts per invocation, including retries. A function/dependency revision
+gets at most two repair rounds across resumes. Complete requests are capped at
+48,000 UTF-8 bytes; source bodies are never truncated to fit. Oversized bodies are
+exported and unresolved repairs remain visible. The configured model is retained.
+
+`--no-rename` and `--no-rewrite` remain supported (`--no-rewrite` means
+`--repair off`). `MIN_FUNCTION_SIZE` now defaults to zero; an explicit positive
+floor creates recorded coverage gaps. `MAX_FUNCTION_SIZE` applies to `analyze`,
+not reconstruction export.
+
+The dedicated `.clawmark-cache/` store holds original extraction, normalized
+bodies, model decisions, repair state, and native Ghidra projects. It is separate
+from the findings database and exported C. Use `--cache-dir` to relocate it and
+keep that same directory when resuming. Changed backend/settings invalidate
+extraction; changed prompts/models invalidate dependent model work. `--force`
+replaces the output directory while retaining the cache. A completed resume
+revalidates C without rerunning extraction or accepted model requests.
+
+Repair guards are deliberately conservative: header proposals can insert type
+declarations, and body proposals can add missing statement terminators while
+preserving operands and operations. Rejected candidates never replace the original.
 
 ### Advanced Options
 
@@ -270,9 +328,10 @@ AI_PROVIDER=claude-code
 AI_MODEL=fable
 ```
 
-Both are driven strictly as text generators — tool use is disabled
-(`--allowedTools ""` / `--sandbox read-only`), so they cannot read or modify
-anything on disk while ClawMark is using them.
+Both run in an empty working directory. Claude receives `--allowedTools ""`;
+Codex receives `--sandbox read-only`. Codex token accounting comes from its
+structured `turn.completed` events, while the final answer is read separately.
+See the [official non-interactive mode documentation](https://learn.chatgpt.com/docs/non-interactive-mode).
 
 Two practical caveats. They are **slower** than the API providers, because every
 call pays process startup on top of inference.
@@ -294,10 +353,12 @@ point `AI_CLI_PATH` at the one you want:
 AI_CLI_PATH=claude.exe
 ```
 
-Reconstruction issues at least one LLM call per function, so a binary with hundreds
-of functions is expensive. `--no-rename` and `--no-rewrite` skip the AI passes when
-you need a cheap pass over a large binary — though the output is markedly rougher,
-which is why `scan` requires the rewrite pass.
+Reconstruction pays only for explicitly requested naming and eligible unresolved
+repairs. `--max-llm-calls` caps provider invocations, including retries, rather than
+setting a dollar ceiling. CLI tools may make internal requests of their own.
+Unknown token usage or cost remains `null`; reported subtotals and completeness
+flags distinguish partial accounting from known totals. `--repair off
+--max-llm-calls 0` guarantees no new model invocation.
 
 ## Troubleshooting
 

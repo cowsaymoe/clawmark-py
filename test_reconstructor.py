@@ -858,9 +858,11 @@ def test_model_verification_is_lazy():
     analyzer = AIAnalyzer(model_name="test-model", provider=RecordingProvider())
     check(not calls, "constructing the analyzer probes nothing")
     check(analyzer.is_available, "the model reports available on first use")
-    check(len(calls) == 1, "the probe happens exactly once", f"got {len(calls)}")
+    check(
+        len(calls) == 0, "availability checks make no paid probe", f"got {len(calls)}"
+    )
     analyzer.is_available
-    check(len(calls) == 1, "repeated checks do not re-probe", f"got {len(calls)}")
+    check(len(calls) == 0, "repeated checks remain free", f"got {len(calls)}")
 
 
 def test_cli_providers_disable_tool_use():
@@ -1119,6 +1121,7 @@ def test_parse_errors_are_distinguished_from_type_errors():
         "expected identifier or '(' before '[' token",
         "expected expression before '^' token",
         "unknown type name 'ushort'",
+        "conflicting types for 'main'",
         "#error reconstructed source is unusable",
         'invalid suffix "xZZ" on integer constant',
     ]
@@ -1126,7 +1129,6 @@ def test_parse_errors_are_distinguished_from_type_errors():
         "too few arguments to function 'f'; expected 4, have 2",
         "too many arguments to function 'g'; expected 0, have 3",
         "invalid type argument of unary '*'",
-        "conflicting types for 'main'",
         "assignment to 'int' from 'void *' makes integer from pointer",
     ]
     for message in blocks_parsing:
@@ -1164,13 +1166,13 @@ def test_validation_fails_closed():
     class TypeErrorCompiler:
         returncode = 1
         stdout = ""
-        stderr = "main.c:1:1: error: conflicting types for 'main'"
+        stderr = "main.c:1:1: error: invalid type argument of unary '*'"
 
     class MixedCompiler:
         returncode = 1
         stdout = ""
         stderr = (
-            "main.c:1:1: error: conflicting types for 'main'\n"
+            "main.c:1:1: error: invalid type argument of unary '*'\n"
             "cc1: fatal error: internal parser failure"
         )
 

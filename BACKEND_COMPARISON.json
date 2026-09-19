@@ -1,0 +1,5876 @@
+{
+  "schema_version": 1,
+  "measured_utc": {
+    "start": "2026-09-19T05:52:12Z",
+    "end": "2026-09-19T06:26:39Z"
+  },
+  "branch": "feature/scalable-reconstruction",
+  "scope": "ClawMark static reconstruction, zero model calls; no binary execution and no ZeroPath scans",
+  "platform": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.42",
+  "cpu": "Intel Core i5-13600KF; 20 logical CPUs visible to WSL",
+  "wsl_mem_total_kib": 32776856,
+  "python": "3.13.12",
+  "compiler": "gcc (Debian 15.2.0-17) 15.2.0",
+  "backend_versions": {
+    "radare2": {
+      "backend": "radare2",
+      "version": "radare2 5.9.7 32865 @ linux-x86-64",
+      "plugins": "4e83590c20e6f38546311c848ea9633c8651983e323e428e64e76e10b3d51a15",
+      "user_scripts": false
+    },
+    "ghidra": {
+      "backend": "ghidra",
+      "version": "12.1.3",
+      "pyghidra": "3.1.0",
+      "revision": "8b4c91d4d5bd1549622bfbade0df199585b98365",
+      "worker_schema": 1,
+      "worker_sha256": "3bd805c4fea48e6453e725fc1bd993b9eb52f985c854cf5c409d5a8b9939feb4",
+      "analysis_options": {},
+      "analysis_timeout": 300,
+      "decompile_timeout": 60
+    }
+  },
+  "implementation_hashes": {
+    "clawmark.py": "ec8bc6441faf288bff7afdeea15ade6cde407f16ed42ea152b01572f790caedb",
+    "reconstructor.py": "3b2e1de9b83c1672c7e11d9a0dd6606cdf7d435113bb68bdc5b9bdff0486859a",
+    "reconstruction_pipeline.py": "615d4e22765bb978e20c788cec8c1135b0465a05caab93bee7a99e17b4a89be0",
+    "reconstruction_store.py": "9d0e4f7fc0096047bdf0f553e0198928c14c6219729198344c1f2c9b486aa8bc",
+    "binary_backend.py": "f35620cabd81ed52520d26b9b685f0a574f7a9aa22cfd176f6f54557f3e9d216",
+    "radare_analyzer.py": "441b39cba7a4a69f6d6f140979a6242e7e065c6a71932daa4109a1843757a9a1",
+    "ghidra_backend.py": "39d240efdff5f1d3e3e1aea1f0a7b1ac35a88779921a30191f071e24bc3f090a",
+    "ghidra_worker.py": "3bd805c4fea48e6453e725fc1bd993b9eb52f985c854cf5c409d5a8b9939feb4",
+    "validator.py": "ff83ed2ebac2b1a4be1546954cb9eb3004ce2a7e967c237bd4d4862f02350c02",
+    "ai_analyzer.py": "0229171c40269d8b4d23953e35e3fc3f5448644435030af7d9e30c5d4e789dd3",
+    "llm_runtime.py": "40a7fa87dc75d4fa6213d3d895958d1b87a09c6f5aa2fbbc9da86cc2a1904614",
+    "llm_provider.py": "c9ea340b8dde41b63740d6bb152bf0259143c9140d7f93cf92f7be0b53cb361a",
+    "repair_guard.py": "a8312484812d1e31a8031f0ebcf8f5e952183ab2a1b3169cbf891b2fec8833bb"
+  },
+  "measurement_file_hashes": {
+    "compare_backends.py": "67acab30ae8b60a6032efa437a6d31381d820d42aa9de51be056df6be619ad91",
+    "comparison_fixture.c": "0da0c4ea2101737e30512e76d48bab3a0a72291220046ca98141218f9e762f65",
+    "probe_backend_options.py": "727c6aa6823d07c44d634f860da8517568a0f64155c2c0dd5f56880c6bd712e0",
+    "test_comparison.py": "80079c50fe79c0305f94a37d7df0173ffeb3f7ad5d6240d005bcb9f59c996bb1"
+  },
+  "settings": {
+    "RECONSTRUCTION_DEEP_ANALYSIS": "false",
+    "ANALYSIS_TIMEOUT": "60",
+    "GHIDRA_ANALYSIS_TIMEOUT": "300",
+    "GHIDRA_DECOMPILE_TIMEOUT": "60",
+    "GHIDRA_ANALYSIS_OPTIONS": "{}",
+    "MAX_LLM_CALLS": "0"
+  },
+  "cases": [
+    {
+      "label": "a.out",
+      "category": "corpus",
+      "sha256": "2de89e7ea8347d190dbd9314f8a8f5680678abe03e520a530ecd87c29fb99c72",
+      "size_bytes": 30704,
+      "file": "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=817b1311ae44bdc6ed8a9b563159616844e59c64, for GNU/Linux 3.2.0, not stripped"
+    },
+    {
+      "label": "libjnap_diagnostics.so",
+      "category": "corpus",
+      "sha256": "587cba5adf1f641128abdda54a54f1b025a5b90e965668aa256582349daf54de",
+      "size_bytes": 11988,
+      "file": "ELF 32-bit LSB shared object, ARM, EABI5 version 1 (SYSV), dynamically linked, stripped"
+    },
+    {
+      "label": "buried_treasure",
+      "category": "corpus",
+      "sha256": "ef66ee6641e2d176411ef3e3247b9ffb78d1fc900e2d175f31cf9f0188129981",
+      "size_bytes": 384144,
+      "file": "ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped"
+    },
+    {
+      "label": "wpa_cli",
+      "category": "corpus",
+      "sha256": "07d22b034c8af2f073c626f6669d41dd148e01be9706fce8722b7517de8fd8bb",
+      "size_bytes": 85336,
+      "file": "ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.so.1, for GNU/Linux 3.7.0, BuildID[sha1]=99f76900a188fa00f5d35d478eadc4ae587dafbe, stripped"
+    },
+    {
+      "label": "arsenal",
+      "category": "corpus",
+      "sha256": "d86f1e3acf72696a399a898800090e10165f397be28a4cf2223083d3b786a3d5",
+      "size_bytes": 691832,
+      "file": "ELF 64-bit LSB pie executable, ARM aarch64, version 1 (GNU/Linux), static-pie linked, BuildID[sha1]=42a6f42539a076af5663e7e7beaeb68dd39c82b1, for GNU/Linux 3.7.0, stripped"
+    },
+    {
+      "label": "wpa_supplicant",
+      "category": "large-corpus",
+      "sha256": "8572cd13adee0c086e8bcf214596be7578a454b5ec057ee4b69ee732c9866a95",
+      "size_bytes": 3279544,
+      "file": "ELF 32-bit LSB pie executable, ARM, EABI5 version 1 (SYSV), dynamically linked, interpreter /lib/ld-musl-armhf.so.1, stripped"
+    }
+  ],
+  "timing": [
+    {
+      "case": "a.out",
+      "backend": "radare2",
+      "cold": {
+        "seconds": {
+          "samples": [
+            5.63,
+            6.182,
+            5.728
+          ],
+          "median": 5.728,
+          "min": 5.63,
+          "max": 6.182
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 5.63,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 17,
+              "emitted_functions": 8,
+              "parseable_functions": 8,
+              "excluded_functions": 9,
+              "unresolved_functions": 0,
+              "discovered_bytes": 504,
+              "emitted_bytes": 450,
+              "parseable_bytes": 450,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 10,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 8,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 2.051106136997987,
+              "normalization": 0.012395002999255667,
+              "emission": 0.007199536001280649,
+              "validation": 0.07956839700273122,
+              "reporting": 0.010407526002381928
+            },
+            "parent_peak_rss_kib": 32280,
+            "largest_child_peak_rss_kib": 171680,
+            "source_hash": "d3d6b33b5ad94621a932601a37a5d19bcd1b69a5d3f5be646b2343ed7aea73d4"
+          },
+          {
+            "trial": 2,
+            "seconds": 6.182,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 17,
+              "emitted_functions": 8,
+              "parseable_functions": 8,
+              "excluded_functions": 9,
+              "unresolved_functions": 0,
+              "discovered_bytes": 504,
+              "emitted_bytes": 450,
+              "parseable_bytes": 450,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 10,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 8,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 2.1970908639996196,
+              "normalization": 0.014719654001964955,
+              "emission": 0.011096218000602676,
+              "validation": 0.09901641600299627,
+              "reporting": 0.01370908099852386
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 171836,
+            "source_hash": "d3d6b33b5ad94621a932601a37a5d19bcd1b69a5d3f5be646b2343ed7aea73d4"
+          },
+          {
+            "trial": 3,
+            "seconds": 5.728,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 17,
+              "emitted_functions": 8,
+              "parseable_functions": 8,
+              "excluded_functions": 9,
+              "unresolved_functions": 0,
+              "discovered_bytes": 504,
+              "emitted_bytes": 450,
+              "parseable_bytes": 450,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 10,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 8,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 1.9727824869987671,
+              "normalization": 0.009859577992756385,
+              "emission": 0.014340239999000914,
+              "validation": 0.06936780300020473,
+              "reporting": 0.010203707999608014
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 171808,
+            "source_hash": "d3d6b33b5ad94621a932601a37a5d19bcd1b69a5d3f5be646b2343ed7aea73d4"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            3.625,
+            3.775,
+            4.438
+          ],
+          "median": 3.775,
+          "min": 3.625,
+          "max": 4.438
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 3.625,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 17,
+              "emitted_functions": 8,
+              "parseable_functions": 8,
+              "excluded_functions": 9,
+              "unresolved_functions": 0,
+              "discovered_bytes": 504,
+              "emitted_bytes": 450,
+              "parseable_bytes": 450,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 10,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.001028596998366993,
+              "normalization": 0.0028942640019522514,
+              "emission": 0.006869770000776043,
+              "validation": 0.07515554199926555,
+              "reporting": 0.010850359001778997
+            },
+            "parent_peak_rss_kib": 32452,
+            "largest_child_peak_rss_kib": 32452,
+            "source_hash": "d3d6b33b5ad94621a932601a37a5d19bcd1b69a5d3f5be646b2343ed7aea73d4"
+          },
+          {
+            "trial": 2,
+            "seconds": 3.775,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 17,
+              "emitted_functions": 8,
+              "parseable_functions": 8,
+              "excluded_functions": 9,
+              "unresolved_functions": 0,
+              "discovered_bytes": 504,
+              "emitted_bytes": 450,
+              "parseable_bytes": 450,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 10,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.0009626330029277597,
+              "normalization": 0.002413267000520136,
+              "emission": 0.006552268998348154,
+              "validation": 0.07807073699950706,
+              "reporting": 0.015891130999079905
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 32308,
+            "source_hash": "d3d6b33b5ad94621a932601a37a5d19bcd1b69a5d3f5be646b2343ed7aea73d4"
+          },
+          {
+            "trial": 3,
+            "seconds": 4.438,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 17,
+              "emitted_functions": 8,
+              "parseable_functions": 8,
+              "excluded_functions": 9,
+              "unresolved_functions": 0,
+              "discovered_bytes": 504,
+              "emitted_bytes": 450,
+              "parseable_bytes": 450,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 10,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.001045901000907179,
+              "normalization": 0.0023354489967459813,
+              "emission": 0.006521369999973103,
+              "validation": 0.06808189699950162,
+              "reporting": 0.010640644999512006
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 32348,
+            "source_hash": "d3d6b33b5ad94621a932601a37a5d19bcd1b69a5d3f5be646b2343ed7aea73d4"
+          }
+        ]
+      }
+    },
+    {
+      "case": "a.out",
+      "backend": "ghidra",
+      "cold": {
+        "seconds": {
+          "samples": [
+            9.892,
+            10.946,
+            8.585
+          ],
+          "median": 9.892,
+          "min": 8.585,
+          "max": 10.946
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 9.892,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 31,
+              "emitted_functions": 9,
+              "parseable_functions": 9,
+              "excluded_functions": 22,
+              "unresolved_functions": 0,
+              "discovered_bytes": 514,
+              "emitted_bytes": 447,
+              "parseable_bytes": 447,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 3,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 9,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 9.006251404996874,
+              "normalization": 0.009720568999910029,
+              "emission": 0.009397191999596544,
+              "validation": 0.07670944799974677,
+              "reporting": 0.013007499001105316
+            },
+            "parent_peak_rss_kib": 32900,
+            "largest_child_peak_rss_kib": 825692,
+            "source_hash": "34165cf9b271c382be5d8fabda39bb297019075337cba8174b9e186d07b1d1ac"
+          },
+          {
+            "trial": 2,
+            "seconds": 10.946,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 31,
+              "emitted_functions": 9,
+              "parseable_functions": 9,
+              "excluded_functions": 22,
+              "unresolved_functions": 0,
+              "discovered_bytes": 514,
+              "emitted_bytes": 447,
+              "parseable_bytes": 447,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 3,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 9,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 9.845063344000664,
+              "normalization": 0.014348462002089946,
+              "emission": 0.010223317000054521,
+              "validation": 0.08877037699858192,
+              "reporting": 0.01564424199750647
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 874476,
+            "source_hash": "34165cf9b271c382be5d8fabda39bb297019075337cba8174b9e186d07b1d1ac"
+          },
+          {
+            "trial": 3,
+            "seconds": 8.585,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 31,
+              "emitted_functions": 9,
+              "parseable_functions": 9,
+              "excluded_functions": 22,
+              "unresolved_functions": 0,
+              "discovered_bytes": 514,
+              "emitted_bytes": 447,
+              "parseable_bytes": 447,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 3,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 9,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 7.690484995000588,
+              "normalization": 0.009198596002534032,
+              "emission": 0.007593631002237089,
+              "validation": 0.08327324499987299,
+              "reporting": 0.015146531004575081
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 797760,
+            "source_hash": "34165cf9b271c382be5d8fabda39bb297019075337cba8174b9e186d07b1d1ac"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            0.868,
+            1.069,
+            1.068
+          ],
+          "median": 1.068,
+          "min": 0.868,
+          "max": 1.069
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 0.868,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 31,
+              "emitted_functions": 9,
+              "parseable_functions": 9,
+              "excluded_functions": 22,
+              "unresolved_functions": 0,
+              "discovered_bytes": 514,
+              "emitted_bytes": 447,
+              "parseable_bytes": 447,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 3,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.001056226003129268,
+              "normalization": 0.0026948429986077826,
+              "emission": 0.009817551999731222,
+              "validation": 0.07781966000038665,
+              "reporting": 0.010659173000021838
+            },
+            "parent_peak_rss_kib": 33008,
+            "largest_child_peak_rss_kib": 33008,
+            "source_hash": "34165cf9b271c382be5d8fabda39bb297019075337cba8174b9e186d07b1d1ac"
+          },
+          {
+            "trial": 2,
+            "seconds": 1.069,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 31,
+              "emitted_functions": 9,
+              "parseable_functions": 9,
+              "excluded_functions": 22,
+              "unresolved_functions": 0,
+              "discovered_bytes": 514,
+              "emitted_bytes": 447,
+              "parseable_bytes": 447,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 3,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.0010164039995288476,
+              "normalization": 0.0025058350001927465,
+              "emission": 0.010661542000889312,
+              "validation": 0.08976787100255024,
+              "reporting": 0.01707227200313355
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 32688,
+            "source_hash": "34165cf9b271c382be5d8fabda39bb297019075337cba8174b9e186d07b1d1ac"
+          },
+          {
+            "trial": 3,
+            "seconds": 1.068,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 31,
+              "emitted_functions": 9,
+              "parseable_functions": 9,
+              "excluded_functions": 22,
+              "unresolved_functions": 0,
+              "discovered_bytes": 514,
+              "emitted_bytes": 447,
+              "parseable_bytes": 447,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 3,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.0008913369965739548,
+              "normalization": 0.0023317920058616437,
+              "emission": 0.00774905599973863,
+              "validation": 0.06568603399500716,
+              "reporting": 0.010266764998959843
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 32908,
+            "source_hash": "34165cf9b271c382be5d8fabda39bb297019075337cba8174b9e186d07b1d1ac"
+          }
+        ]
+      }
+    },
+    {
+      "case": "libjnap_diagnostics.so",
+      "backend": "radare2",
+      "cold": {
+        "seconds": {
+          "samples": [
+            5.53,
+            5.831,
+            5.98
+          ],
+          "median": 5.831,
+          "min": 5.53,
+          "max": 5.98
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 5.53,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 11,
+              "emitted_functions": 10,
+              "parseable_functions": 10,
+              "excluded_functions": 1,
+              "unresolved_functions": 0,
+              "discovered_bytes": 556,
+              "emitted_bytes": 544,
+              "parseable_bytes": 544,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 47,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 10,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 1.861046116999205,
+              "normalization": 0.010350231998017989,
+              "emission": 0.0050897410001198296,
+              "validation": 0.04501184400214697,
+              "reporting": 0.013379178002651315
+            },
+            "parent_peak_rss_kib": 32104,
+            "largest_child_peak_rss_kib": 140484,
+            "source_hash": "a5cb859d5ba9b9f00450d3eb007c109b22a5cec7264292c73c3271f124f607e9"
+          },
+          {
+            "trial": 2,
+            "seconds": 5.831,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 11,
+              "emitted_functions": 10,
+              "parseable_functions": 10,
+              "excluded_functions": 1,
+              "unresolved_functions": 0,
+              "discovered_bytes": 556,
+              "emitted_bytes": 544,
+              "parseable_bytes": 544,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 47,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 10,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 1.9649077899994154,
+              "normalization": 0.010200807999353856,
+              "emission": 0.0061116990000300575,
+              "validation": 0.049303108997264644,
+              "reporting": 0.015284222001355374
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 140220,
+            "source_hash": "a5cb859d5ba9b9f00450d3eb007c109b22a5cec7264292c73c3271f124f607e9"
+          },
+          {
+            "trial": 3,
+            "seconds": 5.98,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 11,
+              "emitted_functions": 10,
+              "parseable_functions": 10,
+              "excluded_functions": 1,
+              "unresolved_functions": 0,
+              "discovered_bytes": 556,
+              "emitted_bytes": 544,
+              "parseable_bytes": 544,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 47,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 10,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 1.7857105560033233,
+              "normalization": 0.007998787004908081,
+              "emission": 0.004040920997795183,
+              "validation": 0.08274216100107878,
+              "reporting": 0.009650193998822942
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 140252,
+            "source_hash": "a5cb859d5ba9b9f00450d3eb007c109b22a5cec7264292c73c3271f124f607e9"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            3.776,
+            3.875,
+            3.723
+          ],
+          "median": 3.776,
+          "min": 3.723,
+          "max": 3.875
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 3.776,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 11,
+              "emitted_functions": 10,
+              "parseable_functions": 10,
+              "excluded_functions": 1,
+              "unresolved_functions": 0,
+              "discovered_bytes": 556,
+              "emitted_bytes": 544,
+              "parseable_bytes": 544,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 47,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.0009218899976985995,
+              "normalization": 0.001997319999645697,
+              "emission": 0.005641232997732004,
+              "validation": 0.04855245499857119,
+              "reporting": 0.010973491000186186
+            },
+            "parent_peak_rss_kib": 32316,
+            "largest_child_peak_rss_kib": 32316,
+            "source_hash": "a5cb859d5ba9b9f00450d3eb007c109b22a5cec7264292c73c3271f124f607e9"
+          },
+          {
+            "trial": 2,
+            "seconds": 3.875,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 11,
+              "emitted_functions": 10,
+              "parseable_functions": 10,
+              "excluded_functions": 1,
+              "unresolved_functions": 0,
+              "discovered_bytes": 556,
+              "emitted_bytes": 544,
+              "parseable_bytes": 544,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 47,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.0004812519982806407,
+              "normalization": 0.0016316829969582614,
+              "emission": 0.0051387340026849415,
+              "validation": 0.045704394000495085,
+              "reporting": 0.014182445000187727
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 32508,
+            "source_hash": "a5cb859d5ba9b9f00450d3eb007c109b22a5cec7264292c73c3271f124f607e9"
+          },
+          {
+            "trial": 3,
+            "seconds": 3.723,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 11,
+              "emitted_functions": 10,
+              "parseable_functions": 10,
+              "excluded_functions": 1,
+              "unresolved_functions": 0,
+              "discovered_bytes": 556,
+              "emitted_bytes": 544,
+              "parseable_bytes": 544,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 47,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.0004608950039255433,
+              "normalization": 0.0014254279958549887,
+              "emission": 0.003929228005290497,
+              "validation": 0.05131051200442016,
+              "reporting": 0.010156076998100616
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 32364,
+            "source_hash": "a5cb859d5ba9b9f00450d3eb007c109b22a5cec7264292c73c3271f124f607e9"
+          }
+        ]
+      }
+    },
+    {
+      "case": "libjnap_diagnostics.so",
+      "backend": "ghidra",
+      "cold": {
+        "seconds": {
+          "samples": [
+            9.691,
+            10.745,
+            8.385
+          ],
+          "median": 9.691,
+          "min": 8.385,
+          "max": 10.745
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 9.691,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 15,
+              "emitted_functions": 7,
+              "parseable_functions": 7,
+              "excluded_functions": 8,
+              "unresolved_functions": 0,
+              "discovered_bytes": 429,
+              "emitted_bytes": 388,
+              "parseable_bytes": 388,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 5,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 7,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 8.80006648500057,
+              "normalization": 0.009518350001599174,
+              "emission": 0.0065384129993617535,
+              "validation": 0.046239018000051146,
+              "reporting": 0.011386329999368172
+            },
+            "parent_peak_rss_kib": 32212,
+            "largest_child_peak_rss_kib": 752908,
+            "source_hash": "ca11365b0c6b135165fc476ac1d912f1b41fadb5360eceff6b8b748d70bb32fb"
+          },
+          {
+            "trial": 2,
+            "seconds": 10.745,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 15,
+              "emitted_functions": 7,
+              "parseable_functions": 7,
+              "excluded_functions": 8,
+              "unresolved_functions": 0,
+              "discovered_bytes": 429,
+              "emitted_bytes": 388,
+              "parseable_bytes": 388,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 5,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 7,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 9.765122392000194,
+              "normalization": 0.009490166998148197,
+              "emission": 0.006556803000421496,
+              "validation": 0.046076575003098696,
+              "reporting": 0.013583168001787271
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 746016,
+            "source_hash": "ca11365b0c6b135165fc476ac1d912f1b41fadb5360eceff6b8b748d70bb32fb"
+          },
+          {
+            "trial": 3,
+            "seconds": 8.385,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 15,
+              "emitted_functions": 7,
+              "parseable_functions": 7,
+              "excluded_functions": 8,
+              "unresolved_functions": 0,
+              "discovered_bytes": 429,
+              "emitted_bytes": 388,
+              "parseable_bytes": 388,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 5,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 7,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 7.568417082999076,
+              "normalization": 0.008235419998527505,
+              "emission": 0.004618900995410513,
+              "validation": 0.06326065200119046,
+              "reporting": 0.012232105000293814
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 685952,
+            "source_hash": "ca11365b0c6b135165fc476ac1d912f1b41fadb5360eceff6b8b748d70bb32fb"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            0.868,
+            0.918,
+            1.017
+          ],
+          "median": 0.918,
+          "min": 0.868,
+          "max": 1.017
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 0.868,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 15,
+              "emitted_functions": 7,
+              "parseable_functions": 7,
+              "excluded_functions": 8,
+              "unresolved_functions": 0,
+              "discovered_bytes": 429,
+              "emitted_bytes": 388,
+              "parseable_bytes": 388,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 5,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.000572437002119841,
+              "normalization": 0.0014009449987497646,
+              "emission": 0.00548258100025123,
+              "validation": 0.0454853679984808,
+              "reporting": 0.014648485001089284
+            },
+            "parent_peak_rss_kib": 32720,
+            "largest_child_peak_rss_kib": 32560,
+            "source_hash": "ca11365b0c6b135165fc476ac1d912f1b41fadb5360eceff6b8b748d70bb32fb"
+          },
+          {
+            "trial": 2,
+            "seconds": 0.918,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 15,
+              "emitted_functions": 7,
+              "parseable_functions": 7,
+              "excluded_functions": 8,
+              "unresolved_functions": 0,
+              "discovered_bytes": 429,
+              "emitted_bytes": 388,
+              "parseable_bytes": 388,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 5,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.0004938269994454458,
+              "normalization": 0.0018602620002639014,
+              "emission": 0.00613199699728284,
+              "validation": 0.045854788997530704,
+              "reporting": 0.010807458002091153
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 32596,
+            "source_hash": "ca11365b0c6b135165fc476ac1d912f1b41fadb5360eceff6b8b748d70bb32fb"
+          },
+          {
+            "trial": 3,
+            "seconds": 1.017,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 15,
+              "emitted_functions": 7,
+              "parseable_functions": 7,
+              "excluded_functions": 8,
+              "unresolved_functions": 0,
+              "discovered_bytes": 429,
+              "emitted_bytes": 388,
+              "parseable_bytes": 388,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 2,
+              "parse_errors": 0,
+              "type_errors": 5,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.0004945719992974773,
+              "normalization": 0.001509975001681596,
+              "emission": 0.011114706998341717,
+              "validation": 0.0387433180003427,
+              "reporting": 0.013555828998505604
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 32464,
+            "source_hash": "ca11365b0c6b135165fc476ac1d912f1b41fadb5360eceff6b8b748d70bb32fb"
+          }
+        ]
+      }
+    },
+    {
+      "case": "buried_treasure",
+      "backend": "radare2",
+      "cold": {
+        "seconds": {
+          "samples": [
+            8.94,
+            8.54,
+            7.833
+          ],
+          "median": 8.54,
+          "min": 7.833,
+          "max": 8.94
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 8.94,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 55,
+              "emitted_functions": 55,
+              "parseable_functions": 55,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11040,
+              "emitted_bytes": 11040,
+              "parseable_bytes": 11040,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 671,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 55,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 4.680014149002091,
+              "normalization": 0.09360363399900962,
+              "emission": 0.05951452999943285,
+              "validation": 0.2968440719996579,
+              "reporting": 0.0217192519994569
+            },
+            "parent_peak_rss_kib": 50524,
+            "largest_child_peak_rss_kib": 179488,
+            "source_hash": "30d1410dac3969cfd0e79f0f8a1fd5f2944e9232063a39535988d0619dcf4a78"
+          },
+          {
+            "trial": 2,
+            "seconds": 8.54,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 55,
+              "emitted_functions": 55,
+              "parseable_functions": 55,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11040,
+              "emitted_bytes": 11040,
+              "parseable_bytes": 11040,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 671,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 55,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 4.198480979001033,
+              "normalization": 0.08709700899999007,
+              "emission": 0.058876908999081934,
+              "validation": 0.27151499899991904,
+              "reporting": 0.02359114999853773
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 179916,
+            "source_hash": "30d1410dac3969cfd0e79f0f8a1fd5f2944e9232063a39535988d0619dcf4a78"
+          },
+          {
+            "trial": 3,
+            "seconds": 7.833,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 55,
+              "emitted_functions": 55,
+              "parseable_functions": 55,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11040,
+              "emitted_bytes": 11040,
+              "parseable_bytes": 11040,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 671,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 55,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 3.727895814998192,
+              "normalization": 0.08454938199429307,
+              "emission": 0.12775991600210546,
+              "validation": 0.2738504150038352,
+              "reporting": 0.01634242099680705
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 180016,
+            "source_hash": "30d1410dac3969cfd0e79f0f8a1fd5f2944e9232063a39535988d0619dcf4a78"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            4.478,
+            4.327,
+            4.525
+          ],
+          "median": 4.478,
+          "min": 4.327,
+          "max": 4.525
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 4.478,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 55,
+              "emitted_functions": 55,
+              "parseable_functions": 55,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11040,
+              "emitted_bytes": 11040,
+              "parseable_bytes": 11040,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 671,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.037463928001670865,
+              "normalization": 0.061068803999660304,
+              "emission": 0.06095985900174128,
+              "validation": 0.26441218300169567,
+              "reporting": 0.01846094299980905
+            },
+            "parent_peak_rss_kib": 49408,
+            "largest_child_peak_rss_kib": 49088,
+            "source_hash": "30d1410dac3969cfd0e79f0f8a1fd5f2944e9232063a39535988d0619dcf4a78"
+          },
+          {
+            "trial": 2,
+            "seconds": 4.327,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 55,
+              "emitted_functions": 55,
+              "parseable_functions": 55,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11040,
+              "emitted_bytes": 11040,
+              "parseable_bytes": 11040,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 671,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.03446211199843674,
+              "normalization": 0.054813177997857565,
+              "emission": 0.05520050899940543,
+              "validation": 0.29952617500021006,
+              "reporting": 0.0228517279974767
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 49436,
+            "source_hash": "30d1410dac3969cfd0e79f0f8a1fd5f2944e9232063a39535988d0619dcf4a78"
+          },
+          {
+            "trial": 3,
+            "seconds": 4.525,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 55,
+              "emitted_functions": 55,
+              "parseable_functions": 55,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11040,
+              "emitted_bytes": 11040,
+              "parseable_bytes": 11040,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 671,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.029701072999159805,
+              "normalization": 0.04786464700009674,
+              "emission": 0.050868408994574565,
+              "validation": 0.227587326997309,
+              "reporting": 0.01740479400177719
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 49312,
+            "source_hash": "30d1410dac3969cfd0e79f0f8a1fd5f2944e9232063a39535988d0619dcf4a78"
+          }
+        ]
+      }
+    },
+    {
+      "case": "buried_treasure",
+      "backend": "ghidra",
+      "cold": {
+        "seconds": {
+          "samples": [
+            12.399,
+            12.049,
+            9.537
+          ],
+          "median": 12.049,
+          "min": 9.537,
+          "max": 12.399
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 12.399,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 67,
+              "emitted_functions": 67,
+              "parseable_functions": 67,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11414,
+              "emitted_bytes": 11414,
+              "parseable_bytes": 11414,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 288,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 67,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 11.287331948002247,
+              "normalization": 0.05063976100063883,
+              "emission": 0.019950025001890026,
+              "validation": 0.10372688799907337,
+              "reporting": 0.014098586001637159
+            },
+            "parent_peak_rss_kib": 33296,
+            "largest_child_peak_rss_kib": 987440,
+            "source_hash": "015653928b225e3be94bbc8c3fc5b772a79fd25e64836f749b1982505c360498"
+          },
+          {
+            "trial": 2,
+            "seconds": 12.049,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 67,
+              "emitted_functions": 67,
+              "parseable_functions": 67,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11414,
+              "emitted_bytes": 11414,
+              "parseable_bytes": 11414,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 288,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 67,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 11.032229070999165,
+              "normalization": 0.051977512001030846,
+              "emission": 0.021963987001072383,
+              "validation": 0.09706367400212912,
+              "reporting": 0.015242330999171827
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 868336,
+            "source_hash": "015653928b225e3be94bbc8c3fc5b772a79fd25e64836f749b1982505c360498"
+          },
+          {
+            "trial": 3,
+            "seconds": 9.537,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 67,
+              "emitted_functions": 67,
+              "parseable_functions": 67,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11414,
+              "emitted_bytes": 11414,
+              "parseable_bytes": 11414,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 288,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 67,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 8.591999031996238,
+              "normalization": 0.04677293700660812,
+              "emission": 0.03202024600614095,
+              "validation": 0.1641418400031398,
+              "reporting": 0.012038382999890018
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 848216,
+            "source_hash": "015653928b225e3be94bbc8c3fc5b772a79fd25e64836f749b1982505c360498"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            1.069,
+            1.019,
+            1.067
+          ],
+          "median": 1.067,
+          "min": 1.019,
+          "max": 1.069
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 1.069,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 67,
+              "emitted_functions": 67,
+              "parseable_functions": 67,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11414,
+              "emitted_bytes": 11414,
+              "parseable_bytes": 11414,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 288,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.001902449999761302,
+              "normalization": 0.02817822599899955,
+              "emission": 0.02335084800142795,
+              "validation": 0.09766191299786442,
+              "reporting": 0.01445899600003031
+            },
+            "parent_peak_rss_kib": 33336,
+            "largest_child_peak_rss_kib": 33176,
+            "source_hash": "015653928b225e3be94bbc8c3fc5b772a79fd25e64836f749b1982505c360498"
+          },
+          {
+            "trial": 2,
+            "seconds": 1.019,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 67,
+              "emitted_functions": 67,
+              "parseable_functions": 67,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11414,
+              "emitted_bytes": 11414,
+              "parseable_bytes": 11414,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 288,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.0017251009994652122,
+              "normalization": 0.025034070000401698,
+              "emission": 0.01968033899902366,
+              "validation": 0.100863929001207,
+              "reporting": 0.015925990999676287
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 33172,
+            "source_hash": "015653928b225e3be94bbc8c3fc5b772a79fd25e64836f749b1982505c360498"
+          },
+          {
+            "trial": 3,
+            "seconds": 1.067,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 67,
+              "emitted_functions": 67,
+              "parseable_functions": 67,
+              "excluded_functions": 0,
+              "unresolved_functions": 0,
+              "discovered_bytes": 11414,
+              "emitted_bytes": 11414,
+              "parseable_bytes": 11414,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 3,
+              "parse_errors": 0,
+              "type_errors": 288,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.001585009005793836,
+              "normalization": 0.023085937995347194,
+              "emission": 0.017297559999860823,
+              "validation": 0.1016547740000533,
+              "reporting": 0.014980286003265064
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 33052,
+            "source_hash": "015653928b225e3be94bbc8c3fc5b772a79fd25e64836f749b1982505c360498"
+          }
+        ]
+      }
+    },
+    {
+      "case": "wpa_cli",
+      "backend": "radare2",
+      "cold": {
+        "seconds": {
+          "samples": [
+            12.447,
+            13.253,
+            12.302
+          ],
+          "median": 12.447,
+          "min": 12.302,
+          "max": 13.253
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 12.447,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 310,
+              "emitted_functions": 208,
+              "parseable_functions": 208,
+              "excluded_functions": 102,
+              "unresolved_functions": 0,
+              "discovered_bytes": 34992,
+              "emitted_bytes": 33360,
+              "parseable_bytes": 33360,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 13,
+              "parse_errors": 0,
+              "type_errors": 1605,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 208,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 8.499457358000654,
+              "normalization": 0.13820690699867555,
+              "emission": 0.05289791099858121,
+              "validation": 0.3841473180000321,
+              "reporting": 0.024546512999222614
+            },
+            "parent_peak_rss_kib": 35808,
+            "largest_child_peak_rss_kib": 245304,
+            "source_hash": "35c5c1cb73e4dc350629dd5bf35d5a1b2c25fc912f0d9989f621d64af2839ea7"
+          },
+          {
+            "trial": 2,
+            "seconds": 13.253,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 310,
+              "emitted_functions": 208,
+              "parseable_functions": 208,
+              "excluded_functions": 102,
+              "unresolved_functions": 0,
+              "discovered_bytes": 34992,
+              "emitted_bytes": 33360,
+              "parseable_bytes": 33360,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 13,
+              "parse_errors": 0,
+              "type_errors": 1605,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 208,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 8.751192531002744,
+              "normalization": 0.1351666459995613,
+              "emission": 0.04990067900143913,
+              "validation": 0.3866240579991427,
+              "reporting": 0.03016538900192245
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 245668,
+            "source_hash": "35c5c1cb73e4dc350629dd5bf35d5a1b2c25fc912f0d9989f621d64af2839ea7"
+          },
+          {
+            "trial": 3,
+            "seconds": 12.302,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 310,
+              "emitted_functions": 208,
+              "parseable_functions": 208,
+              "excluded_functions": 102,
+              "unresolved_functions": 0,
+              "discovered_bytes": 34992,
+              "emitted_bytes": 33360,
+              "parseable_bytes": 33360,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 13,
+              "parse_errors": 0,
+              "type_errors": 1605,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 208,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 7.329561610997189,
+              "normalization": 0.1204317820011056,
+              "emission": 0.11138859500351828,
+              "validation": 0.35154267300094943,
+              "reporting": 0.02056053400156088
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 245672,
+            "source_hash": "35c5c1cb73e4dc350629dd5bf35d5a1b2c25fc912f0d9989f621d64af2839ea7"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            4.227,
+            4.328,
+            4.126
+          ],
+          "median": 4.227,
+          "min": 4.126,
+          "max": 4.328
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 4.227,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 310,
+              "emitted_functions": 208,
+              "parseable_functions": 208,
+              "excluded_functions": 102,
+              "unresolved_functions": 0,
+              "discovered_bytes": 34992,
+              "emitted_bytes": 33360,
+              "parseable_bytes": 33360,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 13,
+              "parse_errors": 0,
+              "type_errors": 1605,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.005098695000924636,
+              "normalization": 0.06819455799995922,
+              "emission": 0.05095256300046458,
+              "validation": 0.3923367989991675,
+              "reporting": 0.023465898000722518
+            },
+            "parent_peak_rss_kib": 36000,
+            "largest_child_peak_rss_kib": 35360,
+            "source_hash": "35c5c1cb73e4dc350629dd5bf35d5a1b2c25fc912f0d9989f621d64af2839ea7"
+          },
+          {
+            "trial": 2,
+            "seconds": 4.328,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 310,
+              "emitted_functions": 208,
+              "parseable_functions": 208,
+              "excluded_functions": 102,
+              "unresolved_functions": 0,
+              "discovered_bytes": 34992,
+              "emitted_bytes": 33360,
+              "parseable_bytes": 33360,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 13,
+              "parse_errors": 0,
+              "type_errors": 1605,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.006216490000952035,
+              "normalization": 0.07405788599862717,
+              "emission": 0.048106054000527365,
+              "validation": 0.37653839999984484,
+              "reporting": 0.033652153997536516
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 34716,
+            "source_hash": "35c5c1cb73e4dc350629dd5bf35d5a1b2c25fc912f0d9989f621d64af2839ea7"
+          },
+          {
+            "trial": 3,
+            "seconds": 4.126,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 310,
+              "emitted_functions": 208,
+              "parseable_functions": 208,
+              "excluded_functions": 102,
+              "unresolved_functions": 0,
+              "discovered_bytes": 34992,
+              "emitted_bytes": 33360,
+              "parseable_bytes": 33360,
+              "complete": true,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 13,
+              "parse_errors": 0,
+              "type_errors": 1605,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.004827575001399964,
+              "normalization": 0.06398629299656022,
+              "emission": 0.044030285003827885,
+              "validation": 0.38228484200226376,
+              "reporting": 0.023844600000302307
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 34672,
+            "source_hash": "35c5c1cb73e4dc350629dd5bf35d5a1b2c25fc912f0d9989f621d64af2839ea7"
+          }
+        ]
+      }
+    },
+    {
+      "case": "wpa_cli",
+      "backend": "ghidra",
+      "cold": {
+        "seconds": {
+          "samples": [
+            17.262,
+            17.864,
+            14.047
+          ],
+          "median": 17.262,
+          "min": 14.047,
+          "max": 17.864
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 17.262,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 404,
+              "emitted_functions": 196,
+              "parseable_functions": 196,
+              "excluded_functions": 208,
+              "unresolved_functions": 0,
+              "discovered_bytes": 32323,
+              "emitted_bytes": 30564,
+              "parseable_bytes": 30564,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 460,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 196,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 15.825830757999938,
+              "normalization": 0.12952196300102514,
+              "emission": 0.04478685700087226,
+              "validation": 0.38834798699826933,
+              "reporting": 0.023732616999041056
+            },
+            "parent_peak_rss_kib": 35336,
+            "largest_child_peak_rss_kib": 1128236,
+            "source_hash": "cb2c562132bfd463da3a271b128599cd193f068de340ba8eca2b0146a6ca6f0e"
+          },
+          {
+            "trial": 2,
+            "seconds": 17.864,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 404,
+              "emitted_functions": 196,
+              "parseable_functions": 196,
+              "excluded_functions": 208,
+              "unresolved_functions": 0,
+              "discovered_bytes": 32323,
+              "emitted_bytes": 30564,
+              "parseable_bytes": 30564,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 460,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 196,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 16.35913514099957,
+              "normalization": 0.13460179300091113,
+              "emission": 0.04879699400044046,
+              "validation": 0.3883316110004671,
+              "reporting": 0.021757505997811677
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 1113936,
+            "source_hash": "cb2c562132bfd463da3a271b128599cd193f068de340ba8eca2b0146a6ca6f0e"
+          },
+          {
+            "trial": 3,
+            "seconds": 14.047,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 404,
+              "emitted_functions": 196,
+              "parseable_functions": 196,
+              "excluded_functions": 208,
+              "unresolved_functions": 0,
+              "discovered_bytes": 32323,
+              "emitted_bytes": 30564,
+              "parseable_bytes": 30564,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 460,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 196,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 12.670461893998436,
+              "normalization": 0.12348349300009431,
+              "emission": 0.03838538800482638,
+              "validation": 0.3351104819957982,
+              "reporting": 0.021825768999406137
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 1109072,
+            "source_hash": "cb2c562132bfd463da3a271b128599cd193f068de340ba8eca2b0146a6ca6f0e"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            1.469,
+            1.52,
+            1.268
+          ],
+          "median": 1.469,
+          "min": 1.268,
+          "max": 1.52
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 1.469,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 404,
+              "emitted_functions": 196,
+              "parseable_functions": 196,
+              "excluded_functions": 208,
+              "unresolved_functions": 0,
+              "discovered_bytes": 32323,
+              "emitted_bytes": 30564,
+              "parseable_bytes": 30564,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 460,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.006293571001151577,
+              "normalization": 0.09250292599972454,
+              "emission": 0.040053548000287265,
+              "validation": 0.3758103360014502,
+              "reporting": 0.0204816209989076
+            },
+            "parent_peak_rss_kib": 36160,
+            "largest_child_peak_rss_kib": 36160,
+            "source_hash": "cb2c562132bfd463da3a271b128599cd193f068de340ba8eca2b0146a6ca6f0e"
+          },
+          {
+            "trial": 2,
+            "seconds": 1.52,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 404,
+              "emitted_functions": 196,
+              "parseable_functions": 196,
+              "excluded_functions": 208,
+              "unresolved_functions": 0,
+              "discovered_bytes": 32323,
+              "emitted_bytes": 30564,
+              "parseable_bytes": 30564,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 460,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.0070202229981077835,
+              "normalization": 0.09165971200127387,
+              "emission": 0.04255559800003539,
+              "validation": 0.38658310000027996,
+              "reporting": 0.022893836998264305
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 36448,
+            "source_hash": "cb2c562132bfd463da3a271b128599cd193f068de340ba8eca2b0146a6ca6f0e"
+          },
+          {
+            "trial": 3,
+            "seconds": 1.268,
+            "exit_code": 0,
+            "coverage": {
+              "discovered_functions": 404,
+              "emitted_functions": 196,
+              "parseable_functions": 196,
+              "excluded_functions": 208,
+              "unresolved_functions": 0,
+              "discovered_bytes": 32323,
+              "emitted_bytes": 30564,
+              "parseable_bytes": 30564,
+              "complete": true,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 12,
+              "parse_errors": 0,
+              "type_errors": 460,
+              "is_parseable": true
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.006503814998723101,
+              "normalization": 0.084362173001864,
+              "emission": 0.04029677600192372,
+              "validation": 0.3738414660037961,
+              "reporting": 0.02464008700189879
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 36452,
+            "source_hash": "cb2c562132bfd463da3a271b128599cd193f068de340ba8eca2b0146a6ca6f0e"
+          }
+        ]
+      }
+    },
+    {
+      "case": "arsenal",
+      "backend": "radare2",
+      "cold": {
+        "seconds": {
+          "samples": [
+            236.581,
+            176.537,
+            169.443
+          ],
+          "median": 176.537,
+          "min": 169.443,
+          "max": 236.581
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 236.581,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 875,
+              "emitted_functions": 875,
+              "parseable_functions": 458,
+              "excluded_functions": 0,
+              "unresolved_functions": 417,
+              "discovered_bytes": 592844,
+              "emitted_bytes": 592844,
+              "parseable_bytes": 427812,
+              "complete": false,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 35,
+              "parse_errors": 43,
+              "type_errors": 28330,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 875,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 226.12575016700066,
+              "normalization": 3.049034063998988,
+              "emission": 1.084161270999175,
+              "validation": 2.1441390569998475,
+              "reporting": 0.2067792920024658
+            },
+            "parent_peak_rss_kib": 79976,
+            "largest_child_peak_rss_kib": 284276,
+            "source_hash": "94080ff959c0f958bd5895decae2e09c6a4a4225bfe527c244c91234198cbd8d"
+          },
+          {
+            "trial": 2,
+            "seconds": 176.537,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 875,
+              "emitted_functions": 875,
+              "parseable_functions": 458,
+              "excluded_functions": 0,
+              "unresolved_functions": 417,
+              "discovered_bytes": 592844,
+              "emitted_bytes": 592844,
+              "parseable_bytes": 427812,
+              "complete": false,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 35,
+              "parse_errors": 43,
+              "type_errors": 28330,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 875,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 166.79783209499874,
+              "normalization": 2.692388231997029,
+              "emission": 0.953879341002903,
+              "validation": 1.8594317660026718,
+              "reporting": 0.17590205500164302
+            },
+            "parent_peak_rss_kib": 80204,
+            "largest_child_peak_rss_kib": 284300,
+            "source_hash": "94080ff959c0f958bd5895decae2e09c6a4a4225bfe527c244c91234198cbd8d"
+          },
+          {
+            "trial": 3,
+            "seconds": 169.443,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 875,
+              "emitted_functions": 875,
+              "parseable_functions": 458,
+              "excluded_functions": 0,
+              "unresolved_functions": 417,
+              "discovered_bytes": 592844,
+              "emitted_bytes": 592844,
+              "parseable_bytes": 427812,
+              "complete": false,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 35,
+              "parse_errors": 43,
+              "type_errors": 28330,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 875,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 160.02207353000267,
+              "normalization": 2.6996773650025716,
+              "emission": 0.9570145839970792,
+              "validation": 1.971798138001759,
+              "reporting": 0.16167585399671225
+            },
+            "parent_peak_rss_kib": 80128,
+            "largest_child_peak_rss_kib": 284324,
+            "source_hash": "94080ff959c0f958bd5895decae2e09c6a4a4225bfe527c244c91234198cbd8d"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            8.94,
+            7.783,
+            8.286
+          ],
+          "median": 8.286,
+          "min": 7.783,
+          "max": 8.94
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 8.94,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 875,
+              "emitted_functions": 875,
+              "parseable_functions": 458,
+              "excluded_functions": 0,
+              "unresolved_functions": 417,
+              "discovered_bytes": 592844,
+              "emitted_bytes": 592844,
+              "parseable_bytes": 427812,
+              "complete": false,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 35,
+              "parse_errors": 43,
+              "type_errors": 28330,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.07962859200051753,
+              "normalization": 1.385541261999606,
+              "emission": 1.053274635996786,
+              "validation": 2.0124515239986067,
+              "reporting": 0.2170269250018464
+            },
+            "parent_peak_rss_kib": 81056,
+            "largest_child_peak_rss_kib": 74656,
+            "source_hash": "94080ff959c0f958bd5895decae2e09c6a4a4225bfe527c244c91234198cbd8d"
+          },
+          {
+            "trial": 2,
+            "seconds": 7.783,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 875,
+              "emitted_functions": 875,
+              "parseable_functions": 458,
+              "excluded_functions": 0,
+              "unresolved_functions": 417,
+              "discovered_bytes": 592844,
+              "emitted_bytes": 592844,
+              "parseable_bytes": 427812,
+              "complete": false,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 35,
+              "parse_errors": 43,
+              "type_errors": 28330,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.06444374100101413,
+              "normalization": 1.170536348996393,
+              "emission": 0.9142386349994922,
+              "validation": 1.8683588709973264,
+              "reporting": 0.1929869960003998
+            },
+            "parent_peak_rss_kib": 81176,
+            "largest_child_peak_rss_kib": 74616,
+            "source_hash": "94080ff959c0f958bd5895decae2e09c6a4a4225bfe527c244c91234198cbd8d"
+          },
+          {
+            "trial": 3,
+            "seconds": 8.286,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 875,
+              "emitted_functions": 875,
+              "parseable_functions": 458,
+              "excluded_functions": 0,
+              "unresolved_functions": 417,
+              "discovered_bytes": 592844,
+              "emitted_bytes": 592844,
+              "parseable_bytes": 427812,
+              "complete": false,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 35,
+              "parse_errors": 43,
+              "type_errors": 28330,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.06448112399812089,
+              "normalization": 1.1914370720041916,
+              "emission": 0.9595507379999617,
+              "validation": 1.9690948130009929,
+              "reporting": 0.16782960199634545
+            },
+            "parent_peak_rss_kib": 81148,
+            "largest_child_peak_rss_kib": 74588,
+            "source_hash": "94080ff959c0f958bd5895decae2e09c6a4a4225bfe527c244c91234198cbd8d"
+          }
+        ]
+      }
+    },
+    {
+      "case": "arsenal",
+      "backend": "ghidra",
+      "cold": {
+        "seconds": {
+          "samples": [
+            78.534,
+            80.84,
+            57.755
+          ],
+          "median": 78.534,
+          "min": 57.755,
+          "max": 80.84
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 78.534,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 1004,
+              "emitted_functions": 999,
+              "parseable_functions": 441,
+              "excluded_functions": 5,
+              "unresolved_functions": 558,
+              "discovered_bytes": 387804,
+              "emitted_bytes": 387704,
+              "parseable_bytes": 188860,
+              "complete": false,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 17,
+              "parse_errors": 42,
+              "type_errors": 4316,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 999,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 72.34433766200164,
+              "normalization": 2.5873489270015853,
+              "emission": 0.43815039900073316,
+              "validation": 2.1538015410005755,
+              "reporting": 0.07560026999999536
+            },
+            "parent_peak_rss_kib": 52476,
+            "largest_child_peak_rss_kib": 2013188,
+            "source_hash": "145e5d0543f4da62eb0048883b5d4aeb7637a8dc52258c67365130ad297e53bf"
+          },
+          {
+            "trial": 2,
+            "seconds": 80.84,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 1004,
+              "emitted_functions": 999,
+              "parseable_functions": 441,
+              "excluded_functions": 5,
+              "unresolved_functions": 558,
+              "discovered_bytes": 387804,
+              "emitted_bytes": 387704,
+              "parseable_bytes": 188860,
+              "complete": false,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 17,
+              "parse_errors": 42,
+              "type_errors": 4316,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 999,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 74.40866577199995,
+              "normalization": 2.6915977120006573,
+              "emission": 0.4579955709996284,
+              "validation": 2.2251304119999986,
+              "reporting": 0.07701679700039676
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 2189736,
+            "source_hash": "145e5d0543f4da62eb0048883b5d4aeb7637a8dc52258c67365130ad297e53bf"
+          },
+          {
+            "trial": 3,
+            "seconds": 57.755,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 1004,
+              "emitted_functions": 999,
+              "parseable_functions": 441,
+              "excluded_functions": 5,
+              "unresolved_functions": 558,
+              "discovered_bytes": 387804,
+              "emitted_bytes": 387704,
+              "parseable_bytes": 188860,
+              "complete": false,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 17,
+              "parse_errors": 42,
+              "type_errors": 4316,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 999,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 51.97134027299762,
+              "normalization": 2.4904296749955392,
+              "emission": 0.4136769619944971,
+              "validation": 1.882339174997469,
+              "reporting": 0.07504693500231951
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 1325284,
+            "source_hash": "145e5d0543f4da62eb0048883b5d4aeb7637a8dc52258c67365130ad297e53bf"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            5.681,
+            5.882,
+            5.079
+          ],
+          "median": 5.681,
+          "min": 5.079,
+          "max": 5.882
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 5.681,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 1004,
+              "emitted_functions": 999,
+              "parseable_functions": 441,
+              "excluded_functions": 5,
+              "unresolved_functions": 558,
+              "discovered_bytes": 387804,
+              "emitted_bytes": 387704,
+              "parseable_bytes": 188860,
+              "complete": false,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 17,
+              "parse_errors": 42,
+              "type_errors": 4316,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.04026367199912784,
+              "normalization": 1.9833392159998766,
+              "emission": 0.462088299998868,
+              "validation": 2.1203290520024893,
+              "reporting": 0.06824654299998656
+            },
+            "parent_peak_rss_kib": 54728,
+            "largest_child_peak_rss_kib": 52808,
+            "source_hash": "145e5d0543f4da62eb0048883b5d4aeb7637a8dc52258c67365130ad297e53bf"
+          },
+          {
+            "trial": 2,
+            "seconds": 5.882,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 1004,
+              "emitted_functions": 999,
+              "parseable_functions": 441,
+              "excluded_functions": 5,
+              "unresolved_functions": 558,
+              "discovered_bytes": 387804,
+              "emitted_bytes": 387704,
+              "parseable_bytes": 188860,
+              "complete": false,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 17,
+              "parse_errors": 42,
+              "type_errors": 4316,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.036684136000985745,
+              "normalization": 2.075998633998097,
+              "emission": 0.4622115999991365,
+              "validation": 2.2912233429997286,
+              "reporting": 0.08115565000116476
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 52860,
+            "source_hash": "145e5d0543f4da62eb0048883b5d4aeb7637a8dc52258c67365130ad297e53bf"
+          },
+          {
+            "trial": 3,
+            "seconds": 5.079,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 1004,
+              "emitted_functions": 999,
+              "parseable_functions": 441,
+              "excluded_functions": 5,
+              "unresolved_functions": 558,
+              "discovered_bytes": 387804,
+              "emitted_bytes": 387704,
+              "parseable_bytes": 188860,
+              "complete": false,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 17,
+              "parse_errors": 42,
+              "type_errors": 4316,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.031725103995995596,
+              "normalization": 1.8768935879998025,
+              "emission": 0.40500118199997814,
+              "validation": 1.8995207199986908,
+              "reporting": 0.07400469500134932
+            },
+            "parent_peak_rss_kib": 54976,
+            "largest_child_peak_rss_kib": 52840,
+            "source_hash": "145e5d0543f4da62eb0048883b5d4aeb7637a8dc52258c67365130ad297e53bf"
+          }
+        ]
+      }
+    },
+    {
+      "case": "wpa_supplicant",
+      "backend": "radare2",
+      "cold": {
+        "seconds": {
+          "samples": [
+            90.723
+          ],
+          "median": 90.723,
+          "min": 90.723,
+          "max": 90.723
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 90.723,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 7032,
+              "emitted_functions": 0,
+              "parseable_functions": 0,
+              "excluded_functions": 7032,
+              "unresolved_functions": 6542,
+              "discovered_bytes": 2317196,
+              "emitted_bytes": 0,
+              "parseable_bytes": 0,
+              "complete": false,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 0,
+              "parse_errors": 4,
+              "type_errors": 2,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 6542,
+              "failures": 6542
+            },
+            "stages_seconds": {
+              "extraction": 86.78694344999894,
+              "normalization": 0.087500125002407,
+              "emission": 0.12956734899853473,
+              "validation": 0.02657006500157877,
+              "reporting": 0.04009748899989063
+            },
+            "parent_peak_rss_kib": 78972,
+            "largest_child_peak_rss_kib": 429760,
+            "source_hash": "091533476d60bb5cf4acc64cf07c49f643f2b1b91d88abdded7432356fdece55"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            432.572
+          ],
+          "median": 432.572,
+          "min": 432.572,
+          "max": 432.572
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 432.572,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 7032,
+              "emitted_functions": 6542,
+              "parseable_functions": 0,
+              "excluded_functions": 490,
+              "unresolved_functions": 6542,
+              "discovered_bytes": 2317196,
+              "emitted_bytes": 2311316,
+              "parseable_bytes": 0,
+              "complete": false,
+              "byte_coverage_basis": "function_address_extents"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 0,
+              "parse_errors": 4,
+              "type_errors": 2,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 6542,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 421.4058195389989,
+              "normalization": 4.925398540999595,
+              "emission": 1.978211783000006,
+              "validation": 0.043091913998068776,
+              "reporting": 0.25642301900006714
+            },
+            "parent_peak_rss_kib": 120988,
+            "largest_child_peak_rss_kib": 730172,
+            "source_hash": "b0358177bde82b7a92dfed710ab834b671639e194a62d8d79ca22f79ac51689c"
+          }
+        ]
+      }
+    },
+    {
+      "case": "wpa_supplicant",
+      "backend": "ghidra",
+      "cold": {
+        "seconds": {
+          "samples": [
+            327.978
+          ],
+          "median": 327.978,
+          "min": 327.978,
+          "max": 327.978
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 327.978,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 8330,
+              "emitted_functions": 7345,
+              "parseable_functions": 0,
+              "excluded_functions": 985,
+              "unresolved_functions": 7345,
+              "discovered_bytes": 2584206,
+              "emitted_bytes": 2577820,
+              "parseable_bytes": 0,
+              "complete": false,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 0,
+              "parse_errors": 12,
+              "type_errors": 9,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 0,
+              "function_cache_hits": 0,
+              "decompilations": 7345,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 258.8617917110023,
+              "normalization": 65.77168402100142,
+              "emission": 1.6517638910008827,
+              "validation": 0.05390556099882815,
+              "reporting": 0.29344593199857627
+            },
+            "parent_peak_rss_kib": 135936,
+            "largest_child_peak_rss_kib": 2236408,
+            "source_hash": "9539852791e23c8b9d57aebc00f153161264de5fc765d469f0a3fc624b44af3c"
+          }
+        ]
+      },
+      "resume": {
+        "seconds": {
+          "samples": [
+            69.958
+          ],
+          "median": 69.958,
+          "min": 69.958,
+          "max": 69.958
+        },
+        "invocations": [
+          {
+            "trial": 1,
+            "seconds": 69.958,
+            "exit_code": 1,
+            "coverage": {
+              "discovered_functions": 8330,
+              "emitted_functions": 7345,
+              "parseable_functions": 0,
+              "excluded_functions": 985,
+              "unresolved_functions": 7345,
+              "discovered_bytes": 2584206,
+              "emitted_bytes": 2577820,
+              "parseable_bytes": 0,
+              "complete": false,
+              "byte_coverage_basis": "native_address_ranges"
+            },
+            "validation": {
+              "compiler": "gcc",
+              "files_checked": 0,
+              "parse_errors": 12,
+              "type_errors": 9,
+              "is_parseable": false
+            },
+            "extraction": {
+              "binary_cache_hits": 1,
+              "function_cache_hits": 0,
+              "decompilations": 0,
+              "failures": 0
+            },
+            "stages_seconds": {
+              "extraction": 0.1881511630017485,
+              "normalization": 66.50576784999794,
+              "emission": 1.7407070540029963,
+              "validation": 0.04796751299727475,
+              "reporting": 0.2617262940002547
+            },
+            "parent_peak_rss_kib": 157256,
+            "largest_child_peak_rss_kib": 157256,
+            "source_hash": "9539852791e23c8b9d57aebc00f153161264de5fc765d469f0a3fc624b44af3c"
+          }
+        ]
+      }
+    }
+  ],
+  "source_fixture_compiles": [
+    {
+      "optimization": "O0",
+      "oracle": {
+        "functions": {
+          "0x401176": {
+            "name": "bench_copy_unchecked",
+            "size": 40
+          },
+          "0x40119e": {
+            "name": "bench_copy_bounded",
+            "size": 76
+          },
+          "0x4011ea": {
+            "name": "bench_format_unchecked",
+            "size": 31
+          },
+          "0x401209": {
+            "name": "bench_format_bounded",
+            "size": 36
+          },
+          "0x40122d": {
+            "name": "bench_alloc_product",
+            "size": 35
+          },
+          "0x401250": {
+            "name": "bench_alloc_guarded",
+            "size": 77
+          },
+          "0x40129d": {
+            "name": "bench_after_free",
+            "size": 33
+          },
+          "0x4012be": {
+            "name": "bench_command",
+            "size": 26
+          },
+          "0x4012d8": {
+            "name": "bench_indexed_write",
+            "size": 37
+          },
+          "0x4012fd": {
+            "name": "bench_signed_limit",
+            "size": 19
+          },
+          "0x401310": {
+            "name": "bench_unsigned_limit",
+            "size": 19
+          },
+          "0x401323": {
+            "name": "bench_record_update",
+            "size": 52
+          },
+          "0x401357": {
+            "name": "bench_checksum",
+            "size": 82
+          },
+          "0x4013a9": {
+            "name": "bench_indirect_call",
+            "size": 28
+          },
+          "0x4013c5": {
+            "name": "bench_dispatch",
+            "size": 127
+          },
+          "0x401444": {
+            "name": "bench_direct_chain",
+            "size": 57
+          },
+          "0x40147d": {
+            "name": "main",
+            "size": 442
+          }
+        },
+        "all_text_entries": [
+          "0x401090",
+          "0x4010c0",
+          "0x4010d0",
+          "0x401100",
+          "0x401140",
+          "0x401170",
+          "0x401176",
+          "0x40119e",
+          "0x4011ea",
+          "0x401209",
+          "0x40122d",
+          "0x401250",
+          "0x40129d",
+          "0x4012be",
+          "0x4012d8",
+          "0x4012fd",
+          "0x401310",
+          "0x401323",
+          "0x401357",
+          "0x4013a9",
+          "0x4013c5",
+          "0x401444",
+          "0x40147d"
+        ],
+        "text_range": [
+          4198544,
+          4199991
+        ],
+        "direct_edges": [
+          [
+            "bench_direct_chain",
+            "bench_copy_bounded"
+          ],
+          [
+            "bench_direct_chain",
+            "bench_signed_limit"
+          ],
+          [
+            "bench_dispatch",
+            "bench_command"
+          ],
+          [
+            "bench_dispatch",
+            "bench_copy_bounded"
+          ],
+          [
+            "bench_dispatch",
+            "bench_copy_unchecked"
+          ],
+          [
+            "bench_dispatch",
+            "bench_format_unchecked"
+          ],
+          [
+            "main",
+            "bench_after_free"
+          ],
+          [
+            "main",
+            "bench_alloc_guarded"
+          ],
+          [
+            "main",
+            "bench_alloc_product"
+          ],
+          [
+            "main",
+            "bench_checksum"
+          ],
+          [
+            "main",
+            "bench_command"
+          ],
+          [
+            "main",
+            "bench_copy_bounded"
+          ],
+          [
+            "main",
+            "bench_copy_unchecked"
+          ],
+          [
+            "main",
+            "bench_direct_chain"
+          ],
+          [
+            "main",
+            "bench_dispatch"
+          ],
+          [
+            "main",
+            "bench_format_bounded"
+          ],
+          [
+            "main",
+            "bench_format_unchecked"
+          ],
+          [
+            "main",
+            "bench_indexed_write"
+          ],
+          [
+            "main",
+            "bench_indirect_call"
+          ],
+          [
+            "main",
+            "bench_record_update"
+          ],
+          [
+            "main",
+            "bench_signed_limit"
+          ],
+          [
+            "main",
+            "bench_unsigned_limit"
+          ]
+        ],
+        "sink_edges": [
+          [
+            "bench_after_free",
+            "free"
+          ],
+          [
+            "bench_alloc_guarded",
+            "malloc"
+          ],
+          [
+            "bench_alloc_product",
+            "malloc"
+          ],
+          [
+            "bench_command",
+            "system"
+          ],
+          [
+            "bench_copy_bounded",
+            "memcpy"
+          ],
+          [
+            "bench_copy_unchecked",
+            "strcpy"
+          ],
+          [
+            "bench_format_bounded",
+            "printf"
+          ],
+          [
+            "bench_format_unchecked",
+            "printf"
+          ],
+          [
+            "main",
+            "free"
+          ]
+        ],
+        "compile_command": [
+          "gcc",
+          "-std=gnu17",
+          "-O0",
+          "-fno-builtin",
+          "-fno-stack-protector",
+          "-fno-pie",
+          "-no-pie",
+          "-fno-ipa-icf",
+          "-U_FORTIFY_SOURCE",
+          "-D_FORTIFY_SOURCE=0",
+          "/mnt/f/Development/clawmark-py/comparison_fixture.c",
+          "-o",
+          "/tmp/clawmark-backend-comparison-5bo25kk7/fixtures/fixture-O0-symbols"
+        ],
+        "source_sha256": "0da0c4ea2101737e30512e76d48bab3a0a72291220046ca98141218f9e762f65"
+      }
+    },
+    {
+      "optimization": "O2",
+      "oracle": {
+        "functions": {
+          "0x4010a0": {
+            "name": "main",
+            "size": 310
+          },
+          "0x4012e0": {
+            "name": "bench_signed_limit",
+            "size": 9
+          },
+          "0x4012f0": {
+            "name": "bench_copy_unchecked",
+            "size": 24
+          },
+          "0x401310": {
+            "name": "bench_copy_bounded",
+            "size": 54
+          },
+          "0x401350": {
+            "name": "bench_format_unchecked",
+            "size": 7
+          },
+          "0x401360": {
+            "name": "bench_format_bounded",
+            "size": 15
+          },
+          "0x401370": {
+            "name": "bench_alloc_product",
+            "size": 9
+          },
+          "0x401380": {
+            "name": "bench_alloc_guarded",
+            "size": 25
+          },
+          "0x4013a0": {
+            "name": "bench_after_free",
+            "size": 14
+          },
+          "0x4013b0": {
+            "name": "bench_command",
+            "size": 5
+          },
+          "0x4013c0": {
+            "name": "bench_indexed_write",
+            "size": 4
+          },
+          "0x4013d0": {
+            "name": "bench_unsigned_limit",
+            "size": 9
+          },
+          "0x4013e0": {
+            "name": "bench_record_update",
+            "size": 15
+          },
+          "0x4013f0": {
+            "name": "bench_checksum",
+            "size": 51
+          },
+          "0x401430": {
+            "name": "bench_indirect_call",
+            "size": 7
+          },
+          "0x401440": {
+            "name": "bench_dispatch",
+            "size": 88
+          },
+          "0x4014a0": {
+            "name": "bench_direct_chain",
+            "size": 22
+          }
+        },
+        "all_text_entries": [
+          "0x4010a0",
+          "0x4011e0",
+          "0x401210",
+          "0x401220",
+          "0x401250",
+          "0x401290",
+          "0x4012c0",
+          "0x4012e0",
+          "0x4012f0",
+          "0x401310",
+          "0x401350",
+          "0x401360",
+          "0x401370",
+          "0x401380",
+          "0x4013a0",
+          "0x4013b0",
+          "0x4013c0",
+          "0x4013d0",
+          "0x4013e0",
+          "0x4013f0",
+          "0x401430",
+          "0x401440",
+          "0x4014a0"
+        ],
+        "text_range": [
+          4198560,
+          4199606
+        ],
+        "direct_edges": [
+          [
+            "bench_direct_chain",
+            "bench_copy_bounded"
+          ],
+          [
+            "bench_direct_chain",
+            "bench_signed_limit"
+          ],
+          [
+            "bench_dispatch",
+            "bench_command"
+          ],
+          [
+            "bench_dispatch",
+            "bench_copy_bounded"
+          ],
+          [
+            "bench_dispatch",
+            "bench_copy_unchecked"
+          ],
+          [
+            "bench_dispatch",
+            "bench_format_unchecked"
+          ],
+          [
+            "main",
+            "bench_after_free"
+          ],
+          [
+            "main",
+            "bench_alloc_guarded"
+          ],
+          [
+            "main",
+            "bench_alloc_product"
+          ],
+          [
+            "main",
+            "bench_checksum"
+          ],
+          [
+            "main",
+            "bench_command"
+          ],
+          [
+            "main",
+            "bench_copy_bounded"
+          ],
+          [
+            "main",
+            "bench_copy_unchecked"
+          ],
+          [
+            "main",
+            "bench_direct_chain"
+          ],
+          [
+            "main",
+            "bench_dispatch"
+          ],
+          [
+            "main",
+            "bench_format_bounded"
+          ],
+          [
+            "main",
+            "bench_format_unchecked"
+          ],
+          [
+            "main",
+            "bench_indexed_write"
+          ],
+          [
+            "main",
+            "bench_indirect_call"
+          ],
+          [
+            "main",
+            "bench_record_update"
+          ],
+          [
+            "main",
+            "bench_signed_limit"
+          ],
+          [
+            "main",
+            "bench_unsigned_limit"
+          ]
+        ],
+        "sink_edges": [
+          [
+            "bench_after_free",
+            "free"
+          ],
+          [
+            "bench_alloc_guarded",
+            "malloc"
+          ],
+          [
+            "bench_alloc_product",
+            "malloc"
+          ],
+          [
+            "bench_command",
+            "system"
+          ],
+          [
+            "bench_copy_bounded",
+            "memcpy"
+          ],
+          [
+            "bench_copy_unchecked",
+            "strcpy"
+          ],
+          [
+            "bench_format_bounded",
+            "printf"
+          ],
+          [
+            "bench_format_unchecked",
+            "printf"
+          ],
+          [
+            "main",
+            "free"
+          ]
+        ],
+        "compile_command": [
+          "gcc",
+          "-std=gnu17",
+          "-O2",
+          "-fno-builtin",
+          "-fno-stack-protector",
+          "-fno-pie",
+          "-no-pie",
+          "-fno-ipa-icf",
+          "-U_FORTIFY_SOURCE",
+          "-D_FORTIFY_SOURCE=0",
+          "/mnt/f/Development/clawmark-py/comparison_fixture.c",
+          "-o",
+          "/tmp/clawmark-backend-comparison-5bo25kk7/fixtures/fixture-O2-symbols"
+        ],
+        "source_sha256": "0da0c4ea2101737e30512e76d48bab3a0a72291220046ca98141218f9e762f65"
+      }
+    }
+  ],
+  "source_fixture_accuracy": [
+    {
+      "case": "fixture-O0-symbols",
+      "backend": "radare2",
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 8,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 3,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O0-symbols",
+      "backend": "ghidra",
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 8,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 12,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O0-stripped",
+      "backend": "ghidra",
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "sink_argument_checks": {
+          "passed": 8,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 12,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O0-stripped",
+      "backend": "radare2",
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 21,
+          "missing": [
+            4198592,
+            4198656
+          ],
+          "extra": [],
+          "recall": 0.9130434782608695,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 8,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 3,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O2-symbols",
+      "backend": "radare2",
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 18,
+          "missing": [
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.8181818181818182,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 18,
+          "missing": [
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.8181818181818182,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 5,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 6,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O2-symbols",
+      "backend": "ghidra",
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 20,
+          "missing": [
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_command"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.9090909090909091,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 7,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 11,
+          "total": 17
+        },
+        "emitted_application_functions": 16
+      }
+    },
+    {
+      "case": "fixture-O2-stripped",
+      "backend": "ghidra",
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "sink_argument_checks": {
+          "passed": 7,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 11,
+          "total": 17
+        },
+        "emitted_application_functions": 16
+      }
+    },
+    {
+      "case": "fixture-O2-stripped",
+      "backend": "radare2",
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 21,
+          "missing": [
+            4198928,
+            4198992
+          ],
+          "extra": [],
+          "recall": 0.9130434782608695,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 18,
+          "missing": [
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.8181818181818182,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 18,
+          "missing": [
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.8181818181818182,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 5,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 6,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    }
+  ],
+  "option_probe_accuracy": [
+    {
+      "case": "fixture-O0-symbols",
+      "option": "radare2-casts",
+      "identity": {
+        "backend": "radare2",
+        "version": "radare2 5.9.7 32865 @ linux-x86-64",
+        "plugins": "4e83590c20e6f38546311c848ea9633c8651983e323e428e64e76e10b3d51a15",
+        "user_scripts": false,
+        "decompiler_options": {
+          "r2ghidra.casts": true
+        }
+      },
+      "local_gate_complete": false,
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 8,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 5,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O0-symbols",
+      "option": "ghidra-parameter-id",
+      "identity": {
+        "backend": "ghidra",
+        "version": "12.1.3",
+        "pyghidra": "3.1.0",
+        "revision": "8b4c91d4d5bd1549622bfbade0df199585b98365",
+        "worker_schema": 1,
+        "worker_sha256": "3bd805c4fea48e6453e725fc1bd993b9eb52f985c854cf5c409d5a8b9939feb4",
+        "analysis_options": {
+          "Decompiler Parameter ID": true
+        },
+        "analysis_timeout": 300,
+        "decompile_timeout": 60
+      },
+      "local_gate_complete": false,
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 8,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 12,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O0-stripped",
+      "option": "radare2-casts",
+      "identity": {
+        "backend": "radare2",
+        "version": "radare2 5.9.7 32865 @ linux-x86-64",
+        "plugins": "4e83590c20e6f38546311c848ea9633c8651983e323e428e64e76e10b3d51a15",
+        "user_scripts": false,
+        "decompiler_options": {
+          "r2ghidra.casts": true
+        }
+      },
+      "local_gate_complete": false,
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 21,
+          "missing": [
+            4198592,
+            4198656
+          ],
+          "extra": [],
+          "recall": 0.9130434782608695,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 8,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 5,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O0-stripped",
+      "option": "ghidra-parameter-id",
+      "identity": {
+        "backend": "ghidra",
+        "version": "12.1.3",
+        "pyghidra": "3.1.0",
+        "revision": "8b4c91d4d5bd1549622bfbade0df199585b98365",
+        "worker_schema": 1,
+        "worker_sha256": "3bd805c4fea48e6453e725fc1bd993b9eb52f985c854cf5c409d5a8b9939feb4",
+        "analysis_options": {
+          "Decompiler Parameter ID": true
+        },
+        "analysis_timeout": 300,
+        "decompile_timeout": 60
+      },
+      "local_gate_complete": false,
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "sink_argument_checks": {
+          "passed": 8,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 12,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O2-symbols",
+      "option": "radare2-casts",
+      "identity": {
+        "backend": "radare2",
+        "version": "radare2 5.9.7 32865 @ linux-x86-64",
+        "plugins": "4e83590c20e6f38546311c848ea9633c8651983e323e428e64e76e10b3d51a15",
+        "user_scripts": false,
+        "decompiler_options": {
+          "r2ghidra.casts": true
+        }
+      },
+      "local_gate_complete": false,
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 18,
+          "missing": [
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.8181818181818182,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 18,
+          "missing": [
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.8181818181818182,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 5,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 7,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O2-symbols",
+      "option": "ghidra-parameter-id",
+      "identity": {
+        "backend": "ghidra",
+        "version": "12.1.3",
+        "pyghidra": "3.1.0",
+        "revision": "8b4c91d4d5bd1549622bfbade0df199585b98365",
+        "worker_schema": 1,
+        "worker_sha256": "3bd805c4fea48e6453e725fc1bd993b9eb52f985c854cf5c409d5a8b9939feb4",
+        "analysis_options": {
+          "Decompiler Parameter ID": true
+        },
+        "analysis_timeout": 300,
+        "decompile_timeout": 60
+      },
+      "local_gate_complete": false,
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 20,
+          "missing": [
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_command"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.9090909090909091,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 7,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 11,
+          "total": 17
+        },
+        "emitted_application_functions": 16
+      }
+    },
+    {
+      "case": "fixture-O2-stripped",
+      "option": "radare2-casts",
+      "identity": {
+        "backend": "radare2",
+        "version": "radare2 5.9.7 32865 @ linux-x86-64",
+        "plugins": "4e83590c20e6f38546311c848ea9633c8651983e323e428e64e76e10b3d51a15",
+        "user_scripts": false,
+        "decompiler_options": {
+          "r2ghidra.casts": true
+        }
+      },
+      "local_gate_complete": false,
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 21,
+          "missing": [
+            4198928,
+            4198992
+          ],
+          "extra": [],
+          "recall": 0.9130434782608695,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 18,
+          "missing": [
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.8181818181818182,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 18,
+          "missing": [
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.8181818181818182,
+          "precision": 1.0
+        },
+        "sink_argument_checks": {
+          "passed": 5,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 7,
+          "total": 17
+        },
+        "emitted_application_functions": 17
+      }
+    },
+    {
+      "case": "fixture-O2-stripped",
+      "option": "ghidra-parameter-id",
+      "identity": {
+        "backend": "ghidra",
+        "version": "12.1.3",
+        "pyghidra": "3.1.0",
+        "revision": "8b4c91d4d5bd1549622bfbade0df199585b98365",
+        "worker_schema": 1,
+        "worker_sha256": "3bd805c4fea48e6453e725fc1bd993b9eb52f985c854cf5c409d5a8b9939feb4",
+        "analysis_options": {
+          "Decompiler Parameter ID": true
+        },
+        "analysis_timeout": 300,
+        "decompile_timeout": 60
+      },
+      "local_gate_complete": false,
+      "accuracy": {
+        "application_entries": {
+          "expected": 17,
+          "recovered": 17,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "text_entries": {
+          "expected": 23,
+          "recovered": 23,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "native_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "raw_c_direct_edges": {
+          "expected": 22,
+          "recovered": 22,
+          "missing": [],
+          "extra": [],
+          "recall": 1.0,
+          "precision": 1.0
+        },
+        "emitted_direct_edges": {
+          "expected": 22,
+          "recovered": 0,
+          "missing": [
+            [
+              "bench_direct_chain",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_direct_chain",
+              "bench_signed_limit"
+            ],
+            [
+              "bench_dispatch",
+              "bench_command"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_bounded"
+            ],
+            [
+              "bench_dispatch",
+              "bench_copy_unchecked"
+            ],
+            [
+              "bench_dispatch",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_after_free"
+            ],
+            [
+              "main",
+              "bench_alloc_guarded"
+            ],
+            [
+              "main",
+              "bench_alloc_product"
+            ],
+            [
+              "main",
+              "bench_checksum"
+            ],
+            [
+              "main",
+              "bench_command"
+            ],
+            [
+              "main",
+              "bench_copy_bounded"
+            ],
+            [
+              "main",
+              "bench_copy_unchecked"
+            ],
+            [
+              "main",
+              "bench_direct_chain"
+            ],
+            [
+              "main",
+              "bench_dispatch"
+            ],
+            [
+              "main",
+              "bench_format_bounded"
+            ],
+            [
+              "main",
+              "bench_format_unchecked"
+            ],
+            [
+              "main",
+              "bench_indexed_write"
+            ],
+            [
+              "main",
+              "bench_indirect_call"
+            ],
+            [
+              "main",
+              "bench_record_update"
+            ],
+            [
+              "main",
+              "bench_signed_limit"
+            ],
+            [
+              "main",
+              "bench_unsigned_limit"
+            ]
+          ],
+          "extra": [],
+          "recall": 0.0,
+          "precision": null
+        },
+        "sink_argument_checks": {
+          "passed": 7,
+          "total": 8
+        },
+        "strict_compiler_functions": {
+          "passed": 11,
+          "total": 17
+        },
+        "emitted_application_functions": 16
+      }
+    }
+  ],
+  "large_radare_extra_cache_hit": {
+    "case": "wpa_supplicant",
+    "backend": "radare2",
+    "mode": "cache-hit-after-continuation",
+    "seconds": 8.081,
+    "exit_code": 1,
+    "metrics": {
+      "attempts": 0,
+      "unfinished_attempts": 0,
+      "limit": 0,
+      "stop_reason": null,
+      "stages_seconds": {
+        "extraction": 0.17731713200191734,
+        "normalization": 2.0929345729964552,
+        "emission": 1.7547542200045427,
+        "validation": 0.03217526499793166,
+        "reporting": 0.185762393004552
+      },
+      "usage": {
+        "input_tokens": 0,
+        "input_tokens_reported": 0,
+        "input_tokens_complete": true,
+        "output_tokens": 0,
+        "output_tokens_reported": 0,
+        "output_tokens_complete": true,
+        "cost_usd": 0,
+        "cost_usd_reported": 0,
+        "cost_usd_complete": true,
+        "cached_input_tokens": 0,
+        "cached_input_tokens_reported": 0,
+        "cached_input_tokens_complete": true,
+        "reasoning_output_tokens": 0,
+        "reasoning_output_tokens_reported": 0,
+        "reasoning_output_tokens_complete": true
+      },
+      "requests": [],
+      "run_id": "70d752a90b9043418011dab8391c9675",
+      "extraction": {
+        "binary_cache_hits": 1,
+        "function_cache_hits": 0,
+        "decompilations": 0,
+        "failures": 0
+      },
+      "elapsed_seconds": 7.041931608997402,
+      "peak_rss_kib": 124040,
+      "child_peak_rss_kib": 124040
+    },
+    "source_hash": "b0358177bde82b7a92dfed710ab834b671639e194a62d8d79ca22f79ac51689c",
+    "unchanged_source": true,
+    "coverage": {
+      "discovered_functions": 7032,
+      "emitted_functions": 6542,
+      "parseable_functions": 0,
+      "excluded_functions": 490,
+      "unresolved_functions": 6542,
+      "discovered_bytes": 2317196,
+      "emitted_bytes": 2311316,
+      "parseable_bytes": 0,
+      "complete": false,
+      "byte_coverage_basis": "function_address_extents"
+    }
+  },
+  "large_ghidra_profile": {
+    "instrumented_wall_seconds": 84.022,
+    "unchanged_source": true,
+    "hotspots": [
+      {
+        "file": "reconstruction_pipeline.py",
+        "line": 405,
+        "function": "_normalize",
+        "calls": 1,
+        "own_seconds": 0.033631842,
+        "cumulative_seconds": 72.824601227
+      },
+      {
+        "file": "reconstructor.py",
+        "line": 1067,
+        "function": "_transform_c_syntax",
+        "calls": 14690,
+        "own_seconds": 5.582982923,
+        "cumulative_seconds": 67.35392938000001
+      },
+      {
+        "file": "reconstructor.py",
+        "line": 978,
+        "function": "apply_global_renames",
+        "calls": 7345,
+        "own_seconds": 0.012193203000000001,
+        "cumulative_seconds": 62.818495207000005
+      },
+      {
+        "file": "~",
+        "line": 0,
+        "function": "<method 'sub' of 're.Pattern' objects>",
+        "calls": 160923,
+        "own_seconds": 57.068635736000004,
+        "cumulative_seconds": 57.92274193
+      },
+      {
+        "file": "reconstructor.py",
+        "line": 952,
+        "function": "apply_function_renames",
+        "calls": 7345,
+        "own_seconds": 0.015401536,
+        "cumulative_seconds": 5.456692258
+      }
+    ]
+  },
+  "raw_report_paths": [
+    ".clawmark-cache/benchmarks/controlled-backend-comparison.json",
+    ".clawmark-cache/benchmarks/source-accuracy-comparison.json",
+    ".clawmark-cache/benchmarks/backend-options.json",
+    ".clawmark-cache/benchmarks/radare-large-cache-hit.json",
+    ".clawmark-cache/benchmarks/ghidra-large-profile.json"
+  ],
+  "artifact_roots": {
+    "corpus": "/tmp/clawmark-backend-comparison-84tea0mr",
+    "source_fixtures": "/tmp/clawmark-backend-comparison-5bo25kk7",
+    "option_probe": "/tmp/clawmark-option-probe-_68qc4zj"
+  }
+}
