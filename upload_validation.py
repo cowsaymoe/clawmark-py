@@ -1,0 +1,54 @@
+"""Revalidate the actual files before allowing them to leave the workspace."""
+
+import json
+from pathlib import Path
+
+import validator
+from reconstruction_store import file_hash
+from zeropath_client import PackagingError, _validate_scannable_project
+
+
+def validate_upload(project_dir: str, *, allow_partial: bool = False):
+    _validate_scannable_project(project_dir)
+    root = Path(project_dir).resolve()
+    try:
+        manifest = json.loads((root / "MANIFEST.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = {}
+    if not isinstance(manifest, dict):
+        manifest = {}
+    try:
+        report = validator.validate_project(str(root))
+    except validator.CompilerNotFound:
+        report = None
+    reasons = []
+    try:
+        state = json.loads(
+            (root / "RECONSTRUCTION_STATUS.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        state = {}
+    if not isinstance(state, dict) or state.get("complete") is not True:
+        reasons.append("reconstruction status is incomplete or unknown")
+    if report is None or not report.is_parseable:
+        reasons.append("source validation is unavailable or has blocking errors")
+    coverage = manifest.get("coverage")
+    if not isinstance(coverage, dict) or coverage.get("complete") is not True:
+        reasons.append("binary coverage is incomplete or unknown")
+    expected = manifest.get("source_hashes")
+    actual = {
+        str(p.relative_to(root)): file_hash(str(p))
+        for p in root.rglob("*")
+        if p.is_file()
+        and p.suffix in (".c", ".h")
+        and ".git" not in p.relative_to(root).parts
+    }
+    if not isinstance(expected, dict) or expected != actual:
+        reasons.append("source files differ from the provenance record")
+    if reasons:
+        message = "; ".join(reasons)
+        if not allow_partial:
+            raise PackagingError(
+                f"Upload stopped: {message}. Use --allow-partial to explicitly accept these gaps."
+            )
+        print(f"Partial upload explicitly enabled: {message}")

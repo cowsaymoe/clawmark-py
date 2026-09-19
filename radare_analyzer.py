@@ -3,6 +3,8 @@ import hashlib
 import os
 from typing import Dict, List
 import logging
+import signal
+from contextlib import contextmanager
 
 
 class RadareAnalyzer:
@@ -12,6 +14,55 @@ class RadareAnalyzer:
         self.r2 = None
         self.logger = logging.getLogger(__name__)
         self._decompiler_cmd = None  # cached decompiler command for session
+        self._function_records = {}
+
+    def identity(self) -> Dict:
+        import subprocess
+        from pathlib import Path
+        from reconstruction_store import file_hash, fingerprint
+
+        version = subprocess.run(
+            ["r2", "-v"], capture_output=True, text=True, timeout=10, check=True
+        )
+        plugins = {}
+        for setting in ("R2_USER_PLUGINS", "R2_LIBR_PLUGINS"):
+            result = subprocess.run(
+                ["r2", "-H", setting],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            for directory in result.stdout.splitlines():
+                for path in sorted(Path(directory).glob("*")):
+                    if path.is_file() and path.suffix in (".so", ".dylib", ".dll"):
+                        plugins[str(path.resolve())] = file_hash(str(path))
+        return {
+            "backend": "radare2",
+            "version": version.stdout.splitlines()[0],
+            "plugins": fingerprint(plugins),
+            "user_scripts": False,
+        }
+
+    @contextmanager
+    def deadline(self, seconds: int = 60):
+        """Bound a synchronous r2 transaction in the owning WSL thread."""
+
+        def expired(signum, frame):
+            # r2pipe catches ordinary exceptions inside its read loop. Killing
+            # the owned child makes that loop exit instead of swallowing the
+            # deadline and waiting forever. No sample process is executed.
+            if self.r2 is not None:
+                self.r2.process.kill()
+            raise TimeoutError(f"radare2 operation exceeded {seconds}s")
+
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
 
     @staticmethod
     def _integer(value, default=None):
@@ -72,9 +123,10 @@ class RadareAnalyzer:
             # A cached command belongs to the previous radare2 session. The
             # newly opened binary must probe its available decompiler again.
             self._decompiler_cmd = None
+            self._function_records = {}
 
             # Open binary with analysis
-            self.r2 = r2pipe.open(file_path, flags=["-2"])
+            self.r2 = r2pipe.open(file_path, flags=["-2", "-N"])
 
             if deep:
                 self.r2.cmd("aaaa")  # Full analysis with experimental passes
@@ -88,7 +140,7 @@ class RadareAnalyzer:
             self.logger.error(f"Failed to open binary {file_path}: {e}")
             if self.r2:
                 try:
-                    self.r2.quit()
+                    self.close()
                 except Exception:
                     pass
                 self.r2 = None
@@ -130,6 +182,14 @@ class RadareAnalyzer:
                     "file_size": self._integer(core_info.get("size"), 0),
                     "format": str(core_info.get("format") or ""),
                     "architecture": str(bin_info.get("arch") or ""),
+                    "bits": self._integer(bin_info.get("bits")),
+                    "endianness": bin_info.get("endian"),
+                    "os": bin_info.get("os"),
+                    "image_base": (
+                        hex(self._integer(bin_info.get("baddr")))
+                        if self._integer(bin_info.get("baddr")) is not None
+                        else None
+                    ),
                     "main_function": (
                         str(main_address) if main_address is not None else None
                     ),
@@ -171,6 +231,7 @@ class RadareAnalyzer:
                     )
                     continue
                 raw_name = func.get("name")
+                self._function_records[hex(offset)] = func
                 if not isinstance(raw_name, str) or not raw_name:
                     raw_name = f"fcn.{offset:08x}"
                 name = raw_name
@@ -347,10 +408,15 @@ class RadareAnalyzer:
             name = func.get("name", "")
             call_graph[name] = []
             try:
-                self.r2.cmd(f"s {self._address(func.get('address'))}")
-                func_info = self._dict_list(
-                    self.r2.cmdj("afij"), "call-graph function-details"
-                )
+                address = self._address(func.get("address"))
+                cached = self._function_records.get(address)
+                if cached is not None and "callrefs" in cached:
+                    func_info = [cached]
+                else:
+                    self.r2.cmd(f"s {address}")
+                    func_info = self._dict_list(
+                        self.r2.cmdj("afij"), "call-graph function-details"
+                    )
                 if not func_info:
                     continue
                 calls = []
@@ -669,6 +735,9 @@ class RadareAnalyzer:
     def close(self):
         """Close the radare2 session."""
         if self.r2:
-            self.r2.quit()
-            self.r2 = None
+            try:
+                with self.deadline(5):
+                    self.r2.quit()
+            finally:
+                self.r2 = None
         self._decompiler_cmd = None

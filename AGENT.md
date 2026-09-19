@@ -7,16 +7,17 @@ clones without `core.symlinks`.
 # ClawMark Introduction
 
 ClawMark is an AI-powered binary reverse-engineering CLI written in Python. It
-drives **radare2** (over `r2pipe`) to analyze a binary, then sends the extracted
-disassembly/decompilation to an **LLM provider** for interpretation. It has two
-modes:
+uses **headless Ghidra/PyGhidra** by default for reconstruction and scanning,
+with **radare2** available explicitly and used by the legacy `analyze` command,
+then applies an **LLM provider** only where the selected workflow needs it. Its
+commands are:
 
 - **`analyze`** — enumerate functions, identify each function's purpose, detect
   security vulnerabilities, and store everything in a SQLite database.
-- **`reconstruct`** — decompile the whole binary and emit a buildable, readable C
-  source project (AI-renamed functions/variables, inferred structs and types,
-  headers, Makefile/CMakeLists) whose purpose is to be fed to a source-level SAST
-  scanner.
+- **`reconstruct`** — decompile the binary and emit a C source project with recovered
+  names/types, headers, and build descriptions for a source-level SAST scanner.
+  Naming is opt-in and model repairs are diagnostic-driven; binary equivalence
+  or a clean native build is not guaranteed.
 - **`scan`** — `reconstruct`, then package the result as a git repository and
   submit it to ZeroPath SAST, writing findings back as SARIF.
 - **`upload`** — submit an existing reconstruction to ZeroPath without redoing the
@@ -35,14 +36,23 @@ runs through `python clawmark.py <command>`.
 | `radare_analyzer.py` | `RadareAnalyzer` — the **only** place that talks to radare2. Wraps `r2pipe` commands (`aaa`, `afl`, `pdf`, `pdc/pdd/pdg`, `is`, `iz`, `ii`, `iS`, …) and returns plain dicts/lists. |
 | `ai_analyzer.py` | `AIAnalyzer` — all LLM prompts (class-level `*_PROMPT` constants) and the calls built on them: vulnerability identification/classification, batch function renaming, variable renaming, function rewriting, type inference. |
 | `llm_provider.py` | Provider abstraction. `LLMProvider.chat()` is the single interface. Two families implement it: HTTP API clients (`HuggingFaceProvider`, `OpenAIProvider`, `AnthropicProvider`, `OllamaProvider`, `OpenAICompatibleProvider`) and local CLI subprocess drivers (`ClaudeCodeProvider`, `CodexProvider`, sharing `LocalCliProvider`). `create_provider()` selects one from config; `strip_json_fences()` is the shared unwrapper for models that fence their JSON. |
-| `reconstructor.py` | The reconstruction pipeline: `RenameMap` (rename bookkeeping + conflict resolution), `ProjectWriter` (file grouping, header/type/globals/string generation, build files), and `Reconstructor.run()` which orchestrates the numbered steps. Also owns the C-correctness helpers every emitted identifier and literal must pass through (`sanitize_c_identifier`, `strip_r2_prefix`, `escape_c_string`, `generate_intrinsics_header`) and the exclusion sets (`CRT_FUNCTIONS`, `LIBC_GLOBALS`, `RUNTIME_DECLARED`, `IMPORT_TO_HEADER`). Largest and most intricate file in the repo. |
-| `validator.py` | Syntax-checks emitted projects with `gcc -fsyntax-only` and splits diagnostics into **parse errors** (a scanner silently skips the file — real lost coverage) and **type errors** (expected in decompiled code, harmless). Renders `RECONSTRUCTION_REPORT.md`. Compile-only; never links or runs anything. |
-| `manifest.py` | `MANIFEST.json` — the provenance record mapping each emitted symbol and source file back to its original radare2 name, address, and size, plus every skipped function and why. This is what makes a scan finding at `src/main.c:42` traceable to an address. |
+| `reconstructor.py` | C emission and normalization: `RenameMap` (rename bookkeeping + conflict resolution), `ProjectWriter` (file grouping, header/type/globals/string generation, build files), and `Reconstructor.run()` which delegates to the staged pipeline. Also owns the C-correctness helpers every emitted identifier and literal must pass through (`sanitize_c_identifier`, `strip_r2_prefix`, `escape_c_string`, `generate_intrinsics_header`) and the exclusion sets (`CRT_FUNCTIONS`, `LIBC_GLOBALS`, `RUNTIME_DECLARED`, `IMPORT_TO_HEADER`). Largest and most intricate file in the repo. |
+| `validator.py` | Syntax-checks emitted projects with `gcc -fsyntax-only` and splits diagnostics into **parse errors** (a scanner silently skips the file — real lost coverage) and **other type diagnostics** (retained uncertainty; local validation does not prove scanner recall). Renders `RECONSTRUCTION_REPORT.md`. Compile-only; never links or runs anything. |
+| `manifest.py` | `MANIFEST.json` — the provenance record mapping each emitted symbol and source file back to its original backend name, address, and size, plus every skipped function and why. This is what makes a scan finding at `src/main.c:42` traceable to an address. |
 | `zeropath_client.py` | Packaging (`git init` + commit, `README.md`, `.gitignore`) and submission via the ZeroPath CLI. Also owns `GENERATED_CODE_MARKERS` / `EXCLUDED_DIRECTORY_NAMES` — see the warning under *Domain-specific guidelines*. |
 | `test_reconstructor.py` | Fast regression tests for the invariants that decide whether emitted C is usable by a scanner. Pure functions only — no radare2, no LLM, no network. |
+| `reconstruction_pipeline.py` | Extraction, normalization, opt-in naming, emission, validation, guarded repair, and provenance/metrics publication. |
+| `reconstruction_store.py` | Dedicated SQLite job/artifact store, content-addressed originals, locks, and journaled atomic export publication. Separate from the findings database. |
+| `llm_runtime.py`, `repair_guard.py` | Shared attempt budget/usage ledger, prompt byte limits, anchored edits, and conservative operation preservation. |
+| `binary_backend.py`, `ghidra_backend.py`, `ghidra_worker.py` | Backend contract, shared Ghidra default, and isolated PyGhidra worker with persistent native projects; see `GHIDRA.md`. |
+| `upload_validation.py` | Current validation, provenance hashes, coverage, and explicit partial-upload gating. |
+| `test_pipeline.py`, `test_backends.py` | Offline contracts plus opt-in native Ghidra reuse, writer lock, and crash-recovery checks. |
+| `benchmark_reconstruction.py` | Static cold/resume corpus measurements with no model requests or uploads. |
+| `compare_backends.py`, `comparison_fixture.c`, `test_comparison.py` | Paired backend timings and known-source entry/call/C-validity measurements; see `BACKEND_COMPARISON.md`. |
+| `probe_backend_options.py` | Isolated source-fixture accuracy probes for radare2 casts and Ghidra parameter analysis; not a timing benchmark. |
 | `database.py` | `BinaryDatabase` — SQLite schema and accessors for the `binaries`, `functions`, and `vulnerabilities` tables. |
 | `db_utils.py` | Standalone DB maintenance CLI: export to JSON, prune old rows, vacuum, stats. |
-| `setup.py` | **Not** a packaging file — an interactive install helper (checks Python version, installs radare2 and deps, writes `.env`). |
+| `setup.py` | **Not** a packaging file — installs Python dependencies, creates `.env`, and verifies the configured Ghidra/JDK launcher; `--backend radare2` installs/verifies radare2 instead. |
 | `test_clawmark.py` | Smoke test: compiles a deliberately vulnerable C program with `gcc`, runs `clawmark.py analyze` on it, and checks the output. Requires `gcc` and `radare2`. |
 | `.env.example` | Documents every supported environment variable. Copy to `.env`. |
 | `test_files/` | Sample binaries and an extracted rootfs used for manual testing. Third-party content — do not lint, refactor, or "fix" anything under here. |
@@ -52,29 +62,42 @@ stale `__pycache__` there; it has been deleted. Do not recreate it.
 
 ## The reconstruction pipeline
 
-`Reconstructor.run()` is written as explicitly numbered steps (`# ── Step N ──`),
-and that numbering is the spec: open binary with deep analysis → extract metadata
-(imports, strings, sections, data symbols, exports, relocations, detected types,
-string-flag map) → collect signatures → decompile every function → build the call
-graph → build the shared AI context → AI function renaming → backfill renames →
-apply renames → AI rewrite → AI type inference → read data-symbol bytes → write
-the project → validate that the output parses → write `MANIFEST.json` → summary.
-Keep the step comments accurate when you change the flow; they are how the next
-reader (human or agent) understands the pipeline without re-deriving it.
+`Reconstructor.run()` delegates to `ReconstructionPipeline.run()`. Its numbered
+stages are: extract/cache immutable facts -> normalize identities/declarations ->
+optional naming -> emit deterministic C and reuse accepted repairs -> validate
+headers then sources -> bounded diagnostic repairs -> publish provenance, coverage,
+status, and usage. Keep these stage comments accurate when changing the flow.
 
-Two steps are load-bearing in ways the code alone does not shout about. The
-**backfill** step guarantees every decompiled function has an entry in the
-`RenameMap` holding a legal C identifier — without it, functions the AI declines
-to rename keep raw names like `sym._init`, and a dot is not valid in a C
-identifier. The **validate** step is what stops a silent regression from shipping:
-decompiled C is never perfect, so the question is not "is it clean" but "does it
-parse", because a file that fails to parse is skipped by the scanner with no
-diagnostic at all.
+Every decompiled definition gets a valid, stable C identifier, including when no
+model is available. Originals stay in the cache. No default size filter may drop
+small or large bodies. Only confirmed import/linkage thunks are non-substantive
+exclusions; failed extraction and explicit minimum-size filters create gaps.
+Automatic grouping is capped at 100 functions or 256 KiB; an oversized function
+stays intact. `--single-file` explicitly overrides grouping.
 
-`scan` extends the pipeline with packaging and upload, and differs from
-`reconstruct` in one deliberate way: it *requires* the AI rewrite pass to succeed.
-Raw decompiler output parses poorly and wastes a scan, so when the provider is
-unreachable `scan` aborts instead of uploading. `reconstruct` stays lenient.
+The default request budget is 100 provider attempts per invocation, including
+retries, with one model worker. Backend access is serialized. Repairs use full
+source and uniquely anchored edits, preserve operands/operations, and must improve
+validation without introducing new blocking diagnostics. Two candidate rounds are
+allowed per function/dependency revision across resumes. Transport/configuration
+failures consume provider attempts, but do not permanently exhaust candidate rounds.
+Permanent provider failures stop scheduling; three exhausted transient jobs open
+the invocation's circuit. Prompt limits are bytes, not estimates of model tokens.
+
+`scan` and `upload` require current validation and complete recorded coverage;
+successful AI rewriting is not a prerequisite. Incomplete reconstruction retains
+artifacts and returns nonzero unless `--allow-partial` is explicit. Legacy unknown
+coverage also needs that override. `--resume` protects manual edits; `--force`
+replaces exported output only and retains expensive cached work. A publication
+journal makes a hard interruption distinguishable from unrecorded manual edits.
+
+Ghidra/PyGhidra is the default for `reconstruct` and `scan`, selected by the user
+after the backend comparison. `--backend radare2` remains available; radare2
+decompiler flags require it. Native Ghidra projects have one writer, bounded
+analysis/decompiler deadlines, and no sample execution. The original coverage
+parity target remains unmet; this default change does not waive validation or
+upload gates. See `IMPLEMENTATION_PLAN.md` and `BACKEND_COMPARISON.md` for evidence
+and remaining export improvements.
 
 ## Configuration
 
@@ -83,7 +106,11 @@ Configuration is environment-based, loaded via `python-dotenv` at CLI startup.
 `ollama`, `openai-compatible`, `claude-code`, `codex`), `AI_API_KEY` /
 `AI_MODEL` / `AI_BASE_URL` / `AI_CLI_PATH` configure it, and `DATABASE_PATH`,
 `LOG_LEVEL`, `API_TIMEOUT`, `MAX_RETRIES`, `MAX_FUNCTION_SIZE`,
-`MIN_FUNCTION_SIZE`, `ENABLE_DEEP_ANALYSIS`, `PARALLEL_ANALYSIS` tune behavior.
+`MIN_FUNCTION_SIZE`, and `ENABLE_DEEP_ANALYSIS` tune analysis behavior.
+`PARALLEL_ANALYSIS` is a legacy unused setting. Reconstruction uses
+`RECONSTRUCTION_CACHE_DIR`, `RECONSTRUCTION_DEEP_ANALYSIS`, `ANALYSIS_TIMEOUT`,
+`MAX_LLM_CALLS`, `LLM_WORKERS`, and the three prompt/context byte limits. Optional
+Ghidra settings and the paired toolchain are documented in `GHIDRA.md`.
 `HUGGINGFACE_TOKEN` and the `--hf-token` flag are legacy aliases for
 `AI_API_KEY`. When you add a setting, document it in `.env.example` in the same
 change.
@@ -107,14 +134,19 @@ Common invocations:
 
 ```bash
 python clawmark.py analyze <binary> [--force]
-python clawmark.py reconstruct <binary> -o ./out --force [--no-rename] [--no-rewrite] [--single-file] [--decompiler auto|pdc|pdd|pdg] [--min-function-size N]
+python clawmark.py reconstruct <binary> -o ./out --repair off --max-llm-calls 0
+python clawmark.py reconstruct <binary> -o ./out --resume --max-llm-calls 100
+python clawmark.py reconstruct <binary> --backend radare2 --decompiler pdg --repair off
 python clawmark.py scan <binary> [-o ./out] [--sarif out.sarif] [--strict] [--no-upload]
 python clawmark.py upload ./out [--sarif out.sarif]
 python clawmark.py list
 python clawmark.py export <binary> [--output report.json]
 python db_utils.py            # DB maintenance subcommands
 python test_reconstructor.py  # fast invariant tests (no radare2, no LLM, no network)
-python test_clawmark.py       # end-to-end smoke test (needs gcc + radare2)
+python -m unittest test_pipeline test_backends # offline contracts
+python -m unittest test_comparison # benchmark scoring contracts
+CLAWMARK_TEST_GHIDRA=1 python -m unittest test_backends # requires the pinned native toolchain
+python test_clawmark.py       # legacy smoke test; can make paid model calls
 ```
 
 `scan` and `upload` shell out to the ZeroPath CLI, which holds its own
@@ -125,8 +157,8 @@ speculatively; `scan --no-upload` exercises the whole pipeline locally.
 ## Linting
 
 `ruff` is the only linter/formatter, pinned in `requirements.txt`, with **no
-config file** — it runs on defaults. Run `ruff check .` and `ruff format .`
-before finishing a change, and keep `test_files/` out of scope. There is no CI in
+config file** — it runs on defaults. Run `ruff check . --exclude test_files --exclude samples` and
+`ruff format . --exclude test_files --exclude samples` before finishing a change. There is no CI in
 this repository, so the lint pass is yours to run; do not leave new lint errors
 behind.
 
@@ -315,11 +347,12 @@ saying "timed out". `AI_CLI_PATH` exists for the separate case of several instal
 on one machine (e.g. a Linux `claude` and a Windows `claude.exe` under WSL) where
 `PATH` resolves to the wrong one.
 
-**Cost and latency are real constraints.** Reconstruction issues one or more LLM
-calls per function, so a binary with hundreds of functions is expensive. Preserve
-batching (`rename_functions_batch`), respect `MAX_FUNCTION_SIZE`, and keep the
-`--no-rename` / `--no-rewrite` escape hatches working — they are how the tool
-stays usable on large binaries.
+**Cost and latency are real constraints.** Emit and validate before model work.
+Keep naming opt-in, full function inputs, prompt byte limits, cached decisions,
+shared retry-inclusive request budgets, and the provider circuit breaker. Never
+filter export coverage using an AI eligibility limit. Unknown provider usage is
+unknown, including interrupted requests; a request cap is not a dollar cap and
+cannot bound a CLI provider's internal model turns. Keep negative flag aliases.
 
 **Never run untrusted binaries.** Analysis is static: radare2 opens files for
 inspection only. Do not add code that executes, loads, or emulates a sample under
