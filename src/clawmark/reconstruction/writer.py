@@ -3,13 +3,8 @@ import re
 from collections import deque
 from clawmark.llm.runtime import utf8_prefix
 import logging
-from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Set, Tuple
-from tqdm import tqdm
-from colorama import Fore, Style
 
-from clawmark.reconstruction import manifest
-from clawmark.validation import compiler as validator
 from clawmark.backends.base import BinaryBackend
 from clawmark.llm.analyzer import AIAnalyzer
 
@@ -2625,37 +2620,11 @@ class ProjectWriter:
             f.write("\n".join(cmake))
 
 
-@dataclass(frozen=True)
-class RewriteOutcome:
-    """What the AI rewrite pass actually managed to do.
-
-    The counts are not bookkeeping: when the LLM provider is unreachable,
-    ``rewrite_function`` returns None for every function and the pipeline would
-    otherwise emit raw decompiler output and report success. Callers feeding a
-    SAST scanner need to be able to tell that apart from a real rewrite.
-    """
-
-    defines: Tuple[str, ...]
-    structs: Tuple[str, ...]
-    attempted: int
-    succeeded: int
-
-    @property
-    def failed(self) -> int:
-        return self.attempted - self.succeeded
-
-    @property
-    def mostly_failed(self) -> bool:
-        """True when less than half the functions were rewritten."""
-        return self.attempted > 0 and self.succeeded * 2 < self.attempted
-
-
 class Reconstructor:
     """Orchestrates the full binary reconstruction pipeline."""
 
-    def __init__(self, radare: BinaryBackend, ai_analyzer: Optional[AIAnalyzer]):
-        self.radare = radare
-        self.backend = radare
+    def __init__(self, backend: BinaryBackend, ai_analyzer: Optional[AIAnalyzer]):
+        self.backend = backend
         self.ai = ai_analyzer
         self.logger = logging.getLogger(__name__)
 
@@ -2668,10 +2637,7 @@ class Reconstructor:
         no_rewrite: bool = False,
         single_file: bool = False,
         force: bool = False,
-        max_function_size: int = 10000,
         min_function_size: int = DEFAULT_MIN_FUNCTION_SIZE,
-        require_rewrite: bool = False,
-        require_parseable: bool = True,
         *,
         resume: bool = False,
         cache_dir: str = ".clawmark-cache",
@@ -2683,11 +2649,7 @@ class Reconstructor:
         evidence: str = "basic",
         max_evidence_functions: int = 100,
     ) -> bool:
-        """Run resumable stages; model work is driven by validation diagnostics.
-
-        max_function_size remains accepted for API compatibility but never drops
-        exported bodies. require_rewrite is superseded by validation/coverage.
-        """
+        """Run resumable stages; model work is driven by validation diagnostics."""
         from clawmark.reconstruction.pipeline import ReconstructionPipeline
 
         return ReconstructionPipeline(self, ai_factory=ai_factory).run(
@@ -2708,157 +2670,6 @@ class Reconstructor:
             evidence=evidence,
             max_evidence_functions=max_evidence_functions,
         )
-
-    def _do_function_renaming(
-        self, decompiled: Dict[str, Dict], rename_map: RenameMap, context: str = ""
-    ):
-        """Batch-rename auto-generated function names via AI."""
-        # Collect functions that need renaming
-        to_rename = []
-        for func_name, data in decompiled.items():
-            if rename_map.should_rename_function(func_name):
-                to_rename.append({"name": func_name, "code": data["code"]})
-
-        if not to_rename:
-            print("  No auto-generated function names to rename.")
-            return
-
-        print(
-            f"{Fore.BLUE}Renaming {len(to_rename)} functions via AI...{Style.RESET_ALL}"
-        )
-
-        # Process in batches of 12
-        batch_size = 12
-        for i in tqdm(
-            range(0, len(to_rename), batch_size), desc="Function renaming", unit="batch"
-        ):
-            batch = to_rename[i : i + batch_size]
-            try:
-                renames = self.ai.rename_functions_batch(batch, context=context)
-                for old_name, new_name in renames.items():
-                    rename_map.add_function_rename(
-                        old_name, new_name, renamed_by_ai=True
-                    )
-            except Exception as e:
-                self.logger.warning(f"Function rename batch failed: {e}")
-
-        rename_map.resolve_conflicts()
-        print(f"  Renamed {len(rename_map.function_renames)} functions")
-
-    def _write_manifest(
-        self,
-        output_dir: str,
-        file_path: str,
-        binary_info: Dict,
-        decompiled: Dict[str, Dict],
-        skipped: List[manifest.SkippedFunction],
-        groups: Dict[str, List[str]],
-        rename_map: RenameMap,
-        single_file: bool,
-        no_rename: bool,
-        no_rewrite: bool,
-        rewrite: RewriteOutcome,
-        report: Optional[validator.ValidationReport],
-    ):
-        """Record how each emitted symbol maps back to the binary."""
-        if single_file:
-            source_index = dict.fromkeys(decompiled, "reconstructed.c")
-        else:
-            source_index = manifest.build_source_file_index(groups, "src")
-
-        # A function counts as AI-renamed only if the model actually chose the
-        # name; the backfill pass assigns mechanically sanitized names to the
-        # rest, and conflating the two would misrepresent the output.
-        functions = [
-            manifest.ReconstructedFunction(
-                emitted_name=rename_map.function_renames.get(
-                    name, rename_map.default_function_name(name)
-                ),
-                original_name=data.get("info", {}).get("original_name", name),
-                address=data.get("address", "unknown"),
-                size=data.get("size", 0),
-                source_file=source_index.get(name, "unknown"),
-                renamed_by_ai=name in rename_map.ai_function_renames,
-                # Recorded by the rewrite pass itself.  Testing for
-                # "renamed_code" would report every function as rewritten:
-                # that key is set unconditionally when renames are applied,
-                # so the manifest claimed a rewrite even for functions the
-                # rewrite pass never looked at.
-                rewritten_by_ai=bool(data.get("was_rewritten")),
-            )
-            for name, data in sorted(decompiled.items())
-        ]
-
-        validation = None
-        if report is not None:
-            validation = manifest.ValidationSummary(
-                compiler=report.compiler,
-                files_checked=report.files_checked,
-                parse_errors=len(report.parse_errors),
-                type_errors=len(report.type_errors),
-                is_parseable=report.is_parseable,
-            )
-
-        record = manifest.ReconstructionManifest(
-            binary=manifest.BinaryProvenance(
-                file_name=binary_info.get("file_name", "unknown"),
-                file_path=file_path,
-                sha256=binary_info.get("file_hash", ""),
-                architecture=binary_info.get("architecture", "unknown"),
-                format=binary_info.get("format", "unknown"),
-                entry_point=binary_info.get("entry_point"),
-            ),
-            decompiler=self.radare.active_decompiler,
-            ai_model=None if (no_rename and no_rewrite) else self.ai.model_name,
-            ai_renaming_enabled=not no_rename,
-            ai_rewrite_enabled=not no_rewrite,
-            functions=functions,
-            skipped_functions=list(skipped),
-            validation=validation,
-        )
-        record.write(output_dir)
-        print(
-            f"  Wrote {manifest.MANIFEST_FILENAME} ({len(functions)} functions mapped)"
-        )
-
-    def _validate_output(
-        self, output_dir: str, binary_info: Dict
-    ) -> Optional[validator.ValidationReport]:
-        """Syntax-check the emitted project and write RECONSTRUCTION_REPORT.md.
-
-        Returns None when no compiler is available to check with — the caller
-        must not mistake that for a clean result.
-        """
-        binary_name = binary_info.get("file_name", "unknown")
-        try:
-            report = validator.validate_project(output_dir)
-        except validator.CompilerNotFound as e:
-            print(f"{Fore.YELLOW}Skipping validation: {e}{Style.RESET_ALL}")
-            return None
-
-        with open(
-            os.path.join(output_dir, "RECONSTRUCTION_REPORT.md"), "w", encoding="utf-8"
-        ) as f:
-            f.write(validator.render_report(report, binary_name))
-
-        if report.is_parseable:
-            print(
-                f"{Fore.GREEN}All {report.files_checked} source files parse"
-                f"{Style.RESET_ALL}"
-                + (
-                    f" ({len(report.type_errors)} type errors, which do not block"
-                    f" analysis)"
-                    if report.type_errors
-                    else ""
-                )
-            )
-        else:
-            print(
-                f"{Fore.RED}{len(report.parse_errors)} parse error(s) across "
-                f"{len(report.files_with_parse_errors)} file(s); a scanner will "
-                f"skip those files. See RECONSTRUCTION_REPORT.md{Style.RESET_ALL}"
-            )
-        return report
 
     @staticmethod
     def _backfill_renames(decompiled: Dict[str, Dict], rename_map: RenameMap):
@@ -2944,59 +2755,6 @@ class Reconstructor:
 
             data["code"] = _transform_c_syntax(data["code"], replace_calls)
 
-    def _do_variable_renaming(
-        self, decompiled: Dict[str, Dict], rename_map: RenameMap, context: str = ""
-    ):
-        """Rename auto-generated variable names per-function via AI."""
-        # Only rename variables in functions that have auto-generated var names.
-        # Covers both radare2-native patterns (var_8h, local_20h, arg_8h) and
-        # Ghidra/pdg patterns (uVar1, iVar3, puVar5, uStack_20, auStack_18,
-        # iStack_c, param_1, unaff_retaddr).
-        candidates = []
-        var_pattern = re.compile(
-            r"\b("
-            r"var_[0-9a-fA-F]+h?"  # radare2: var_8h, var_10h
-            r"|local_[0-9a-fA-F]+h?"  # radare2: local_20h
-            r"|arg_[0-9a-fA-F]+h?"  # radare2: arg_8h
-            r"|[ipufa]?[uia]?Var\d+"  # ghidra: uVar1, iVar3, puVar5, auVar2
-            r"|[ipufa]?[uia]?Stack_[0-9a-fA-F]+"  # ghidra: uStack_20, iStack_c, auStack_18
-            r"|param_\d+"  # ghidra: param_1, param_2
-            r"|unaff_\w+"  # ghidra: unaff_retaddr
-            r")\b"
-        )
-
-        for func_name, data in decompiled.items():
-            code = data["code"]
-            # Apply function renames first so AI sees descriptive function names
-            code = rename_map.apply_function_renames(code)
-            if var_pattern.search(code) and data.get("size", 0) >= 32:
-                candidates.append((func_name, code))
-
-        if not candidates:
-            print("  No auto-generated variables to rename.")
-            return
-
-        print(
-            f"{Fore.BLUE}Renaming variables in {len(candidates)} functions via AI...{Style.RESET_ALL}"
-        )
-
-        for func_name, code in tqdm(candidates, desc="Variable renaming", unit="func"):
-            try:
-                display_name = rename_map.function_renames.get(func_name, func_name)
-                var_renames = self.ai.rename_variables(
-                    code, display_name, context=context
-                )
-                if var_renames:
-                    safe_renames = filter_variable_renames(code, var_renames)
-                    rename_map.add_variable_renames(func_name, safe_renames)
-            except Exception as e:
-                self.logger.warning(f"Variable rename failed for {func_name}: {e}")
-
-        total_var_renames = sum(len(v) for v in rename_map.variable_renames.values())
-        print(
-            f"  Renamed {total_var_renames} variables across {len(rename_map.variable_renames)} functions"
-        )
-
     def _extract_data_objects(
         self, data_symbols: List[Dict], sections: List[Dict]
     ) -> List[Dict]:
@@ -3035,7 +2793,7 @@ class Reconstructor:
             if name in LIBC_GLOBALS:
                 continue
 
-            hex_bytes = self.radare.read_bytes_at(hex(addr), size)
+            hex_bytes = self.backend.read_bytes_at(hex(addr), size)
             if not isinstance(hex_bytes, str) or not hex_bytes.strip():
                 self.logger.warning(
                     "Skipping data object %s at %s: bytes could not be read",
@@ -3107,105 +2865,3 @@ class Reconstructor:
         return utf8_prefix(
             "\n".join(lines), int(os.getenv("MAX_CONTEXT_BYTES", "8000"))
         )
-
-    def _do_code_rewrite(
-        self,
-        decompiled: Dict[str, Dict],
-        rename_map: RenameMap,
-        context: str,
-    ) -> RewriteOutcome:
-        """AI-powered rewrite of each decompiled function into clean C.
-
-        Mutates decompiled[name]["renamed_code"] in place with the rewritten
-        version.  Also collects any struct definitions and #defines the AI
-        inferred and returns them.
-        """
-        # Skip only what has no body worth rewriting.  The gate used to require
-        # 32 bytes, which silently excluded small-but-real functions: a 28-byte
-        # bounds check missing its lower bound was left as raw Ghidra output,
-        # complete with SBORROW4, where no scanner would recognize it.  Code
-        # length is the honest filter -- a thunk has no body regardless of the
-        # byte count.
-        candidates = [
-            (name, data)
-            for name, data in decompiled.items()
-            if len(data.get("renamed_code", data.get("code", ""))) > 60
-        ]
-
-        if not candidates:
-            print("  No functions eligible for AI rewrite.")
-            return RewriteOutcome((), (), attempted=0, succeeded=0)
-
-        print(
-            f"{Fore.BLUE}Rewriting {len(candidates)} functions via AI...{Style.RESET_ALL}"
-        )
-
-        all_defines: List[str] = []
-        all_structs: List[str] = []
-        succeeded = 0
-
-        for func_name, data in tqdm(candidates, desc="AI rewrite", unit="func"):
-            code = data.get("renamed_code", data.get("code", ""))
-            # The backfill invariant guarantees an emitted C identifier for
-            # every function before this pass begins.
-            display_name = rename_map.function_renames[func_name]
-
-            result = self.ai.rewrite_function(code, display_name, context)
-            if result:
-                rewritten = result.get("code", "")
-                defines = result.get("defines", [])
-                structs = result.get("structs", [])
-                if rewritten:
-                    # The same constants and structs are usually returned for
-                    # hoisting *and* left inline above the function; keeping
-                    # both is a redefinition.
-                    data["renamed_code"] = strip_hoisted_definitions(
-                        rewritten, defines, structs
-                    )
-                    data["was_rewritten"] = True
-                    succeeded += 1
-                all_defines.extend(defines)
-                all_structs.extend(structs)
-
-        # Deduplicate
-        all_defines = list(dict.fromkeys(all_defines))
-        all_structs = dedupe_type_definitions(all_structs)
-
-        print(f"  Rewrote {succeeded} of {len(candidates)} functions")
-        if all_structs:
-            print(f"  AI inferred {len(all_structs)} type definitions")
-        if all_defines:
-            print(f"  AI suggested {len(all_defines)} #define macros")
-
-        return RewriteOutcome(
-            defines=tuple(all_defines),
-            structs=tuple(all_structs),
-            attempted=len(candidates),
-            succeeded=succeeded,
-        )
-
-    def _do_type_inference(
-        self,
-        decompiled: Dict[str, Dict],
-        context: str,
-    ) -> List[str]:
-        """Ask the AI to infer struct/enum/typedef definitions from all decompiled code."""
-        # Collect function code samples — prioritise larger functions
-        samples = []
-        for _name, data in sorted(
-            decompiled.items(),
-            key=lambda kv: kv[1].get("size", 0),
-            reverse=True,
-        ):
-            code = data.get("renamed_code", data.get("code", ""))
-            if len(code) > 60:
-                samples.append(code)
-
-        if not samples:
-            return []
-
-        print(f"{Fore.BLUE}Inferring types from decompiled code...{Style.RESET_ALL}")
-        types = self.ai.infer_types(samples, context)
-        if types:
-            print(f"  AI inferred {len(types)} type definitions")
-        return types
