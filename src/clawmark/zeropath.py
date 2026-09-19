@@ -277,10 +277,37 @@ def write_project_readme(output_dir: str, binary_name: str, sha256: str):
     path = os.path.join(output_dir, "README.md")
     _validate_project_file_target(path, project_root)
 
+    try:
+        with open(
+            os.path.join(output_dir, "MANIFEST.json"), encoding="utf-8"
+        ) as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError):
+        manifest = {}
+    if not isinstance(manifest, dict):
+        manifest = {}
+    backend = manifest.get("backend", {})
+    backend_name = backend.get("backend") if isinstance(backend, dict) else None
+    if backend_name == "ghidra":
+        decompilation = "The decompilation backend was Ghidra."
+    elif backend_name == "radare2":
+        decompilation = "The decompilation backend was radare2."
+    else:
+        decompilation = (
+            "The manifest does not identify a supported decompilation backend."
+        )
+    renaming = manifest.get("ai_renaming_enabled")
+    if renaming is True:
+        naming = "AI-assisted symbol naming was enabled; per-function decisions are recorded in `MANIFEST.json`."
+    elif renaming is False:
+        naming = "AI-assisted symbol naming was disabled."
+    else:
+        naming = "Whether AI-assisted symbol naming was enabled is not recorded."
+
     content = f"""# Reconstructed source: {binary_name}
 
-This C source was recovered from the compiled binary `{binary_name}` by ClawMark,
-using radare2 for decompilation and an LLM for symbol naming and code cleanup.
+This C source was recovered from the compiled binary `{binary_name}` by ClawMark.
+{decompilation} {naming}
 
 - Binary SHA-256: `{sha256}`
 - Symbol and address mapping: see `MANIFEST.json`
@@ -288,12 +315,12 @@ using radare2 for decompilation and an LLM for symbol naming and code cleanup.
 
 ## Reading a scan finding
 
-Findings are reported against files here, for example `src/main.c:42`. Those
-names do not exist in the binary — ClawMark grouped functions into files and,
-where the original symbols were stripped, an LLM chose the names. To resolve a
-finding back to the binary, look up its function in `MANIFEST.json`, which
-records the original radare2 symbol, the address, and the size of every emitted
-function.
+Findings are reported against files here, for example `src/main.c:42`. ClawMark
+groups recovered functions into source files, preserving recovered symbols or
+assigning stable identifiers where needed. To resolve a finding back to the
+binary, look up its function in `MANIFEST.json`, which records the original
+backend symbol, the address, and the size of every emitted function, along with
+any AI naming or repair decisions.
 
 ## Caveats
 
