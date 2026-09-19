@@ -217,6 +217,7 @@ class ReconstructionStore:
 
 
 def output_inventory(root: str) -> Dict[str, str]:
+    """Track reconstruction files, leaving root packaging artifacts untouched."""
     directory = Path(root)
     paths = sorted(directory.rglob("*"))
     if any(path.is_symlink() for path in paths):
@@ -224,7 +225,9 @@ def output_inventory(root: str) -> Dict[str, str]:
     return {
         str(path.relative_to(directory)): file_hash(str(path))
         for path in paths
-        if path.is_file() and ".git" not in path.relative_to(directory).parts
+        if path.is_file()
+        and ".git" not in path.relative_to(directory).parts
+        and not (path.parent == directory and path.name in ("README.md", ".gitignore"))
     }
 
 

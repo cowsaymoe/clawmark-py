@@ -51,6 +51,10 @@ eligible diagnostic repairs. Complete output can require zero model calls. A
 successful scan packages and uploads the C; `MANIFEST.json` maps findings back to
 binary addresses and source line spans.
 
+Uploads package a temporary copy of the export as a fresh Git repository. The
+export and any existing Git history stay intact, so it can be resumed or uploaded
+again. Older exports with packaging README and ignore files can also be resumed.
+
 To inspect the recovered source before sending anything to an external service:
 
 ```bash

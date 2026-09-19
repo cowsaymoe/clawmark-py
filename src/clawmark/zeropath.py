@@ -19,8 +19,9 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 
 ZEROPATH_CLI = "zeropath"
 
@@ -371,6 +372,28 @@ def _run_git(args: List[str], cwd: str) -> subprocess.CompletedProcess:
             f"git {' '.join(args)} failed in {cwd}: {result.stderr.strip()}"
         )
     return result
+
+
+@contextmanager
+def project_snapshot(project_dir: str) -> Iterator[str]:
+    """Stage an upload without changing the export or using its Git metadata."""
+    _validate_project_root(project_dir)
+    check_output_directory_name(project_dir)
+    _validate_scannable_project(project_dir)
+    with tempfile.TemporaryDirectory(prefix="clawmark-upload-") as directory:
+        snapshot = os.path.join(directory, "project")
+        try:
+            shutil.copytree(
+                project_dir,
+                snapshot,
+                symlinks=True,
+                ignore=shutil.ignore_patterns(".git"),
+            )
+        except OSError as error:
+            raise PackagingError(
+                f"Could not stage project {project_dir}: {error}"
+            ) from error
+        yield snapshot
 
 
 def package_project(output_dir: str, binary_name: str, sha256: str = "") -> str:

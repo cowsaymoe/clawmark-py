@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from clawmark.llm.analyzer import AIAnalyzer
+from clawmark.cli import ClawMarkAnalyzer
 from clawmark.llm.runtime import (
     BudgetExhausted,
     Completion,
@@ -30,7 +31,7 @@ from clawmark.reconstruction.repair_guard import (
     preserves_operations,
 )
 from clawmark.validation.upload import validate_upload
-from clawmark.zeropath import PackagingError
+from clawmark.zeropath import PackagingError, ScanResult, package_project
 from clawmark.llm.provider import ClaudeCodeProvider, CodexProvider, LocalCliProvider
 
 
@@ -115,6 +116,53 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(backend.decompilations.count("0x1000"), 1)
         self.assertEqual(self.manifest()["coverage"]["emitted_functions"], 2)
+
+    def test_packaged_output_resumes_without_losing_repository(self):
+        result, backend = self.run_pipeline(no_rewrite=True)
+        self.assertTrue(result)
+        package_project(str(self.output), self.binary.name)
+        git_head = (self.output / ".git/HEAD").read_bytes()
+        readme = (self.output / "README.md").read_bytes()
+        result, _ = self.run_pipeline(backend, no_rewrite=True, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(backend.opens, 1)
+        self.assertEqual((self.output / ".git/HEAD").read_bytes(), git_head)
+        self.assertEqual((self.output / "README.md").read_bytes(), readme)
+
+    def test_repeated_uploads_leave_export_unchanged(self):
+        self.run_pipeline(no_rewrite=True)
+        app = ClawMarkAnalyzer()
+        snapshots = []
+
+        def scan_snapshot(project, sarif_path):
+            snapshot = Path(project)
+            self.assertNotEqual(snapshot, self.output)
+            self.assertTrue((snapshot / ".git").is_dir())
+            snapshots.append(snapshot)
+            return ScanResult(sarif_path=sarif_path, stdout="")
+
+        for previously_packaged in (False, True):
+            with self.subTest(previously_packaged=previously_packaged):
+                if previously_packaged:
+                    package_project(str(self.output), self.binary.name)
+                before = {
+                    path.relative_to(self.output): path.read_bytes()
+                    for path in self.output.rglob("*")
+                    if path.is_file()
+                }
+                with (
+                    patch("clawmark.zeropath.scan", side_effect=scan_snapshot),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    for _ in range(2):
+                        self.assertTrue(app.upload_project(str(self.output)))
+                after = {
+                    path.relative_to(self.output): path.read_bytes()
+                    for path in self.output.rglob("*")
+                    if path.is_file()
+                }
+                self.assertEqual(after, before)
+        self.assertTrue(all(not path.exists() for path in snapshots))
 
     def test_model_change_does_not_reextract(self):
         result, backend = self.run_pipeline(no_rewrite=True)
