@@ -622,18 +622,19 @@ class ClawMarkAnalyzer:
         try:
             from clawmark.validation.upload import validate_upload
 
-            validate_upload(project_dir, allow_partial=allow_partial)
-            commit = zeropath_client.package_project(
-                project_dir, binary_name, provenance.get("sha256", "")
-            )
-            print(
-                f"{Fore.BLUE}Packaged {project_dir} at commit {commit[:12]}{Style.RESET_ALL}"
-            )
+            with zeropath_client.project_snapshot(project_dir) as snapshot:
+                validate_upload(snapshot, allow_partial=allow_partial)
+                commit = zeropath_client.package_project(
+                    snapshot, binary_name, provenance.get("sha256", "")
+                )
+                print(
+                    f"{Fore.BLUE}Packaged {project_dir} at commit {commit[:12]}{Style.RESET_ALL}"
+                )
 
-            print(
-                f"{Fore.BLUE}Uploading to ZeroPath and waiting for the scan...{Style.RESET_ALL}"
-            )
-            result = zeropath_client.scan(project_dir, sarif_path)
+                print(
+                    f"{Fore.BLUE}Uploading to ZeroPath and waiting for the scan...{Style.RESET_ALL}"
+                )
+                result = zeropath_client.scan(snapshot, sarif_path)
         except (
             zeropath_client.ZeroPathCliNotFound,
             zeropath_client.PackagingError,
