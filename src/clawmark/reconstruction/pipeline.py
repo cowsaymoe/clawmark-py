@@ -28,6 +28,7 @@ from clawmark.llm.runtime import (
     BudgetExhausted,
     PromptLimits,
     PromptTooLarge,
+    ProviderRequestFailed,
     ProviderUnavailable,
     RequestLedger,
 )
@@ -1137,9 +1138,7 @@ class ReconstructionPipeline:
                     candidate, error = (
                         (job["pending"], None) if future is None else future.result()
                     )
-                    if error is not None and error.__dict__.get(
-                        "provider_request_failed"
-                    ):
+                    if isinstance(error, ProviderRequestFailed):
                         # Failed transport/authentication produced no candidate.
                         # Count the provider attempts, but leave this revision
                         # repairable after service or credentials recover.
@@ -1149,7 +1148,7 @@ class ReconstructionPipeline:
                             {
                                 "target": job["name"],
                                 "status": "unavailable",
-                                "reason": type(error).__name__,
+                                "reason": type(error.__cause__).__name__,
                             }
                         )
                         stopped = stopped or not self.ledger.can_schedule

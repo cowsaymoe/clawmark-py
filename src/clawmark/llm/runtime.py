@@ -24,6 +24,10 @@ class PermanentProviderError(RuntimeError):
     """Authentication, model selection, or another non-retryable configuration error."""
 
 
+class ProviderRequestFailed(RuntimeError):
+    """Provider attempts failed without producing a candidate; preserve the cause."""
+
+
 class Completion(str):
     """Text-compatible response carrying provider-reported metadata.
 

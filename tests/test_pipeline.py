@@ -15,6 +15,7 @@ from clawmark.llm.runtime import (
     BudgetExhausted,
     Completion,
     PromptLimits,
+    ProviderRequestFailed,
     RequestLedger,
 )
 from clawmark.reconstruction.store import (
@@ -579,10 +580,25 @@ class RequestTests(unittest.TestCase):
         ai = AIAnalyzer(
             model_name="fixture", provider=Broken(), ledger=RequestLedger(100)
         )
-        with self.assertRaises(Unauthorized):
+        with self.assertRaises(ProviderRequestFailed) as caught:
             ai._call_api(messages=[], model="fixture")
+        self.assertIsInstance(caught.exception.__cause__, Unauthorized)
         self.assertEqual(ai.ledger.snapshot()["attempts"], 1)
         self.assertFalse(ai.ledger.can_schedule)
+
+    def test_provider_failure_preserves_cause_without_mutating_it(self):
+        error = ConnectionError("offline")
+
+        class Broken:
+            def chat(self, **kwargs):
+                raise error
+
+        ai = AIAnalyzer(model_name="fixture", provider=Broken())
+        ai.max_retries = 1
+        with self.assertRaises(ProviderRequestFailed) as caught:
+            ai._call_api(messages=[], model="fixture")
+        self.assertIs(caught.exception.__cause__, error)
+        self.assertEqual(vars(error), {})
 
     def test_transient_circuit_and_unknown_usage(self):
         class Broken:
@@ -594,8 +610,9 @@ class RequestTests(unittest.TestCase):
         )
         with patch("clawmark.llm.analyzer.time.sleep"):
             for _ in range(3):
-                with self.assertRaises(ConnectionError):
+                with self.assertRaises(ProviderRequestFailed) as caught:
                     ai._call_api(messages=[], model="fixture")
+                self.assertIsInstance(caught.exception.__cause__, ConnectionError)
         self.assertFalse(ai.ledger.can_schedule)
         self.assertEqual(ai.ledger.snapshot()["attempts"], 3 * ai.max_retries)
         ledger = RequestLedger(2)
@@ -660,8 +677,11 @@ class RequestTests(unittest.TestCase):
                     provider=provider,
                     ledger=RequestLedger(100),
                 )
-                with self.assertRaises(PermanentProviderError):
+                with self.assertRaises(ProviderRequestFailed) as caught:
                     ai._call_api(messages=[], model=ai.model_name)
+                self.assertIsInstance(
+                    caught.exception.__cause__, PermanentProviderError
+                )
                 self.assertEqual(run.call_count, 1)
                 self.assertFalse(ai.ledger.can_schedule)
             finally:

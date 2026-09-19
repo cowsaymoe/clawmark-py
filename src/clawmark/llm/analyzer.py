@@ -11,6 +11,7 @@ from clawmark.llm.runtime import (
     BudgetExhausted,
     Completion,
     PromptLimits,
+    ProviderRequestFailed,
     ProviderUnavailable,
     RequestLedger,
     permanent_provider_error,
@@ -692,11 +693,12 @@ Ignore the following:
                 )
                 if isinstance(error, ProviderRefusal):
                     raise
-                error.__dict__["provider_request_failed"] = True
                 permanent = permanent_provider_error(error)
                 if permanent or retry + 1 == self.max_retries:
                     self.ledger.failed_job(permanent=permanent)
-                    raise
+                    raise ProviderRequestFailed(
+                        f"Provider request failed: {type(error).__name__}"
+                    ) from error
                 time.sleep(2**retry)
                 continue
             self.ledger.record(
