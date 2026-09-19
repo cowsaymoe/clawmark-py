@@ -84,8 +84,13 @@ def constant_return(program, function):
     return None
 
 
+def address_offset(address) -> int:
+    """Normalize a Java signed long to the unsigned address used in exports."""
+    return int(address.getOffset()) & ((1 << 64) - 1)
+
+
 def address_text(address) -> str:
-    return hex(int(address.getOffset()) & ((1 << 64) - 1))
+    return hex(address_offset(address))
 
 
 def c_declaration(datatype, name: str = "", depth: int = 0) -> str:

@@ -17,6 +17,8 @@ from clawmark.reconstruction.writer import (
     dedupe_type_definitions,
 )
 from clawmark.backends.ghidra_evidence import (
+    address_offset,
+    address_text,
     c_declaration,
     function_evidence,
     type_layouts,
@@ -114,7 +116,7 @@ class GhidraSession:
         used = set()
         for function in manager.getFunctions(True):
             entry = function.getEntryPoint()
-            address = hex(int(entry.getOffset()) & ((1 << 64) - 1))
+            address = address_text(entry)
             original = str(function.getName())
             source = str(function.getSymbol().getSource())
             base = (
@@ -141,13 +143,8 @@ class GhidraSession:
                 "size": int(function.getBody().getNumAddresses()),
                 "ranges": [
                     {
-                        "start": hex(
-                            int(span.getMinAddress().getOffset()) & ((1 << 64) - 1)
-                        ),
-                        "end": hex(
-                            (int(span.getMaxAddress().getOffset()) & ((1 << 64) - 1))
-                            + 1
-                        ),
+                        "start": address_text(span.getMinAddress()),
+                        "end": hex(address_offset(span.getMaxAddress()) + 1),
                     }
                     for span in function.getBody().getAddressRanges()
                 ],
@@ -155,9 +152,7 @@ class GhidraSession:
                 "is_thunk": bool(function.isThunk()),
                 "thunk_target": {
                     "name": str(target.getName()),
-                    "address": hex(
-                        int(target.getEntryPoint().getOffset()) & ((1 << 64) - 1)
-                    ),
+                    "address": address_text(target.getEntryPoint()),
                     "external": bool(target.isExternal()),
                 }
                 if target is not None
@@ -173,16 +168,16 @@ class GhidraSession:
             }
             functions.append(record)
             native[address] = function
-        by_address = {int(item["address"], 16): item["name"] for item in functions}
+        by_address = {item["address"]: item["name"] for item in functions}
         calls = {}
         for item in functions:
             calls[item["name"]] = sorted(
                 {
-                    by_address[int(callee.getEntryPoint().getOffset())]
+                    by_address[address_text(callee.getEntryPoint())]
                     for callee in native[item["address"]].getCalledFunctions(
                         TaskMonitor.DUMMY
                     )
-                    if int(callee.getEntryPoint().getOffset()) in by_address
+                    if address_text(callee.getEntryPoint()) in by_address
                 }
             )
         imports = [
@@ -199,7 +194,7 @@ class GhidraSession:
         exports = [
             {
                 "name": str(symbol.getName()),
-                "vaddr": int(symbol.getAddress().getOffset()),
+                "vaddr": address_offset(symbol.getAddress()),
             }
             for symbol in program.getSymbolTable().getAllSymbols(True)
             if symbol.isExternalEntryPoint()
@@ -207,7 +202,7 @@ class GhidraSession:
         sections = [
             {
                 "name": str(block.getName()),
-                "vaddr": int(block.getStart().getOffset()),
+                "vaddr": address_offset(block.getStart()),
                 "size": int(block.getSize()),
                 "vsize": int(block.getSize()),
                 "initialized": bool(block.isInitialized()),
@@ -227,7 +222,7 @@ class GhidraSession:
             symbol = data.getPrimarySymbol()
             name = str(symbol.getName()) if symbol else ""
             block = program.getMemory().getBlock(data.getAddress())
-            address = int(data.getAddress().getOffset())
+            address = address_offset(data.getAddress())
             if StringDataInstance.isString(data):
                 instance = StringDataInstance.getStringDataInstance(data)
                 value = instance.getStringValue()
@@ -280,8 +275,8 @@ class GhidraSession:
                         .getIntegerSize()
                     ),
                 },
-                "image_base": hex(int(program.getImageBase().getOffset())),
-                "entry_point": hex(int(entries[0].getOffset())) if entries else None,
+                "image_base": address_text(program.getImageBase()),
+                "entry_point": address_text(entries[0]) if entries else None,
             },
             "functions": functions,
             "imports": imports,
