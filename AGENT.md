@@ -37,7 +37,7 @@ runs through `python clawmark.py <command>`.
 | `ai_analyzer.py` | `AIAnalyzer` — all LLM prompts (class-level `*_PROMPT` constants) and the calls built on them: vulnerability identification/classification, batch function renaming, variable renaming, function rewriting, type inference. |
 | `llm_provider.py` | Provider abstraction. `LLMProvider.chat()` is the single interface. Two families implement it: HTTP API clients (`HuggingFaceProvider`, `OpenAIProvider`, `AnthropicProvider`, `OllamaProvider`, `OpenAICompatibleProvider`) and local CLI subprocess drivers (`ClaudeCodeProvider`, `CodexProvider`, sharing `LocalCliProvider`). `create_provider()` selects one from config; `strip_json_fences()` is the shared unwrapper for models that fence their JSON. |
 | `reconstructor.py` | C emission and normalization: `RenameMap` (rename bookkeeping + conflict resolution), `ProjectWriter` (file grouping, header/type/globals/string generation, build files), and `Reconstructor.run()` which delegates to the staged pipeline. Also owns the C-correctness helpers every emitted identifier and literal must pass through (`sanitize_c_identifier`, `strip_r2_prefix`, `escape_c_string`, `generate_intrinsics_header`) and the exclusion sets (`CRT_FUNCTIONS`, `LIBC_GLOBALS`, `RUNTIME_DECLARED`, `IMPORT_TO_HEADER`). Largest and most intricate file in the repo. |
-| `validator.py` | Syntax-checks emitted projects with `gcc -fsyntax-only` and splits diagnostics into **parse errors** (a scanner silently skips the file — real lost coverage) and **other type diagnostics** (retained uncertainty; local validation does not prove scanner recall). Renders `RECONSTRUCTION_REPORT.md`. Compile-only; never links or runs anything. |
+| `validator.py` | Syntax-checks emitted projects with target-aware Clang when ABI metadata is available, otherwise the existing compiler fallback. Separates blocking parse/declaration errors from other type diagnostics and caches results by source/header/compiler identity. Compile-only; never links or runs anything. |
 | `manifest.py` | `MANIFEST.json` — the provenance record mapping each emitted symbol and source file back to its original backend name, address, and size, plus every skipped function and why. This is what makes a scan finding at `src/main.c:42` traceable to an address. |
 | `zeropath_client.py` | Packaging (`git init` + commit, `README.md`, `.gitignore`) and submission via the ZeroPath CLI. Also owns `GENERATED_CODE_MARKERS` / `EXCLUDED_DIRECTORY_NAMES` — see the warning under *Domain-specific guidelines*. |
 | `test_reconstructor.py` | Fast regression tests for the invariants that decide whether emitted C is usable by a scanner. Pure functions only — no radare2, no LLM, no network. |
@@ -45,10 +45,13 @@ runs through `python clawmark.py <command>`.
 | `reconstruction_store.py` | Dedicated SQLite job/artifact store, content-addressed originals, locks, and journaled atomic export publication. Separate from the findings database. |
 | `llm_runtime.py`, `repair_guard.py` | Shared attempt budget/usage ledger, prompt byte limits, anchored edits, and conservative operation preservation. |
 | `binary_backend.py`, `ghidra_backend.py`, `ghidra_worker.py` | Backend contract, shared Ghidra default, and isolated PyGhidra worker with persistent native projects; see `GHIDRA.md`. |
+| `ghidra_evidence.py`, `source_evidence.py`, `reconstruction_quality.py` | Native instruction/P-code evidence, cached Clang AST/layout facts, conservative property checks, and static replay. Missing correspondence remains unknown. |
+| `c_symbols.py`, `target_c.py`, `evidence_context.py` | Token-based native aliases, target declarations and compiler flags, indexed repair context, and iterative dependency scheduling. |
 | `upload_validation.py` | Current validation, provenance hashes, coverage, and explicit partial-upload gating. |
 | `test_pipeline.py`, `test_backends.py` | Offline contracts plus opt-in native Ghidra reuse, writer lock, and crash-recovery checks. |
 | `benchmark_reconstruction.py` | Static cold/resume corpus measurements with no model requests or uploads. |
 | `compare_backends.py`, `comparison_fixture.c`, `test_comparison.py` | Paired backend timings and known-source entry/call/C-validity measurements; see `BACKEND_COMPARISON.md`. |
+| `benchmark_fidelity.py`, `fidelity_fixture.c`, `test_fidelity.py` | ARM32/AArch64 static source fixtures and regression tests for identity, evidence, quality gates, planning, and caches; see `FIDELITY_RESULTS.md`. |
 | `probe_backend_options.py` | Isolated source-fixture accuracy probes for radare2 casts and Ghidra parameter analysis; not a timing benchmark. |
 | `database.py` | `BinaryDatabase` — SQLite schema and accessors for the `binaries`, `functions`, and `vulnerabilities` tables. |
 | `db_utils.py` | Standalone DB maintenance CLI: export to JSON, prune old rows, vacuum, stats. |
@@ -65,8 +68,17 @@ stale `__pycache__` there; it has been deleted. Do not recreate it.
 `Reconstructor.run()` delegates to `ReconstructionPipeline.run()`. Its numbered
 stages are: extract/cache immutable facts -> normalize identities/declarations ->
 optional naming -> emit deterministic C and reuse accepted repairs -> validate
-headers then sources -> bounded diagnostic repairs -> publish provenance, coverage,
-status, and usage. Keep these stage comments accurate when changing the flow.
+headers then sources and evidence -> optional bounded native evidence -> bounded
+diagnostic repairs -> publish provenance, coverage, quality, plan, status, and
+usage. Keep these stage comments accurate when changing the flow.
+
+`--plan-only` skips provider creation, naming, and repairs while emitting and
+validating deterministic C. `--evidence selective` requests bounded additional
+CFG/P-code; basic evidence reuses Ghidra's normal result. New-format scan/upload
+gates also require current quality/evidence hashes and no confirmed mismatches
+unless `--allow-partial` is explicit. Unknown evidence alone is not a mismatch.
+Clang supplies target-aware AST/layout checks; GCC remains a syntax fallback.
+See `FIDELITY.md`. Run `test_fidelity` alongside the existing offline tests.
 
 Every decompiled definition gets a valid, stable C identifier, including when no
 model is available. Originals stay in the cache. No default size filter may drop

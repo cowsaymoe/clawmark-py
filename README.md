@@ -47,6 +47,9 @@ python clawmark.py upload ./firmware_daemon_reconstructed --sarif findings.sarif
 | `DIAGNOSTICS.json` | Compiler diagnostics, including unresolved type uncertainty |
 | `RECONSTRUCTION_STATUS.json` | Completed, partial, failed, or interrupted status |
 | `RECONSTRUCTION_METRICS.json` | Stage times, request attempts, reported tokens/cost, and process memory observations |
+| `QUALITY_REPORT.json`, `EVIDENCE.json` | Checked properties, confirmed mismatches, unknowns, and the native evidence used |
+| `REPAIR_PLAN.json` | Ordered diagnostic repairs, prompt size estimates, cache state, and request ceiling |
+| `TARGET.json`, `compile_commands.json` | Target ABI metadata and portable static compiler commands |
 | `Makefile`, `CMakeLists.txt` | Build files, so scanners that discover sources via the build system pick everything up |
 
 ### A caveat worth understanding
@@ -59,12 +62,16 @@ that the backend found every function in the binary.
 
 `reconstruct` and `scan` return nonzero for incomplete output while retaining
 artifacts. `scan` and `upload` require current validation, matching source hashes,
-and complete recorded coverage. `--allow-partial` explicitly permits incomplete or
-legacy output; `--strict` remains an alias for the default scan policy.
+and complete recorded coverage. New exports also require current evidence and no
+confirmed mismatches; unknown evidence is reported separately. `--allow-partial`
+explicitly permits incomplete or legacy output; `--strict` remains an alias for
+the default scan policy.
 
 See [the scalability review](SCALABILITY_REVIEW.md), [implementation plan](IMPLEMENTATION_PLAN.md),
 [benchmark results](BENCHMARK_RESULTS.md), and the
 [radare2/Ghidra comparison](BACKEND_COMPARISON.md) for design decisions and measured limits.
+The [fidelity follow-up](FIDELITY_RESULTS.md) measures the latest implementation,
+including call preservation, target declarations, evidence checks, and resume performance.
 
 ## Features
 
@@ -106,7 +113,7 @@ See [the scalability review](SCALABILITY_REVIEW.md), [implementation plan](IMPLE
 - Ghidra 12.1.3 PUBLIC, PyGhidra 3.1.0, and a full JDK 21 or later;
   see the [Ghidra setup guide](GHIDRA.md)
 - radare2 when using `analyze` or `--backend radare2` (with a decompiler for reconstruction)
-- GCC or Clang for local validation
+- Clang recommended for target-aware validation and evidence checks; GCC remains a syntax fallback
 - A configured provider only when model work is requested
 
 ## Installation
@@ -231,6 +238,15 @@ revalidates C without rerunning extraction or accepted model requests.
 Repair guards are deliberately conservative: header proposals can insert type
 declarations, and body proposals can add missing statement terminators while
 preserving operands and operations. Rejected candidates never replace the original.
+
+Use `--plan-only` to export and validate C and write `REPAIR_PLAN.json` without
+creating an LLM provider. Ghidra supplies compact native evidence during ordinary
+decompilation; `--evidence selective --max-evidence-functions 25` adds bounded
+CFG/P-code extraction. `QUALITY_REPORT.json` distinguishes checked properties,
+confirmed mismatches, and unknowns. Confirmed mismatches block scan/upload unless
+`--allow-partial` is explicit. Clang enables target-aware AST checks, with GCC
+available as a syntax fallback. See [FIDELITY.md](FIDELITY.md) for setup, cache
+behavior, evidence replay, and the limits of these checks.
 
 ### Advanced Options
 

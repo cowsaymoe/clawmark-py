@@ -59,8 +59,11 @@ type declarations, function address ranges, symbol/signature source, and
 analysis bookmarks. Function ID evidence is retained when present in these
 native records; no body is substituted or excluded based on similarity. The
 native `recovered-types.h` preserves the original registry. Shared C declarations
-are reconciled with standard headers, but target/host ABI and declaration
-conflicts remain on some inputs and are reported by validation.
+use recovered target types and project-local API declarations. Clang validates
+supported targets without importing host POSIX layouts. Remaining unknown types,
+unsupported lowering, or ABI ambiguity remain visible in validation/evidence.
+See [FIDELITY.md](FIDELITY.md) for the evidence reports and selective CFG/P-code
+extraction. Basic evidence reuses the ordinary decompile result.
 
 `MANIFEST.json` retains native addresses, image base, image offsets, language and
 compiler information, source spans, and dispositions. Inventories differ between

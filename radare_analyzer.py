@@ -15,6 +15,7 @@ class RadareAnalyzer:
         self.logger = logging.getLogger(__name__)
         self._decompiler_cmd = None  # cached decompiler command for session
         self._function_records = {}
+        self._deadline_expired = False
 
     def identity(self) -> Dict:
         import subprocess
@@ -42,24 +43,39 @@ class RadareAnalyzer:
             "version": version.stdout.splitlines()[0],
             "plugins": fingerprint(plugins),
             "user_scripts": False,
+            "reconstruction_casts": True,
+            "xref_schema": 2,
         }
 
+    def is_alive(self) -> bool:
+        return self.r2 is not None and self.r2.process.poll() is None
+
     @contextmanager
-    def deadline(self, seconds: int = 60):
+    def deadline(self, seconds: int = 60, *, check_session: bool = True):
         """Bound a synchronous r2 transaction in the owning WSL thread."""
 
         def expired(signum, frame):
             # r2pipe catches ordinary exceptions inside its read loop. Killing
             # the owned child makes that loop exit instead of swallowing the
             # deadline and waiting forever. No sample process is executed.
+            self._deadline_expired = True
             if self.r2 is not None:
                 self.r2.process.kill()
             raise TimeoutError(f"radare2 operation exceeded {seconds}s")
 
         previous = signal.signal(signal.SIGALRM, expired)
+        self._deadline_expired = False
         signal.setitimer(signal.ITIMER_REAL, seconds)
         try:
             yield
+            if self._deadline_expired:
+                raise TimeoutError(f"radare2 operation exceeded {seconds}s")
+            if (
+                check_session
+                and self.r2 is not None
+                and self.r2.process.poll() is not None
+            ):
+                raise RuntimeError("radare2 session exited")
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
@@ -344,6 +360,8 @@ class RadareAnalyzer:
             self.r2.cmd(f"s {self._address(function_address)}")
 
             def decompiler_text(command: str) -> str:
+                if command == "pdg":
+                    self.r2.cmd("e r2ghidra.casts=true")
                 result = self.r2.cmd(command)
                 if isinstance(result, str):
                     return result
@@ -413,21 +431,25 @@ class RadareAnalyzer:
                 if cached is not None and "callrefs" in cached:
                     func_info = [cached]
                 else:
-                    self.r2.cmd(f"s {address}")
-                    func_info = self._dict_list(
-                        self.r2.cmdj("afij"), "call-graph function-details"
-                    )
+                    refs = self.r2.cmdj(f"axffj @ {address}")
+                    if refs is None or not isinstance(refs, list):
+                        raise RuntimeError(
+                            f"Cross-references unavailable for {address}"
+                        )
+                    func_info = [{"callrefs": refs}]
                 if not func_info:
                     continue
                 calls = []
                 for ref in self._dict_list(func_info[0].get("callrefs"), "callrefs"):
-                    target = self._integer(ref.get("addr"))
+                    if ref.get("type") not in (None, "CALL", "CODE", "JMP"):
+                        continue
+                    target = self._integer(ref.get("ref", ref.get("addr")))
                     called_name = address_to_name.get(target)
                     if called_name and called_name not in calls:
                         calls.append(called_name)
                 call_graph[name] = calls
             except Exception as e:
-                self.logger.error(f"Failed to read calls for {name}: {e}")
+                raise RuntimeError(f"Failed to read calls for {name}: {e}") from e
         return call_graph
 
     def get_imports(self) -> List[Dict]:
@@ -736,7 +758,7 @@ class RadareAnalyzer:
         """Close the radare2 session."""
         if self.r2:
             try:
-                with self.deadline(5):
+                with self.deadline(5, check_session=False):
                     self.r2.quit()
             finally:
                 self.r2 = None

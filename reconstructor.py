@@ -547,10 +547,14 @@ def _typedef_aliases(text: str) -> Set[str]:
     """Names introduced by a typedef, including pointer/function aliases."""
     if not text.lstrip().startswith("typedef"):
         return set()
-    pointer = re.search(r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)", text)
-    if pointer:
-        return {pointer.group(1)}
     tail = text.rsplit("}", 1)[-1] if "}" in text else text
+    if "}" not in text:
+        pointer = re.search(r"^[^(]*\(\s*\*\s*([A-Za-z_]\w*)\s*\)", text)
+        parenthesized = re.search(r"^[^(]*\(\s*([A-Za-z_]\w*)\s*\)\s*\(", text)
+        direct = re.search(r"^\s*typedef\s+.+?\b([A-Za-z_]\w*)\s*\(", text)
+        for match in (pointer, parenthesized, direct):
+            if match:
+                return {match.group(1)}
     aliases = set()
     for declarator in tail.strip().rstrip(";").split(","):
         match = re.search(r"\b([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$", declarator)
@@ -696,7 +700,7 @@ LIBC_GLOBALS = {
 }
 
 
-def _compile_reference_pattern(aliases: Iterable[str]) -> re.Pattern:
+def _compile_reference_pattern(aliases: Iterable[str]):
     """Scan ordinary identifiers once, then use a dictionary for replacement.
 
     A regex alternative for every recovered symbol tests thousands of names at
@@ -704,13 +708,9 @@ def _compile_reference_pattern(aliases: Iterable[str]) -> re.Pattern:
     (for example a symbol containing '@') need explicit alternatives. Keep the
     original word/dot boundaries and longest-match behavior for those names.
     """
-    unusual = sorted(
-        (alias for alias in aliases if not re.fullmatch(r"[\w.]+", alias)),
-        key=len,
-        reverse=True,
-    )
-    alternatives = [*(re.escape(alias) for alias in unusual), r"[\w.]+"]
-    return re.compile(r"(?<![\w.])(?:" + "|".join(alternatives) + r")(?![\w.])")
+    from c_symbols import ReferenceMatcher
+
+    return ReferenceMatcher(aliases)
 
 
 _CALL_FOLLOWS_REFERENCE = re.compile(r"\s*\(")
@@ -727,6 +727,8 @@ class RenameMap:
         self._reserved_identifiers: Dict[str, str] = {}
         self._default_function_names: Dict[str, str] = {}
         self._ambiguous_function_aliases: Set[str] = set()
+        self._native_aliases: Dict[str, Set[str]] = {}
+        self._thunk_aliases: Dict[str, Set[str]] = {}
         self.ai_function_renames: Set[str] = set()
         self._function_cache = None
         self._global_cache = None
@@ -770,6 +772,17 @@ class RenameMap:
                 original = item.get("original_name", name)
                 if isinstance(name, str) and isinstance(original, str):
                     identity_records.append((name, original, item.get("address")))
+                    self._native_aliases[name] = {
+                        name,
+                        original,
+                        *item.get("aliases", []),
+                    }
+                    target = item.get("thunk_target")
+                    if item.get("is_import") and target and target.get("external"):
+                        for alias in self._native_aliases[name]:
+                            self._thunk_aliases.setdefault(alias, set()).add(
+                                sanitize_c_identifier(target["name"])
+                            )
         else:
             for name in names:
                 data = metadata.get(name, {})
@@ -786,6 +799,7 @@ class RenameMap:
                 original,
                 strip_r2_prefix(original),
                 sanitize_c_identifier(original),
+                *self._native_aliases.get(name, set()),
             ):
                 if alias:
                     alias_owners.setdefault(alias, set()).add(name)
@@ -926,6 +940,7 @@ class RenameMap:
                 stripped,
                 sanitize_c_identifier(old_name),
                 self.default_function_name(old_name),
+                *self._native_aliases.get(old_name, set()),
             ):
                 if alias:
                     if (
@@ -937,6 +952,10 @@ class RenameMap:
                     owner = self._reserved_identifiers.get(alias)
                     if owner in {"<global>", "<import>"}:
                         call_only_aliases.add(alias)
+
+        for alias, destinations in self._thunk_aliases.items():
+            if alias not in self._ambiguous_function_aliases:
+                alias_candidates.setdefault(alias, set()).update(destinations)
 
         # A textual alias claimed by more than one address-backed function is
         # not enough information to choose a target. Leave it unresolved; a
@@ -958,12 +977,15 @@ class RenameMap:
         alias_map, call_only_aliases, pattern = self._function_cache
         if not alias_map:
             return code
+        from c_symbols import local_identifiers
+
+        shadowed = local_identifiers(_masked_c_syntax(code))
 
         def replace_names(syntax: str) -> str:
             def replace(match: re.Match) -> str:
                 alias = match.group(0)
                 replacement = alias_map.get(alias)
-                if replacement is None:
+                if replacement is None or alias in shadowed:
                     return alias
                 if alias in call_only_aliases and not _CALL_FOLLOWS_REFERENCE.match(
                     syntax, match.end()
@@ -982,12 +1004,15 @@ class RenameMap:
         if self._global_cache is None:
             self._global_cache = _compile_reference_pattern(self.global_renames)
         pattern = self._global_cache
+        from c_symbols import local_identifiers
+
+        shadowed = local_identifiers(_masked_c_syntax(code))
 
         def replace_names(syntax: str) -> str:
             def replace(match: re.Match) -> str:
                 original = match.group(0)
                 replacement = self.global_renames.get(original)
-                if replacement is None:
+                if replacement is None or original in shadowed:
                     return original
                 # An import and a recovered object can share a spelling. Calls
                 # belong to the function namespace owner; object expressions
@@ -2088,10 +2113,15 @@ class ProjectWriter:
 
         # ── Standard library includes ──────────────────────────────────
         needed_headers: Set[str] = set()
+        target_abi = bool(self.binary_info.get("abi"))
         for imp in imports:
             bare_name = RenameMap._strip_import_prefix(imp.get("name", ""))
             header = IMPORT_TO_HEADER.get(bare_name)
-            if header:
+            if bare_name in {"stdin", "stdout", "stderr"}:
+                header = "stdio.h"
+            elif bare_name in {"optarg", "optind", "opterr", "optopt"}:
+                header = "unistd.h"
+            if header and not target_abi:
                 needed_headers.add(header)
 
         # Always include these basics
@@ -2183,8 +2213,10 @@ class ProjectWriter:
                 supplied.update({"fd_set", "struct fd_set"})
             if "stdlib.h" in needed_headers:
                 supplied.add("__compar_fn_t")
-            for typedef in dedupe_type_definitions(
-                detected_types, reserved_identifiers=supplied
+            from target_c import order_type_declarations
+
+            for typedef in order_type_declarations(
+                dedupe_type_definitions(detected_types, reserved_identifiers=supplied)
             ):
                 if type_definition_names(typedef) & supplied:
                     continue
@@ -2216,12 +2248,22 @@ class ProjectWriter:
         # signatures of exactly the functions a taint engine treats as sinks.
         import_names_seen: Set[str] = set()
         import_decls = []
+        if target_abi:
+            from target_c import target_declarations
+
+            lines.append(target_declarations(imports, detected_types))
         for imp in imports:
             bare = RenameMap._strip_import_prefix(imp.get("name", ""))
             if not bare or bare in import_names_seen:
                 continue
             import_names_seen.add(bare)
-            if bare in IMPORT_TO_HEADER or bare in RUNTIME_DECLARED:
+            if target_abi:
+                continue
+            if (
+                bare in IMPORT_TO_HEADER
+                or bare in RUNTIME_DECLARED
+                or bare in LIBC_GLOBALS
+            ):
                 continue
             if not re.fullmatch(r"[A-Za-z_]\w*", bare):
                 continue
@@ -2623,6 +2665,9 @@ class Reconstructor:
         llm_workers: int = 1,
         ai_factory=None,
         allow_partial: bool = False,
+        plan_only: bool = False,
+        evidence: str = "basic",
+        max_evidence_functions: int = 100,
     ) -> bool:
         """Run resumable stages; model work is driven by validation diagnostics.
 
@@ -2645,6 +2690,9 @@ class Reconstructor:
             max_llm_calls=max_llm_calls,
             llm_workers=llm_workers,
             allow_partial=allow_partial,
+            plan_only=plan_only,
+            evidence=evidence,
+            max_evidence_functions=max_evidence_functions,
         )
 
     def _do_function_renaming(

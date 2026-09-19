@@ -13,6 +13,21 @@ DEFAULT_BACKEND = "ghidra"
 
 
 @runtime_checkable
+class EvidenceBackend(Protocol):
+    """Optional static facts; unsupported backends report gaps, never empty proof."""
+
+    def get_function_evidence(
+        self, address: str, *, normalized: bool = False
+    ) -> Dict: ...
+    def get_type_layouts(self) -> Dict: ...
+
+
+@runtime_checkable
+class BackendHealth(Protocol):
+    def is_alive(self) -> bool: ...
+
+
+@runtime_checkable
 class BinaryBackend(Protocol):
     def identity(self) -> Dict: ...
     def deadline(self, seconds: int = 60) -> AbstractContextManager: ...

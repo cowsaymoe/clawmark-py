@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -14,6 +15,10 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import validator
+from binary_backend import BackendHealth, EvidenceBackend
+from evidence_context import dependency_order, index_extraction, pack_context
+from reconstruction_quality import mismatch_keys, quality_report
+from source_evidence import source_facts
 from ai_analyzer import AIAnalyzer
 from llm_runtime import (
     BudgetExhausted,
@@ -21,7 +26,6 @@ from llm_runtime import (
     PromptTooLarge,
     ProviderUnavailable,
     RequestLedger,
-    utf8_prefix,
 )
 from reconstruction_store import (
     ReconstructionStore,
@@ -35,7 +39,8 @@ from reconstruction_store import (
 from repair_guard import preserves_operations
 
 
-PIPELINE_VERSION = 2
+PIPELINE_VERSION = 3
+EXTRACTION_SCHEMA = 2
 
 
 class ReconstructionPipeline:
@@ -83,6 +88,9 @@ class ReconstructionPipeline:
         max_llm_calls: int,
         llm_workers: int,
         allow_partial: bool,
+        plan_only: bool = False,
+        evidence: str = "basic",
+        max_evidence_functions: int = 100,
     ) -> bool:
         from reconstructor import _unsafe_force_output_reason
 
@@ -91,6 +99,9 @@ class ReconstructionPipeline:
         workspace = None
         output_ready = False
         self.ledger = RequestLedger(max_llm_calls)
+        self.plan_only = plan_only
+        self.evidence_mode = evidence
+        self.max_evidence_functions = max_evidence_functions
         self.prompt_limits = (
             self.ai.prompt_limits
             if self.ai is not None
@@ -117,6 +128,10 @@ class ReconstructionPipeline:
             if llm_workers < 1 or min_function_size < 0:
                 raise ValueError(
                     "Workers must be positive and minimum size nonnegative"
+                )
+            if evidence not in ("basic", "selective") or max_evidence_functions < 0:
+                raise ValueError(
+                    "Evidence must be basic or selective, with a nonnegative function limit"
                 )
             source = Path(file_path).resolve(strict=True)
             output = Path(output_dir).absolute()
@@ -148,7 +163,7 @@ class ReconstructionPipeline:
                     "binary": binary_hash,
                     "backend": backend_identity,
                     "decompiler": decompiler,
-                    "schema": PIPELINE_VERSION,
+                    "schema": EXTRACTION_SCHEMA,
                     "deep": os.getenv("RECONSTRUCTION_DEEP_ANALYSIS", "false").lower()
                     in ("true", "1", "yes"),
                 }
@@ -192,13 +207,28 @@ class ReconstructionPipeline:
                     self.backend.close()
                 extracted["binary_info"]["file_hash"] = binary_hash
                 extracted["binary_info"]["file_name"] = source.name
+                from target_c import type_namespace, rewrite_type_names
+
+                extracted["types"], extracted["type_renames"] = type_namespace(
+                    extracted["types"], extracted["imports"]
+                )
+                extracted["imports"] = [
+                    {
+                        **item,
+                        "signature": rewrite_type_names(
+                            item.get("signature", ""), extracted["type_renames"]
+                        ),
+                    }
+                    for item in extracted["imports"]
+                ]
+                index_extraction(store, self.extraction_key, extracted)
 
                 # Step 2: normalize shared identities/declarations before bodies.
                 with self.ledger.stage("normalization"):
                     decompiled, rename_map, skipped, strings, objects = self._normalize(
                         extracted, min_function_size
                     )
-                if rename and decompiled:
+                if rename and decompiled and not plan_only:
                     with self.ledger.stage("naming"):
                         self._rename(decompiled, rename_map, extracted)
                 self.names = rename_map
@@ -209,6 +239,15 @@ class ReconstructionPipeline:
                 self.single_file = single_file
                 self.skipped = skipped
                 self.header_overrides = {}
+                self.dependency_groups = dependency_order(
+                    extracted["call_graph"],
+                    {name: body["address"] for name, body in decompiled.items()},
+                )
+                self.job_rank = {
+                    name: rank
+                    for rank, group in enumerate(self.dependency_groups)
+                    for name in group
+                }
 
                 # Step 3: emit deterministic C and reuse accepted body repairs.
                 with self.ledger.stage("emission"):
@@ -220,10 +259,18 @@ class ReconstructionPipeline:
                 # Step 4: validate shared headers first, then translation units.
                 with self.ledger.stage("validation"):
                     report = self._validate(output)
+                    self.quality = self._quality(output)
+                    # Accepted model work is reused only while its checked
+                    # properties remain at least as sound as the base export.
+                    self._recheck_restored_repairs(output)
+                    report = self._validate(output)
+                with self.ledger.stage("evidence"):
+                    self._selective_evidence(str(source))
 
                 # Step 5: bounded repairs, with candidate validation before commit.
                 if (
                     repair
+                    and not plan_only
                     and max_llm_calls
                     and report is not None
                     and report.parse_errors
@@ -233,14 +280,18 @@ class ReconstructionPipeline:
 
                 # Step 6: publish provenance, coverage, diagnostics, and usage.
                 with self.ledger.stage("reporting"):
+                    self.quality = self._quality(output)
+                    atomic_json(output / "QUALITY_REPORT.json", self.quality)
+                    atomic_json(output / "EVIDENCE.json", self._evidence_packet())
+                    self._write_repair_plan(output, report)
                     record = self._manifest(
                         source,
                         output,
                         backend_identity,
                         extracted,
                         report,
-                        rename,
-                        repair,
+                        rename and not plan_only,
+                        repair and not plan_only,
                     )
                     atomic_json(output / "MANIFEST.json", record)
                     self._write_report(output, report, record)
@@ -248,7 +299,10 @@ class ReconstructionPipeline:
                 publish_output(
                     store, output_key, binary_hash, str(output), str(destination)
                 )
-                complete = record["coverage"]["complete"]
+                complete = (
+                    record["coverage"]["complete"]
+                    and not self.quality["summary"]["mismatch"]
+                )
                 print(
                     f"Emitted {len(decompiled)} functions; parseable: {record['coverage']['parseable_functions']}; "
                     f"provider attempts: {self.ledger.snapshot()['attempts']}/{max_llm_calls}"
@@ -340,8 +394,13 @@ class ReconstructionPipeline:
                     "types": self.backend.get_detected_types(),
                     "call_graph": self.backend.get_call_graph(functions),
                     "objects": self.owner._extract_data_objects(data_symbols, sections),
+                    "layouts": self.backend.get_type_layouts()
+                    if isinstance(self.backend, EvidenceBackend)
+                    else {},
                 }
-                self.store.put("metadata", self.extraction_key, metadata)
+            # A backend may swallow its timeout internally. Commit only after
+            # the deadline context has verified the session is still healthy.
+            self.store.put("metadata", self.extraction_key, metadata)
         bodies, skipped = {}, []
         for function in metadata["functions"]:
             name, address = function["name"], function["address"]
@@ -356,6 +415,7 @@ class ReconstructionPipeline:
                         "size": function.get("size", 0),
                         "reason": "import trampoline",
                         "substantive": False,
+                        "thunk_target": function.get("thunk_target"),
                     }
                 )
                 continue
@@ -375,9 +435,28 @@ class ReconstructionPipeline:
                         "address": address,
                         "size": function.get("size", 0),
                         "info": function,
+                        "evidence": self.backend.get_function_evidence(address)
+                        if isinstance(self.backend, EvidenceBackend)
+                        else {
+                            "origin": "unsupported",
+                            "address": address,
+                            "gaps": [
+                                {
+                                    "kind": "unsupported",
+                                    "reason": "backend evidence unavailable",
+                                }
+                            ],
+                        },
                     }
                     self.store.put("function", key, body)
                 except Exception as error:
+                    if (
+                        isinstance(self.backend, BackendHealth)
+                        and not self.backend.is_alive()
+                    ):
+                        raise RuntimeError(
+                            "Backend session ended; completed functions remain cached"
+                        ) from error
                     self.extraction_stats["failures"] += 1
                     skipped.append(
                         {
@@ -417,6 +496,7 @@ class ReconstructionPipeline:
                 fingerprint(extracted["bodies"]),
                 minimum,
                 PIPELINE_VERSION,
+                extracted.get("type_renames", {}),
             ]
         )
         # The map is rebuilt cheaply from facts; normalized body artifacts remain
@@ -427,10 +507,15 @@ class ReconstructionPipeline:
         ):
             decompiled = cached["bodies"]
         else:
+            from target_c import rewrite_type_names
+
             decompiled = {
                 name: {
                     **data,
-                    "code": clean_decompiler_output(data["code"], extracted["str_map"]),
+                    "code": rewrite_type_names(
+                        clean_decompiler_output(data["code"], extracted["str_map"]),
+                        extracted.get("type_renames", {}),
+                    ),
                 }
                 for name, data in extracted["bodies"].items()
                 if data["size"] >= minimum
@@ -477,31 +562,221 @@ class ReconstructionPipeline:
             )
         return decompiled, rename_map, skipped, strings, objects
 
-    def _context(self, code: str, extracted: Dict, name: str = "") -> str:
-        info = extracted["binary_info"]
-        lines = [f"Binary ABI: {json.dumps(info, sort_keys=True)}"]
-        callees = extracted["call_graph"].get(name, [])
-        for callee in callees:
-            data = extracted["bodies"].get(callee)
-            if data and data.get("signature"):
-                lines.append(data["signature"])
-        for item in extracted["imports"]:
-            imported = item.get("name", "")
-            if imported and imported in code:
-                lines.append(f"Import: {imported}")
-        string_limit = self.prompt_limits.string_bytes
-        for item in extracted["strings"]:
-            text = item.get("string", "")
-            if text and (
-                text in code or item.get("name", "__no_string_flag__") in code
-            ):
-                lines.append(
-                    "Referenced string: " + repr(utf8_prefix(text, string_limit))
+    def _context(
+        self, code: str, extracted: Dict, name: str = "", diagnostics: str = ""
+    ) -> str:
+        records = self.store.context_records(
+            self.extraction_key, name, re.findall(r"[A-Za-z_]\w*", diagnostics)
+        )
+        return pack_context(
+            extracted["binary_info"],
+            records,
+            diagnostics,
+            self.prompt_limits.context_bytes,
+            self.prompt_limits.string_bytes,
+        )
+
+    def _evidence_packet(self) -> Dict:
+        return {
+            "schema_version": 1,
+            "extraction_key": self.extraction_key,
+            "binary": self.extracted["binary_info"],
+            "functions": self.extracted["functions"],
+            "layouts": self.extracted.get("layouts", {}),
+            "packets": {
+                body["address"]: body.get("evidence", {})
+                for body in self.decompiled.values()
+            },
+            "selective": self.__dict__.get("selective_packets", {}),
+        }
+
+    def _quality(self, output: Path) -> Dict:
+        hashes = {
+            str(path.relative_to(output)): file_hash(str(path))
+            for path in sorted(output.rglob("*"))
+            if path.is_file() and path.suffix in (".c", ".h")
+        }
+        report = self._validate(output)
+        if report is not None and any(
+            not diagnostic.file.endswith(".c") for diagnostic in report.parse_errors
+        ):
+            ast = {
+                "functions": {},
+                "gaps": [
+                    {
+                        "kind": "unavailable",
+                        "reason": "shared declarations block source AST checks",
+                    }
+                ],
+            }
+        else:
+            ast = source_facts(output, self.extracted["binary_info"], self.store)
+        return quality_report(
+            self.decompiled, self.names, ast, hashes, self._evidence_packet()
+        )
+
+    def _recheck_restored_repairs(self, output: Path) -> None:
+        repaired = {
+            name: body["renamed_code"]
+            for name, body in self.decompiled.items()
+            if body.get("was_rewritten")
+        }
+        headers = dict(self.header_overrides)
+        if not repaired and not headers:
+            return
+        candidate_quality = self.quality
+        candidate_report = self._validate(output)
+        for name in repaired:
+            self.decompiled[name]["renamed_code"] = self.original_bodies[name]
+        self.header_overrides = {}
+        self._emit(output)
+        baseline = self._quality(output)
+        baseline_report = self._validate(output)
+        compatible = mismatch_keys(candidate_quality) <= mismatch_keys(baseline)
+        if candidate_report is None or baseline_report is None:
+            compatible = False
+        else:
+            compatible = compatible and {
+                (d.file, d.message) for d in candidate_report.parse_errors
+            } <= {(d.file, d.message) for d in baseline_report.parse_errors}
+        if compatible:
+            self.header_overrides = headers
+            for name, code in repaired.items():
+                self.decompiled[name]["renamed_code"] = code
+        else:
+            for name in repaired:
+                self.decompiled[name]["was_rewritten"] = False
+            self.repair_notes.append(
+                {
+                    "status": "rejected",
+                    "reason": "cached repairs failed current verification",
+                }
+            )
+        self._emit(output)
+        self.quality = candidate_quality if compatible else baseline
+        self._refresh_dependencies()
+
+    def _selective_evidence(self, source: str) -> None:
+        self.selective_packets = {}
+        if self.evidence_mode != "selective":
+            return
+        candidates = sorted(
+            self.quality["functions"],
+            key=lambda row: (
+                not any(check["status"] == "mismatch" for check in row["checks"]),
+                int(row["address"], 0),
+            ),
+        )
+        queried, selected, opened = 0, 0, False
+        try:
+            for row in candidates:
+                address = row["address"]
+                if not any(check["status"] != "pass" for check in row["checks"]):
+                    continue
+                if selected >= self.max_evidence_functions:
+                    self.selective_packets[address] = {
+                        "gaps": [
+                            {
+                                "kind": "limit",
+                                "reason": "selective evidence function limit",
+                            }
+                        ]
+                    }
+                    continue
+                selected += 1
+                key = fingerprint(
+                    [self.extraction_key, address, "normalized-evidence-v1"]
                 )
-        for declaration in extracted["types"]:
-            if len(declaration.encode("utf-8")) < 2000:
-                lines.append(declaration)
-        return utf8_prefix("\n".join(lines), self.prompt_limits.context_bytes)
+                packet = self.store.get("selective-evidence", key)
+                if packet is None:
+                    if queried >= self.max_evidence_functions:
+                        self.selective_packets[address] = {
+                            "gaps": [
+                                {
+                                    "kind": "limit",
+                                    "reason": "selective evidence function limit",
+                                }
+                            ]
+                        }
+                        continue
+                    if not isinstance(self.backend, EvidenceBackend):
+                        packet = {
+                            "gaps": [
+                                {
+                                    "kind": "unsupported",
+                                    "reason": "normalized evidence unavailable",
+                                }
+                            ]
+                        }
+                    else:
+                        queried += 1
+                        try:
+                            if not opened:
+                                deep = os.getenv(
+                                    "RECONSTRUCTION_DEEP_ANALYSIS", "false"
+                                ).lower() in ("1", "true", "yes")
+                                self.backend.open_binary(source, deep=deep)
+                                opened = True
+                            packet = self.backend.get_function_evidence(
+                                address, normalized=True
+                            )
+                        except Exception as error:
+                            packet = {
+                                "gaps": [{"kind": "query_failed", "reason": str(error)}]
+                            }
+                            if (
+                                isinstance(self.backend, BackendHealth)
+                                and not self.backend.is_alive()
+                            ):
+                                selected = self.max_evidence_functions
+                    self.store.put("selective-evidence", key, packet)
+                self.selective_packets[address] = packet
+        finally:
+            self.backend.close()
+        self.extraction_stats["evidence_queries"] = queried
+
+    def _write_repair_plan(self, output: Path, report) -> None:
+        jobs = self._jobs(output, report) if report else []
+        pending = []
+        for job in jobs:
+            context = self._context(
+                job["source"], self.extracted, job["name"], job["diagnostics"]
+            )
+            # Exact prompt eligibility is still checked by AIAnalyzer before a
+            # provider attempt. This preflight deliberately reserves overhead.
+            byte_estimate = len(
+                (
+                    job["source"]
+                    + context
+                    + job["diagnostics"]
+                    + AIAnalyzer.REPAIR_PROMPT
+                ).encode("utf-8")
+            )
+            pending.append(
+                {
+                    "target": job["name"],
+                    "header": job["header"],
+                    "diagnostics": job["diagnostics"],
+                    "estimated_prompt_bytes": byte_estimate,
+                    "oversized": byte_estimate > self.prompt_limits.request_bytes,
+                }
+            )
+        atomic_json(
+            output / "REPAIR_PLAN.json",
+            {
+                "schema_version": 1,
+                "plan_only": self.plan_only,
+                "global_attempt_limit": self.ledger.limit,
+                "attempts_used": self.ledger.snapshot()["attempts"],
+                "estimate_basis": "prompt text plus full source, diagnostics, and bounded context; provider overhead excluded",
+                "selected_jobs": pending,
+                "dependency_groups": self.dependency_groups,
+                "cache": self.extraction_stats,
+                "extraction_gaps": self.skipped,
+                "quality": self.quality["summary"],
+                "evidence_gaps": self.quality["gaps"],
+            },
+        )
 
     def _rename(self, bodies: Dict, names, extracted: Dict):
         from reconstructor import filter_variable_renames
@@ -664,6 +939,30 @@ class ReconstructionPipeline:
             },
             call_graph=self.extracted["call_graph"],
         )
+        atomic_json(output / "TARGET.json", self.extracted["binary_info"])
+        from target_c import compiler_flags, find_clang
+
+        compiler = find_clang() or validator.find_c_compiler() or "cc"
+        atomic_json(
+            output / "compile_commands.json",
+            [
+                {
+                    "directory": ".",
+                    "file": str(path.relative_to(output)),
+                    "arguments": [
+                        "clang" if "clang" in Path(compiler).name else "cc",
+                        *compiler_flags(
+                            self.extracted["binary_info"],
+                            clang="clang" in Path(compiler).name,
+                        ),
+                        "-Iinclude",
+                        "-I.",
+                        str(path.relative_to(output)),
+                    ],
+                }
+                for path in sorted(output.rglob("*.c"))
+            ],
+        )
         for relative, content in self.header_overrides.items():
             (output / relative).write_text(content, encoding="utf-8")
 
@@ -689,7 +988,7 @@ class ReconstructionPipeline:
 
     def _validate(self, output: Path) -> Optional[validator.ValidationReport]:
         try:
-            return validator.validate_project(str(output))
+            return validator.validate_project(str(output), store=self.store)
         except validator.CompilerNotFound:
             return None
 
@@ -753,7 +1052,7 @@ class ReconstructionPipeline:
                 }
             )
         if jobs:
-            return jobs[:1]
+            return jobs
         spans = self._source_spans(output)
         for name, span in spans.items():
             diagnostics = [
@@ -772,14 +1071,20 @@ class ReconstructionPipeline:
                         "key": self._body_key(name, self.original_bodies[name]),
                     }
                 )
-        return jobs
+        return sorted(
+            jobs,
+            key=lambda job: (
+                self.job_rank.get(job["name"], len(self.job_rank)),
+                job["name"],
+            ),
+        )
 
     def _propose(self, job: Dict):
         try:
             return self.ai.repair_source(
                 job["source"],
                 job["diagnostics"],
-                self._context(job["source"], self.extracted, job["name"]),
+                job["context"],
             ), None
         except Exception as error:
             return None, error
@@ -807,6 +1112,10 @@ class ReconstructionPipeline:
                         break
                 if not jobs:
                     break
+                for job in jobs:
+                    job["context"] = self._context(
+                        job["source"], self.extracted, job["name"], job["diagnostics"]
+                    )
                 futures = [
                     (
                         job,
@@ -894,15 +1203,18 @@ class ReconstructionPipeline:
                 temporary = Path(directory)
                 self._emit(temporary)
                 checked = self._validate(temporary)
+                quality = self._quality(temporary)
             if checked is not None:
                 previous = {(d.file, d.message) for d in report.parse_errors}
                 remaining = {(d.file, d.message) for d in checked.parse_errors}
                 accepted = (
                     len(checked.parse_errors) < len(report.parse_errors)
                     and remaining <= previous
+                    and mismatch_keys(quality) <= mismatch_keys(self.quality)
                 )
                 if accepted:
                     report = checked
+                    self.quality = quality
                     self.store.put("repair", job["key"], candidate)
                     if not job["header"]:
                         self.decompiled[job["name"]]["was_rewritten"] = True
@@ -987,6 +1299,10 @@ class ReconstructionPipeline:
                 "parse_errors": len(report.parse_errors),
                 "type_errors": len(report.type_errors),
                 "is_parseable": report.is_parseable,
+                "strict_success": not report.diagnostics,
+                "target": report.target,
+                "target_aware": report.target_verified,
+                "cached_files": report.cached_files,
             }
         )
         files = {
@@ -995,7 +1311,8 @@ class ReconstructionPipeline:
             if p.is_file() and p.suffix in (".c", ".h")
         }
         return {
-            "schema_version": 2,
+            "schema_version": 3,
+            "extraction_key": self.extraction_key,
             "binary": {
                 "file_name": source.name,
                 "file_path": str(source),
@@ -1029,6 +1346,14 @@ class ReconstructionPipeline:
             "coverage": coverage,
             "source_hashes": files,
             "repair_outcomes": self.repair_notes,
+            "quality": {
+                "schema_version": 1,
+                "report": "QUALITY_REPORT.json",
+                "report_sha256": file_hash(str(output / "QUALITY_REPORT.json")),
+                "evidence_sha256": file_hash(str(output / "EVIDENCE.json")),
+                "target_sha256": file_hash(str(output / "TARGET.json")),
+                "summary": self.quality["summary"],
+            },
         }
 
     def _write_report(self, output: Path, report, record: Dict):
@@ -1043,12 +1368,21 @@ class ReconstructionPipeline:
             + "\n```\n"
         )
         text += "\nSyntax checks and repair guards do not prove semantic equivalence or scanner recall.\n"
+        text += (
+            "\n## Evidence checks\n\n"
+            + json.dumps(self.quality["summary"], sort_keys=True)
+            + "\n\nSee QUALITY_REPORT.json for individual checked properties and unknowns.\n"
+        )
         (output / "RECONSTRUCTION_REPORT.md").write_text(text, encoding="utf-8")
         atomic_json(
             output / "RECONSTRUCTION_STATUS.json",
             {
-                "status": "completed" if record["coverage"]["complete"] else "partial",
-                "complete": record["coverage"]["complete"],
+                "status": "completed"
+                if record["coverage"]["complete"]
+                and not self.quality["summary"]["mismatch"]
+                else "partial",
+                "complete": record["coverage"]["complete"]
+                and not self.quality["summary"]["mismatch"],
             },
         )
         if report is not None:

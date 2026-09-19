@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 
-STORE_VERSION = 1
+STORE_VERSION = 2
 
 
 def fingerprint(value) -> str:
@@ -58,6 +58,25 @@ class ReconstructionStore:
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS jobs "
             "(key TEXT PRIMARY KEY, rounds INTEGER NOT NULL, status TEXT NOT NULL)"
+        )
+        # Additive migration: originals, accepted candidates, and round counts
+        # survive evidence-index changes.
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS evidence_nodes "
+            "(scope TEXT, identity TEXT, kind TEXT NOT NULL, payload TEXT NOT NULL, "
+            "PRIMARY KEY(scope, identity))"
+        )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS evidence_links "
+            "(scope TEXT, source TEXT, target TEXT, kind TEXT, "
+            "PRIMARY KEY(scope, source, target, kind))"
+        )
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS evidence_incoming ON evidence_links(scope, target)"
+        )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS evidence_names "
+            "(scope TEXT, name TEXT, identity TEXT, PRIMARY KEY(scope, name, identity))"
         )
         self.connection.commit()
 
@@ -148,6 +167,53 @@ class ReconstructionStore:
 
     def close(self):
         self.connection.close()
+
+    def index_evidence(self, scope: str, nodes, links, names=()):
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM evidence_links WHERE scope=?", (scope,)
+            )
+            self.connection.execute(
+                "DELETE FROM evidence_nodes WHERE scope=?", (scope,)
+            )
+            self.connection.execute(
+                "DELETE FROM evidence_names WHERE scope=?", (scope,)
+            )
+            self.connection.executemany(
+                "INSERT INTO evidence_nodes VALUES (?, ?, ?, ?)",
+                [
+                    (scope, identity, kind, json.dumps(payload, ensure_ascii=False))
+                    for identity, kind, payload in nodes
+                ],
+            )
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO evidence_links VALUES (?, ?, ?, ?)",
+                [(scope, source, target, kind) for source, target, kind in links],
+            )
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO evidence_names VALUES (?, ?, ?)",
+                [(scope, name, identity) for name, identity in names],
+            )
+
+    def context_records(self, scope: str, source: str, diagnostic_names=()):
+        tokens = sorted(set(diagnostic_names))[:200]
+        named = (
+            " OR n.identity IN (SELECT identity FROM evidence_names WHERE scope=? AND name IN ("
+            + ",".join("?" for _ in tokens)
+            + "))"
+            if tokens
+            else ""
+        )
+        rows = self.connection.execute(
+            "SELECT n.kind, n.payload FROM evidence_nodes n WHERE n.scope=? AND (n.identity IN "
+            "(SELECT target FROM evidence_links WHERE scope=? AND source=?)"
+            + named
+            + ") ORDER BY n.kind, n.identity",
+            (scope, scope, source, scope, *tokens)
+            if tokens
+            else (scope, scope, source),
+        )
+        return [{"kind": kind, **json.loads(payload)} for kind, payload in rows]
 
 
 def output_inventory(root: str) -> Dict[str, str]:

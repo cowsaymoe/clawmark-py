@@ -203,6 +203,20 @@ def main() -> int:
         print("\n❌ Setup incomplete; check the toolchain configuration above")
         return 1
 
+    from target_c import find_clang
+
+    clang = find_clang()
+    if clang:
+        subprocess.run([clang, "--version"], check=True, timeout=10)
+    else:
+        print("Clang is recommended for target-aware validation and AST evidence.")
+        print(
+            "Install clang, llvm, and lld using your system package manager, or set CLANG_PATH."
+        )
+        print(
+            "GCC remains available for local syntax checks; unavailable AST evidence is reported."
+        )
+
     print("\n🎉 Setup completed successfully!")
     print("\n📚 Quick start:")
     backend_flag = " --backend radare2" if args.backend == "radare2" else ""
