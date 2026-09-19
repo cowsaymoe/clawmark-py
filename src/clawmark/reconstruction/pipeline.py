@@ -267,11 +267,10 @@ class ReconstructionPipeline:
                 # Step 4: validate shared headers first, then translation units.
                 with self.ledger.stage("validation"):
                     report = self._validate(output)
-                    self.quality = self._quality(output)
+                    self.quality = self._quality(output, report)
                     # Accepted model work is reused only while its checked
                     # properties remain at least as sound as the base export.
-                    self._recheck_restored_repairs(output)
-                    report = self._validate(output)
+                    report = self._recheck_restored_repairs(output, report)
                 with self.ledger.stage("evidence"):
                     self._selective_evidence(str(source))
 
@@ -288,7 +287,7 @@ class ReconstructionPipeline:
 
                 # Step 6: publish provenance, coverage, diagnostics, and usage.
                 with self.ledger.stage("reporting"):
-                    self.quality = self._quality(output)
+                    self.quality = self._quality(output, report)
                     atomic_json(output / "QUALITY_REPORT.json", self.quality)
                     atomic_json(output / "EVIDENCE.json", self._evidence_packet())
                     self._write_repair_plan(output, report)
@@ -598,13 +597,14 @@ class ReconstructionPipeline:
             "selective": self.__dict__.get("selective_packets", {}),
         }
 
-    def _quality(self, output: Path) -> Dict:
+    def _quality(
+        self, output: Path, report: Optional[validator.ValidationReport]
+    ) -> Dict:
         hashes = {
             str(path.relative_to(output)): file_hash(str(path))
             for path in sorted(output.rglob("*"))
             if path.is_file() and path.suffix in (".c", ".h")
         }
-        report = self._validate(output)
         if report is not None and any(
             not diagnostic.file.endswith(".c") for diagnostic in report.parse_errors
         ):
@@ -623,7 +623,9 @@ class ReconstructionPipeline:
             self.decompiled, self.names, ast, hashes, self._evidence_packet()
         )
 
-    def _recheck_restored_repairs(self, output: Path) -> None:
+    def _recheck_restored_repairs(
+        self, output: Path, candidate_report: Optional[validator.ValidationReport]
+    ) -> Optional[validator.ValidationReport]:
         repaired = {
             name: body["renamed_code"]
             for name, body in self.decompiled.items()
@@ -631,15 +633,14 @@ class ReconstructionPipeline:
         }
         headers = dict(self.header_overrides)
         if not repaired and not headers:
-            return
+            return candidate_report
         candidate_quality = self.quality
-        candidate_report = self._validate(output)
         for name in repaired:
             self.decompiled[name]["renamed_code"] = self.original_bodies[name]
         self.header_overrides = {}
         self._emit(output)
-        baseline = self._quality(output)
         baseline_report = self._validate(output)
+        baseline = self._quality(output, baseline_report)
         compatible = mismatch_keys(candidate_quality) <= mismatch_keys(baseline)
         if candidate_report is None or baseline_report is None:
             compatible = False
@@ -663,6 +664,7 @@ class ReconstructionPipeline:
         self._emit(output)
         self.quality = candidate_quality if compatible else baseline
         self._refresh_dependencies()
+        return candidate_report if compatible else baseline_report
 
     def _selective_evidence(self, source: str) -> None:
         self.selective_packets = {}
@@ -1221,7 +1223,7 @@ class ReconstructionPipeline:
                 temporary = Path(directory)
                 self._emit(temporary)
                 checked = self._validate(temporary)
-                quality = self._quality(temporary)
+                quality = self._quality(temporary, checked)
             if checked is not None:
                 previous = {(d.file, d.message) for d in report.parse_errors}
                 remaining = {(d.file, d.message) for d in checked.parse_errors}
