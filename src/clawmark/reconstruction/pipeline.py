@@ -676,6 +676,8 @@ class ReconstructionPipeline:
             ),
         )
         queried, selected, opened = 0, 0, False
+        backend_failure = None
+        retryable_gaps = {"query_failed", "backend_unavailable"}
         try:
             for row in candidates:
                 address = row["address"]
@@ -696,18 +698,21 @@ class ReconstructionPipeline:
                     [self.extraction_key, address, "normalized-evidence-v1"]
                 )
                 packet = self.store.get("selective-evidence", key)
+                if packet is not None and any(
+                    gap.get("kind") in retryable_gaps for gap in packet.get("gaps", [])
+                ):
+                    packet = None
                 if packet is None:
-                    if queried >= self.max_evidence_functions:
-                        self.selective_packets[address] = {
+                    if backend_failure is not None:
+                        packet = {
                             "gaps": [
                                 {
-                                    "kind": "limit",
-                                    "reason": "selective evidence function limit",
+                                    "kind": "backend_unavailable",
+                                    "reason": backend_failure,
                                 }
                             ]
                         }
-                        continue
-                    if not isinstance(self.backend, EvidenceBackend):
+                    elif not isinstance(self.backend, EvidenceBackend):
                         packet = {
                             "gaps": [
                                 {
@@ -717,14 +722,17 @@ class ReconstructionPipeline:
                             ]
                         }
                     else:
-                        queried += 1
                         try:
                             if not opened:
                                 deep = os.getenv(
                                     "RECONSTRUCTION_DEEP_ANALYSIS", "false"
                                 ).lower() in ("1", "true", "yes")
-                                self.backend.open_binary(source, deep=deep)
+                                if not self.backend.open_binary(source, deep=deep):
+                                    raise RuntimeError(
+                                        "Binary analysis did not complete"
+                                    )
                                 opened = True
+                            queried += 1
                             packet = self.backend.get_function_evidence(
                                 address, normalized=True
                             )
@@ -732,12 +740,16 @@ class ReconstructionPipeline:
                             packet = {
                                 "gaps": [{"kind": "query_failed", "reason": str(error)}]
                             }
-                            if (
+                            if not opened or (
                                 isinstance(self.backend, BackendHealth)
                                 and not self.backend.is_alive()
                             ):
-                                selected = self.max_evidence_functions
-                    self.store.put("selective-evidence", key, packet)
+                                backend_failure = str(error)
+                    if not any(
+                        gap.get("kind") in retryable_gaps
+                        for gap in packet.get("gaps", [])
+                    ):
+                        self.store.put("selective-evidence", key, packet)
                 self.selective_packets[address] = packet
         finally:
             self.backend.close()
