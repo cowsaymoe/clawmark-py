@@ -180,8 +180,10 @@ def permanent_provider_error(error: Exception) -> bool:
     response = error.__dict__.get("response")
     if status is None and response is not None:
         status = response.__dict__.get("status_code")
-    if status in (400, 401, 403, 404, 405, 422):
-        return True
+    if status is not None:
+        # A bad request (400/422) can be specific to one function's prompt.
+        # Stop the invocation only when credentials or the endpoint are unusable.
+        return status in (401, 403, 404, 405)
     return isinstance(
         error,
         (

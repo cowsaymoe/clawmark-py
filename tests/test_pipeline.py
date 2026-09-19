@@ -308,6 +308,41 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(len(provider.calls), 2)
         self.assertEqual(backend.opens, 1)
 
+    def test_rejected_request_does_not_block_other_repairs(self):
+        class Rejected(ValueError):
+            def __init__(self, status):
+                super().__init__("request does not fit the model")
+                self.status_code = status
+
+        class RejectMain(RecordingProvider):
+            def chat(self, **kwargs):
+                response = super().chat(**kwargs)
+                source = kwargs["messages"][0]["content"].split("Complete source:")[-1]
+                if "int main(void)" in source:
+                    raise Rejected(status)
+                return response
+
+        for status in (400, 422):
+            with self.subTest(status=status):
+                self.output = self.root / f"out-{status}"
+                self.cache = self.root / f"cache-{status}"
+                backend = FakeBackend(
+                    {
+                        "0x1000": "int main(void) {\n return 0\n}",
+                        "0x2000": "int other(void) {\n return 0\n}",
+                    }
+                )
+                provider = RejectMain(
+                    {"edits": [{"old": "return 0\n", "new": "return 0;\n"}]}
+                )
+                ai = AIAnalyzer(model_name="fixture", provider=provider)
+                ai.max_retries = 1
+                result, _ = self.run_pipeline(backend, ai)
+                self.assertFalse(result)
+                self.assertEqual(len(provider.calls), 2)
+                self.assertEqual(self.manifest()["coverage"]["parseable_functions"], 1)
+                self.assertTrue(ai.ledger.can_schedule)
+
     def test_provider_outage_does_not_permanently_consume_repair_rounds(self):
         class Broken:
             def chat(self, **kwargs):
