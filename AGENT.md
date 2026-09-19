@@ -25,43 +25,35 @@ commands are:
 
 # Repository Layout
 
-This is a **flat single-package-less repo** — all modules live at the repository
-root and import each other directly (`from llm_provider import ...`). There is no
-`src/` layout, no `pyproject.toml`, and no installed console script; everything
-runs through `python clawmark.py <command>`.
+The installable Python package is in `src/clawmark/`. Use absolute package
+imports (`from clawmark.llm.provider import ...`), and keep application code
+independent of repository-only tests and benchmarks. `pyproject.toml` owns
+packaging, dependencies, console commands, and Ruff's sample exclusions.
 
-| File | Role |
+| Path | Role |
 |---|---|
-| `clawmark.py` | CLI entry point (`argparse`) and `ClawMarkAnalyzer`, which wires radare2 + AI + DB together for the `analyze`, `export`, `list`, and `reconstruct` commands. |
-| `radare_analyzer.py` | `RadareAnalyzer` — the **only** place that talks to radare2. Wraps `r2pipe` commands (`aaa`, `afl`, `pdf`, `pdc/pdd/pdg`, `is`, `iz`, `ii`, `iS`, …) and returns plain dicts/lists. |
-| `ai_analyzer.py` | `AIAnalyzer` — all LLM prompts (class-level `*_PROMPT` constants) and the calls built on them: vulnerability identification/classification, batch function renaming, variable renaming, function rewriting, type inference. |
-| `llm_provider.py` | Provider abstraction. `LLMProvider.chat()` is the single interface. Two families implement it: HTTP API clients (`HuggingFaceProvider`, `OpenAIProvider`, `AnthropicProvider`, `OllamaProvider`, `OpenAICompatibleProvider`) and local CLI subprocess drivers (`ClaudeCodeProvider`, `CodexProvider`, sharing `LocalCliProvider`). `create_provider()` selects one from config; `strip_json_fences()` is the shared unwrapper for models that fence their JSON. |
-| `reconstructor.py` | C emission and normalization: `RenameMap` (rename bookkeeping + conflict resolution), `ProjectWriter` (file grouping, header/type/globals/string generation, build files), and `Reconstructor.run()` which delegates to the staged pipeline. Also owns the C-correctness helpers every emitted identifier and literal must pass through (`sanitize_c_identifier`, `strip_r2_prefix`, `escape_c_string`, `generate_intrinsics_header`) and the exclusion sets (`CRT_FUNCTIONS`, `LIBC_GLOBALS`, `RUNTIME_DECLARED`, `IMPORT_TO_HEADER`). Largest and most intricate file in the repo. |
-| `validator.py` | Syntax-checks emitted projects with target-aware Clang when ABI metadata is available, otherwise the existing compiler fallback. Separates blocking parse/declaration errors from other type diagnostics and caches results by source/header/compiler identity. Compile-only; never links or runs anything. |
-| `manifest.py` | `MANIFEST.json` — the provenance record mapping each emitted symbol and source file back to its original backend name, address, and size, plus every skipped function and why. This is what makes a scan finding at `src/main.c:42` traceable to an address. |
-| `zeropath_client.py` | Packaging (`git init` + commit, `README.md`, `.gitignore`) and submission via the ZeroPath CLI. Also owns `GENERATED_CODE_MARKERS` / `EXCLUDED_DIRECTORY_NAMES` — see the warning under *Domain-specific guidelines*. |
-| `test_reconstructor.py` | Fast regression tests for the invariants that decide whether emitted C is usable by a scanner. Pure functions only — no radare2, no LLM, no network. |
-| `reconstruction_pipeline.py` | Extraction, normalization, opt-in naming, emission, validation, guarded repair, and provenance/metrics publication. |
-| `reconstruction_store.py` | Dedicated SQLite job/artifact store, content-addressed originals, locks, and journaled atomic export publication. Separate from the findings database. |
-| `llm_runtime.py`, `repair_guard.py` | Shared attempt budget/usage ledger, prompt byte limits, anchored edits, and conservative operation preservation. |
-| `binary_backend.py`, `ghidra_backend.py`, `ghidra_worker.py` | Backend contract, shared Ghidra default, and isolated PyGhidra worker with persistent native projects; see `GHIDRA.md`. |
-| `ghidra_evidence.py`, `source_evidence.py`, `reconstruction_quality.py` | Native instruction/P-code evidence, cached Clang AST/layout facts, conservative property checks, and static replay. Missing correspondence remains unknown. |
-| `c_symbols.py`, `target_c.py`, `evidence_context.py` | Token-based native aliases, target declarations and compiler flags, indexed repair context, and iterative dependency scheduling. |
-| `upload_validation.py` | Current validation, provenance hashes, coverage, and explicit partial-upload gating. |
-| `test_pipeline.py`, `test_backends.py` | Offline contracts plus opt-in native Ghidra reuse, writer lock, and crash-recovery checks. |
-| `benchmark_reconstruction.py` | Static cold/resume corpus measurements with no model requests or uploads. |
-| `compare_backends.py`, `comparison_fixture.c`, `test_comparison.py` | Paired backend timings and known-source entry/call/C-validity measurements; see `BACKEND_COMPARISON.md`. |
-| `benchmark_fidelity.py`, `fidelity_fixture.c`, `test_fidelity.py` | ARM32/AArch64 static source fixtures and regression tests for identity, evidence, quality gates, planning, and caches; see `FIDELITY_RESULTS.md`. |
-| `probe_backend_options.py` | Isolated source-fixture accuracy probes for radare2 casts and Ghidra parameter analysis; not a timing benchmark. |
-| `database.py` | `BinaryDatabase` — SQLite schema and accessors for the `binaries`, `functions`, and `vulnerabilities` tables. |
-| `db_utils.py` | Standalone DB maintenance CLI: export to JSON, prune old rows, vacuum, stats. |
-| `setup.py` | **Not** a packaging file — installs Python dependencies, creates `.env`, and verifies the configured Ghidra/JDK launcher; `--backend radare2` installs/verifies radare2 instead. |
-| `test_clawmark.py` | Smoke test: compiles a deliberately vulnerable C program with `gcc`, runs `clawmark.py analyze` on it, and checks the output. Requires `gcc` and `radare2`. |
-| `.env.example` | Documents every supported environment variable. Copy to `.env`. |
-| `test_files/` | Sample binaries and an extracted rootfs used for manual testing. Third-party content — do not lint, refactor, or "fix" anything under here. |
+| `src/clawmark/cli.py`, `__main__.py` | CLI argument handling and application wiring; `clawmark` and `python -m clawmark` share the same entry point. |
+| `src/clawmark/backends/` | Backend protocols, radare2 adapter, Ghidra adapter, isolated PyGhidra worker, and native evidence collection. |
+| `src/clawmark/reconstruction/` | Staged pipeline, C writer, symbol normalization, context indexing, guarded repairs, cache store, and manifest. |
+| `src/clawmark/validation/` | Compiler and target ABI checks, source evidence, fidelity comparisons/replay, and upload gates. |
+| `src/clawmark/llm/` | Analysis prompts, provider adapters, shared attempt budgets, and prompt limits. |
+| `src/clawmark/database.py`, `db_cli.py` | Findings database and its maintenance CLI (`clawmark-db`). |
+| `src/clawmark/zeropath.py` | ZeroPath packaging, submission, and scanner exclusion constants. |
+| `tests/` | Discoverable offline regressions and shared static fixtures; native Ghidra tests are opt-in. The invariant suite participates in discovery. |
+| `tests/manual/` | Explicit integration workflows that can call paid models; never run speculatively or include them in ordinary discovery. |
+| `benchmarks/`, `benchmarks/fixtures/` | Static accuracy/scaling experiments and trusted C fixture sources. Run with `python -m benchmarks.<module>` from the checkout. |
+| `scripts/setup_environment.py` | Environment installer and native toolchain verification, distinct from Python packaging. |
+| `docs/guides/`, `docs/design/`, `docs/benchmarks/` | Usage, architecture decisions, and historical measurements with their original JSON snapshots. |
+| `clawmark.py` | Small compatibility launcher for old commands; redirects imports to the actual package so it cannot shadow it. |
+| `.env.example`, `requirements.txt` | Configuration reference and compatibility installer (`-e .[dev]`). |
+| `test_files/`, `samples/` | Ignored, local third-party samples. Never lint, refactor, execute, or move them. |
 
-There is no `clawmark/` package directory. An abandoned package layout once left
-stale `__pycache__` there; it has been deleted. Do not recreate it.
+See [docs/architecture.md](docs/architecture.md) for the module map and pipeline.
+The package initializer stays lightweight: importing `clawmark` must not start a
+backend, initialize a provider, or read configuration. Ghidra's subprocess runs
+as `python -m clawmark.backends.ghidra_worker`; preserve its module-based launch.
+Benchmark fixture paths resolve relative to the benchmark module, not the working
+directory. Historical JSON reports retain their measured paths and hashes.
 
 ## The reconstruction pipeline
 
@@ -78,7 +70,7 @@ CFG/P-code; basic evidence reuses Ghidra's normal result. New-format scan/upload
 gates also require current quality/evidence hashes and no confirmed mismatches
 unless `--allow-partial` is explicit. Unknown evidence alone is not a mismatch.
 Clang supplies target-aware AST/layout checks; GCC remains a syntax fallback.
-See `FIDELITY.md`. Run `test_fidelity` alongside the existing offline tests.
+See `docs/guides/FIDELITY.md`. Run `tests.test_fidelity` alongside the existing offline tests.
 
 Every decompiled definition gets a valid, stable C identifier, including when no
 model is available. Originals stay in the cache. No default size filter may drop
@@ -108,7 +100,7 @@ after the backend comparison. `--backend radare2` remains available; radare2
 decompiler flags require it. Native Ghidra projects have one writer, bounded
 analysis/decompiler deadlines, and no sample execution. The original coverage
 parity target remains unmet; this default change does not waive validation or
-upload gates. See `IMPLEMENTATION_PLAN.md` and `BACKEND_COMPARISON.md` for evidence
+upload gates. See `docs/design/IMPLEMENTATION_PLAN.md` and `docs/benchmarks/BACKEND_COMPARISON.md` for evidence
 and remaining export improvements.
 
 ## Configuration
@@ -122,7 +114,7 @@ Configuration is environment-based, loaded via `python-dotenv` at CLI startup.
 `PARALLEL_ANALYSIS` is a legacy unused setting. Reconstruction uses
 `RECONSTRUCTION_CACHE_DIR`, `RECONSTRUCTION_DEEP_ANALYSIS`, `ANALYSIS_TIMEOUT`,
 `MAX_LLM_CALLS`, `LLM_WORKERS`, and the three prompt/context byte limits. Optional
-Ghidra settings and the paired toolchain are documented in `GHIDRA.md`.
+Ghidra settings and the paired toolchain are documented in `docs/guides/GHIDRA.md`.
 `HUGGINGFACE_TOKEN` and the `--hf-token` flag are legacy aliases for
 `AI_API_KEY`. When you add a setting, document it in `.env.example` in the same
 change.
@@ -139,26 +131,26 @@ Always run project commands through **WSL** using the in-project virtualenv
 (`.venv/` is a POSIX venv with `bin/`, not a Windows one):
 
 ```bash
-wsl bash -lc 'cd /mnt/f/Development/clawmark-py && source .venv/bin/activate && python clawmark.py --help'
+wsl bash -lc 'cd /mnt/f/Development/clawmark-py && source .venv/bin/activate && python -m clawmark --help'
 ```
 
 Common invocations:
 
 ```bash
-python clawmark.py analyze <binary> [--force]
-python clawmark.py reconstruct <binary> -o ./out --repair off --max-llm-calls 0
-python clawmark.py reconstruct <binary> -o ./out --resume --max-llm-calls 100
-python clawmark.py reconstruct <binary> --backend radare2 --decompiler pdg --repair off
-python clawmark.py scan <binary> [-o ./out] [--sarif out.sarif] [--strict] [--no-upload]
-python clawmark.py upload ./out [--sarif out.sarif]
-python clawmark.py list
-python clawmark.py export <binary> [--output report.json]
-python db_utils.py            # DB maintenance subcommands
-python test_reconstructor.py  # fast invariant tests (no radare2, no LLM, no network)
-python -m unittest test_pipeline test_backends # offline contracts
-python -m unittest test_comparison # benchmark scoring contracts
-CLAWMARK_TEST_GHIDRA=1 python -m unittest test_backends # requires the pinned native toolchain
-python test_clawmark.py       # legacy smoke test; can make paid model calls
+python -m clawmark analyze <binary> [--force]
+python -m clawmark reconstruct <binary> -o ./out --repair off --max-llm-calls 0
+python -m clawmark reconstruct <binary> -o ./out --resume --max-llm-calls 100
+python -m clawmark reconstruct <binary> --backend radare2 --decompiler pdg --repair off
+python -m clawmark scan <binary> [-o ./out] [--sarif out.sarif] [--strict] [--no-upload]
+python -m clawmark upload ./out [--sarif out.sarif]
+python -m clawmark list
+python -m clawmark export <binary> [--output report.json]
+python -m clawmark.db_cli            # DB maintenance subcommands
+python -m tests.test_reconstructor  # fast invariant tests (no radare2, no LLM, no network)
+python -m unittest tests.test_pipeline tests.test_backends # offline contracts
+python -m unittest tests.test_comparison # benchmark scoring contracts
+CLAWMARK_TEST_GHIDRA=1 python -m unittest tests.test_backends # requires the pinned native toolchain
+python -m tests.manual.analyze_smoke       # legacy smoke test; can make paid model calls
 ```
 
 `scan` and `upload` shell out to the ZeroPath CLI, which holds its own
@@ -168,11 +160,10 @@ speculatively; `scan --no-upload` exercises the whole pipeline locally.
 
 ## Linting
 
-`ruff` is the only linter/formatter, pinned in `requirements.txt`, with **no
-config file** — it runs on defaults. Run `ruff check . --exclude test_files --exclude samples` and
-`ruff format . --exclude test_files --exclude samples` before finishing a change. There is no CI in
-this repository, so the lint pass is yours to run; do not leave new lint errors
-behind.
+`ruff` is the linter/formatter, installed with the `dev` extra. Sample exclusions
+are configured in `pyproject.toml`; run `ruff check .` and `ruff format .` before
+finishing. Run `python -m unittest discover -s tests -t .` for the local regression
+suite. There is no CI in this repository, so these checks are yours to run.
 
 # Programming Guidelines
 
@@ -298,14 +289,14 @@ These are the failure modes that actually bite in this codebase.
 **radare2 output is untrusted input.** Every `r2pipe` command can return `None`,
 an empty string, malformed JSON, or a partial structure depending on the binary,
 its architecture, and which decompiler plugin is installed. Parsing and
-normalizing that lives in `radare_analyzer.py`; the rest of the codebase consumes
+normalizing that lives in `src/clawmark/backends/radare2.py`; the rest of the codebase consumes
 already-normalized dicts. Do not scatter r2 commands or r2 output parsing into
-`reconstructor.py`, `ai_analyzer.py`, or the CLI.
+`src/clawmark/reconstruction/writer.py`, `src/clawmark/llm/analyzer.py`, or the CLI.
 
 **LLM output is untrusted input too, but a missing answer is not a crash.** The
-prompts in `ai_analyzer.py` demand strict JSON shapes; a model can still return
+prompts in `src/clawmark/llm/analyzer.py` demand strict JSON shapes; a model can still return
 prose, truncated JSON, or renames that collide with C keywords or with each
-other. Validate the shape at the boundary in `ai_analyzer.py` and treat a
+other. Validate the shape at the boundary in `src/clawmark/llm/analyzer.py` and treat a
 rejected response as "no suggestion for this function" — degrade to the original
 decompiled names rather than emitting something bogus. Never let unvalidated
 model output flow into generated C.
@@ -325,9 +316,9 @@ from deep analysis when its header contains `@generated`, `auto-generated`, or
 conventional generated-code banner is a natural instinct — and doing it would make
 the scanner silently skip the entire project while still reporting a successful
 scan with zero findings. The wording of the emitted banners and `README.md` is
-load-bearing, not stylistic. The constants live in `zeropath_client.py`
+load-bearing, not stylistic. The constants live in `src/clawmark/zeropath.py`
 (`GENERATED_CODE_MARKERS`, `EXCLUDED_DIRECTORY_NAMES`) and
-`test_reconstructor.py` asserts the markers stay absent.
+`tests/test_reconstructor.py` asserts the markers stay absent.
 
 **A finding is only useful if it maps back to the binary.** ZeroPath reports
 against `src/main.c:42`, but that file and that function name were invented during

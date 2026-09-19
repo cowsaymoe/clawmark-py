@@ -1,0 +1,39 @@
+# Tests
+
+Run these commands from the repository root inside the Linux/WSL virtualenv:
+
+```bash
+python -m pip install -e ".[dev]"
+python -m unittest discover -s tests -t .
+ruff check .
+ruff format . --check
+```
+
+The normal suite uses fake model providers and local static fixtures. It makes no
+model requests or uploads and never executes a sample binary. Compiler checks
+need GCC or Clang; target-aware evidence tests use Clang.
+
+| File | Coverage |
+|---|---|
+| `test_reconstructor.py` | C emission, normalization, provider isolation, persistence, and packaging invariants. Included in discovery and runnable with `python -m tests.test_reconstructor`. |
+| `test_pipeline.py` | Caches, resume, budgets, guarded repairs, publication, and upload policy. |
+| `test_backends.py` | Backend contracts, worker deadlines, and optional native Ghidra reuse/locking/recovery. |
+| `test_fidelity.py` | Native aliases, target ABI, evidence checks, repair planning, and compiler caches. |
+| `test_comparison.py` | Known-source benchmark scoring. |
+| `test_entrypoints.py` | Installed commands, compatibility launcher, setup bootstrap, and configuration outside the checkout. |
+| `support.py` | Static backend shared by tests and the synthetic benchmark. |
+
+After configuring the native tools from the [Ghidra guide](../docs/guides/GHIDRA.md),
+enable the native integration test explicitly:
+
+```bash
+CLAWMARK_TEST_GHIDRA=1 python -m unittest tests.test_backends
+```
+
+To run a subset, use its package name, for example
+`python -m unittest tests.test_pipeline tests.test_fidelity`.
+
+The legacy analysis smoke test lives in `manual/analyze_smoke.py` and is excluded
+from discovery. It compiles a trusted C fixture, then uses radare2 and a configured
+real provider to analyze it. It can make paid model requests. Run it explicitly
+with `python -m tests.manual.analyze_smoke` when testing that integration.
