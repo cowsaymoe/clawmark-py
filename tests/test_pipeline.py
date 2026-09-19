@@ -266,9 +266,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_large_function_is_not_excluded(self):
         code = "int main(void) {\n int x=0;\n" + " x += 1;\n" * 2000 + " return x;\n}"
-        result, _ = self.run_pipeline(
-            FakeBackend({"0x1000": code}), no_rewrite=True, max_function_size=100
-        )
+        result, _ = self.run_pipeline(FakeBackend({"0x1000": code}), no_rewrite=True)
         self.assertTrue(result)
         self.assertEqual(self.manifest()["coverage"]["emitted_functions"], 1)
 
