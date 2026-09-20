@@ -83,7 +83,10 @@ class GhidraBackend:
             "pyghidra": binding_version,
             "revision": fields.get("application.revision.ghidra"),
             "worker_schema": WORKER_SCHEMA,
-            "evidence_schema": 2,
+            # Import settings affect native analysis, so they must invalidate
+            # the project as well as exported facts from earlier imports.
+            "elf_image_base_policy": "linked-zero-base-v1",
+            "evidence_schema": 3,
             "type_export_schema": 3,
             "evidence_sha256": file_hash(
                 str(Path(__file__).with_name("ghidra_evidence.py"))

@@ -3,7 +3,7 @@
 from collections import Counter
 import hashlib
 import re
-from typing import Callable, Iterable, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, Optional, Set, Tuple
 
 
 def native_name_before(text: str) -> Optional[Tuple[int, int]]:
@@ -183,6 +183,64 @@ def _native_import_overloads(functions: list, identities: set) -> dict:
         for identity, records in candidates.items()
         if len({record["signature"] for record in records}) == 1
     }
+
+
+def native_import_call_targets(functions: Iterable[Dict]) -> Dict[str, str]:
+    """Map native thunk addresses to prepared, unambiguous C import identities."""
+    return {
+        function["address"]: function["thunk_target"]["c_name"]
+        for function in functions
+        if function.get("is_import")
+        and (function.get("thunk_target") or {}).get("external")
+        and function["thunk_target"].get("c_name")
+        and not function["thunk_target"].get("unresolved_overload")
+    }
+
+
+def apply_native_source_tokens(
+    code: str, evidence: Dict, call_targets: Optional[Dict[str, str]] = None
+) -> str:
+    """Apply types, byte lvalues, and calls against one immutable source digest.
+
+    A call's own instruction target disambiguates overloads even when a caller
+    reaches several. All spans are applied together, before lexical cleanup, so
+    a type replacement cannot shift the offsets used by another binding.
+    """
+    bindings = [
+        (record, record["alias"]) for record in evidence.get("source_types", [])
+    ]
+    bindings.extend(
+        (record, f"({record['alias']}[0])")
+        for record in evidence.get("source_objects", [])
+    )
+    for record in evidence.get("source_calls", []):
+        target = (call_targets or {}).get(record["target"])
+        if target:
+            bindings.append((record, target))
+    if not bindings:
+        return code
+    if hashlib.sha256(code.encode()).hexdigest() != evidence.get("source_sha256"):
+        raise ValueError(
+            "Native source token evidence does not match the cached source"
+        )
+    edits = []
+    for record, replacement in bindings:
+        if not re.fullmatch(r"[A-Za-z_]\w*|\([A-Za-z_]\w*\[0\]\)", replacement):
+            raise ValueError("Invalid native source replacement")
+        for start, end in record["spans"]:
+            if not 0 <= start < end <= len(code) or code[start:end] != record["source"]:
+                raise ValueError(
+                    "Native source token span does not match the cached source"
+                )
+            edits.append((start, end, replacement))
+    pieces, cursor = [], 0
+    for start, end, replacement in sorted(edits):
+        if start < cursor:
+            raise ValueError("Overlapping native source token spans")
+        pieces.extend((code[cursor:start], replacement))
+        cursor = end
+    pieces.append(code[cursor:])
+    return "".join(pieces)
 
 
 class ReferenceMatcher:

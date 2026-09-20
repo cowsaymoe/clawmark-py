@@ -91,36 +91,3 @@ def prepare_type_declarations(
         mapping[name] = replacement
         used.add(replacement)
     return result, mapping
-
-
-def apply_native_type_tokens(code: str, evidence: Dict) -> str:
-    """Replace only type tokens located by Ghidra in the original cached C.
-
-    Names such as 'string' and 'cb' can denote several different native types.
-    Source spans retain that distinction without renaming variables, calls,
-    comments, or another type with the same short name.
-    """
-    records = evidence.get("source_types", [])
-    if not records:
-        return code
-    if hashlib.sha256(code.encode()).hexdigest() != evidence.get("source_sha256"):
-        raise ValueError("Native type token evidence does not match the cached source")
-    edits = []
-    for record in records:
-        alias = record["alias"]
-        if not re.fullmatch(r"[A-Za-z_]\w*", alias):
-            raise ValueError("Invalid native type alias")
-        for start, end in record["spans"]:
-            if not 0 <= start < end <= len(code) or code[start:end] != record["source"]:
-                raise ValueError(
-                    "Native type token span does not match the cached source"
-                )
-            edits.append((start, end, alias))
-    pieces, cursor = [], 0
-    for start, end, alias in sorted(edits):
-        if start < cursor:
-            raise ValueError("Overlapping native type token spans")
-        pieces.extend((code[cursor:start], alias))
-        cursor = end
-    pieces.append(code[cursor:])
-    return "".join(pieces)
