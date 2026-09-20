@@ -25,9 +25,13 @@ def find_clang() -> Optional[str]:
 def target_triple(info: Dict) -> Optional[str]:
     arch, bits = str(info.get("architecture", "")).lower(), info.get("bits")
     fmt = str(info.get("format", "")).lower()
+    big = info.get("endianness") == "big"
+    if fmt in ("pe", "pe32", "pe32+", "portable executable (pe)"):
+        if arch in ("x86", "x86_64", "i386") and not big:
+            return {32: "i686-pc-windows-msvc", 64: "x86_64-pc-windows-msvc"}.get(bits)
+        return None
     if fmt and "elf" not in fmt and "executable and linking" not in fmt:
         return None
-    big = info.get("endianness") == "big"
     if arch in ("x86", "x86_64", "i386") and not big:
         return {32: "i386-unknown-linux-gnu", 64: "x86_64-unknown-linux-gnu"}.get(bits)
     if arch in ("arm", "aarch64"):
@@ -54,7 +58,9 @@ def compiler_flags(info: Dict, *, clang: bool) -> List[str]:
     if clang and triple:
         flags.extend(["-target", triple])
     if clang:
-        flags.append("-ferror-limit=0")
+        # Ghidra can name pointers with explicit widths, including PE image
+        # offsets. Clang's __ptr32/__ptr64 retain their pointer type and layout.
+        flags.extend(["-ferror-limit=0", "-fms-extensions"])
     if info.get("abi"):
         flags.extend(["-ffreestanding", "-fno-builtin"])
         # These exports use only project declarations and compiler resource
@@ -125,7 +131,10 @@ def target_declarations(imports: List[Dict], definitions: List[str]) -> str:
     lines.extend(["struct msghdr;", "struct sockaddr;", "struct timeval;"])
     seen = set()
     for item in imports:
-        name = RenameMap._strip_import_prefix(item.get("name", ""))
+        if item.get("unresolved_overload"):
+            continue
+        original = RenameMap._strip_import_prefix(item.get("name", ""))
+        name = item.get("c_name") or original
         if name in seen or not re.fullmatch(r"[A-Za-z_]\w*", name):
             continue
         seen.add(name)
@@ -134,6 +143,13 @@ def target_declarations(imports: List[Dict], definitions: List[str]) -> str:
         prototype = STANDARD_PROTOTYPES.get(name)
         if prototype is None:
             recovered = item.get("signature", "").strip().rstrip(";")
+            if item.get("c_name"):
+                recovered = re.sub(
+                    r"(?<![\w.])" + re.escape(original) + r"(?=\s*\()",
+                    name,
+                    recovered,
+                    count=1,
+                )
             prototype = (
                 recovered
                 if recovered and item.get("signature_source") != "DEFAULT"
@@ -223,20 +239,31 @@ def _order_type_block(declarations: List[str]) -> List[str]:
     return result
 
 
-def type_namespace(definitions: List[str], imports: List[Dict]):
-    """Give recovered typedefs a distinct identity when they collide with APIs."""
+def type_namespace(
+    definitions: List[str], imports: List[Dict], layouts: Optional[Dict] = None
+):
+    """Preserve recovered typedefs that collide with APIs or compiler headers."""
     from clawmark.reconstruction.writer import (
         RenameMap,
         _typedef_aliases,
         sanitize_c_identifier,
     )
+    from clawmark.reconstruction.native_types import prepare_type_declarations
+
+    definitions, mapping = prepare_type_declarations(definitions, layouts or {})
 
     imported = {
-        RenameMap._strip_import_prefix(item.get("name", "")) for item in imports
+        RenameMap._strip_import_prefix(name)
+        for item in imports
+        for name in (item.get("name", ""), item.get("c_name", ""))
+        if name
     }
+    # stddef.h supplies wchar_t. Ghidra can recover a different signedness or
+    # width, so retain that type under its own name instead of replacing it.
+    reserved = imported | {"wchar_t"}
     aliases = set().union(*(_typedef_aliases(item) for item in definitions))
-    used, mapping = aliases | imported, {}
-    for name in sorted(aliases & imported):
+    used = aliases | reserved | set(mapping.values())
+    for name in sorted(aliases & reserved):
         base, suffix = sanitize_c_identifier("target_type_" + name), 2
         replacement = base
         while replacement in used:
@@ -253,11 +280,12 @@ def rewrite_type_names(
     source: str, mapping: Dict[str, str], *, declaration: bool = False
 ) -> str:
     from clawmark.reconstruction.writer import _transform_c_syntax, _masked_c_syntax
-    from clawmark.reconstruction.symbols import local_identifiers
+    from clawmark.reconstruction.symbols import ReferenceMatcher, local_identifiers
 
     if not mapping:
         return source
     shadowed = set() if declaration else local_identifiers(_masked_c_syntax(source))
+    matcher = ReferenceMatcher(mapping)
 
     def rewrite(syntax):
         def replace(match):
@@ -265,20 +293,18 @@ def rewrite_type_names(
             if name not in mapping or name in shadowed:
                 return name
             before, after = syntax[: match.start()], syntax[match.end() :]
-            if re.search(r"\b(struct|union|enum)\s+$", before) or re.search(
-                r"&\s*$", before
-            ):
+            if re.search(r"\b(struct|union|enum)\s+$", before):
+                return name if re.fullmatch(r"[A-Za-z_]\w*", name) else mapping[name]
+            if declaration:
+                return mapping[name]
+            if re.search(r"(?:&|::|->)\s*$", before) or re.match(r"\s*::", after):
                 return name
             if re.match(r"\s*\(", after) or re.match(r"\s*\)\s*\(", after):
                 return name
-            if (
-                declaration
-                or re.match(r"\s*(?:\*|[A-Za-z_])", after)
-                or re.search(r"\(\s*$", before)
-            ):
+            if re.match(r"\s*(?:\*|[A-Za-z_])", after) or re.search(r"\(\s*$", before):
                 return mapping[name]
             return name
 
-        return re.sub(r"\b[A-Za-z_]\w*\b", replace, syntax)
+        return matcher.sub(replace, syntax)
 
     return _transform_c_syntax(source, rewrite)

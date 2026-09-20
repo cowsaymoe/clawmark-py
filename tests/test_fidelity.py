@@ -25,6 +25,7 @@ from clawmark.validation.target import (
     find_clang,
     compiler_flags,
     order_type_declarations,
+    rewrite_type_names,
     type_namespace,
 )
 from tests.support import FakeBackend
@@ -351,6 +352,64 @@ class PlanningTests(unittest.TestCase):
 
 @unittest.skipUnless(find_clang(), "Clang is required for AST integration")
 class AccuracyTests(unittest.TestCase):
+    def test_windows_headers_preserve_abi_and_explicit_pointer_widths(self):
+        import subprocess
+
+        definitions, mapping = type_namespace(
+            [
+                "typedef pointer32 ImageBaseOffset32;",
+                "typedef short wchar_t;",
+                "struct pe_record { ImageBaseOffset32 address; wchar_t symbol; unsigned long flags; };",
+            ],
+            [],
+        )
+        self.assertIn("wchar_t", mapping)
+        for bits in (32, 64):
+            with self.subTest(bits=bits), tempfile.TemporaryDirectory() as directory:
+                info = {
+                    **INFO,
+                    "format": "Portable Executable (PE)",
+                    "bits": bits,
+                    "abi": {"pointer_size": bits // 8, "long_size": 4, "int_size": 4},
+                }
+                root = Path(directory)
+                (root / "decompiler_intrinsics.h").write_text(
+                    generate_intrinsics_header()
+                )
+                (root / "types.h").write_text(
+                    ProjectWriter(str(root), info)._generate_types_header(
+                        [], definitions
+                    )
+                )
+                (root / "check.c").write_text(
+                    '#include "types.h"\n'
+                    f'_Static_assert(sizeof(void *) == {bits // 8}, "target pointer");\n'
+                    '_Static_assert(sizeof(long) == 4, "Windows long");\n'
+                    '_Static_assert(sizeof(wchar_t) == 2, "Windows wchar_t");\n'
+                    '_Static_assert(sizeof(pointer32) == 4, "explicit 32-bit pointer");\n'
+                    '_Static_assert(sizeof(pointer64) == 8, "explicit 64-bit pointer");\n'
+                    '_Static_assert(__builtin_classify_type((pointer32)0) == 5, "pointer semantics");\n'
+                    '_Static_assert(__builtin_classify_type((pointer64)0) == 5, "pointer semantics");\n'
+                    '_Static_assert(sizeof(struct pe_record) == 12, "PE layout");\n'
+                    '_Static_assert(offsetof(struct pe_record, flags) == 8, "field offset");\n'
+                    + rewrite_type_names(
+                        '_Static_assert((wchar_t)-1 < 0, "recovered signedness");\n'
+                        "wchar_t read_symbol(struct pe_record *value) { return value->symbol; }\n",
+                        mapping,
+                    )
+                )
+                result = subprocess.run(
+                    [
+                        find_clang(),
+                        *compiler_flags(info, clang=True),
+                        str(root / "check.c"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_bad_function_does_not_hide_a_valid_neighbor_or_stop_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

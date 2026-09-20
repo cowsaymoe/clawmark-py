@@ -83,8 +83,8 @@ class GhidraBackend:
             "pyghidra": binding_version,
             "revision": fields.get("application.revision.ghidra"),
             "worker_schema": WORKER_SCHEMA,
-            "evidence_schema": 1,
-            "type_export_schema": 2,
+            "evidence_schema": 2,
+            "type_export_schema": 3,
             "evidence_sha256": file_hash(
                 str(Path(__file__).with_name("ghidra_evidence.py"))
             ),

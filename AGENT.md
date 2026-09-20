@@ -79,6 +79,12 @@ exclusions; failed extraction and explicit minimum-size filters create gaps.
 Automatic grouping is capped at 100 functions or 256 KiB; an oversized function
 stays intact. `--single-file` explicitly overrides grouping.
 
+C++ namespace and template spellings must be normalized as complete identities.
+Do not merge different namespaces or ambiguous overloads by their short names.
+Native source-token type bindings are tied to the original C digest and offsets;
+apply them before lexical cleanup, preserving the immutable cached C and native
+type paths. Opaque type storage uses recorded extents, never invented fields.
+
 The default request budget is 100 provider attempts per invocation, including
 retries, with one model worker. Backend access is serialized. Repairs use full
 source and uniquely anchored edits, preserve operands/operations, and must improve
@@ -102,6 +108,12 @@ analysis/decompiler deadlines, and no sample execution. The original coverage
 parity target remains unmet; this default change does not waive validation or
 upload gates. See `docs/design/IMPLEMENTATION_PLAN.md` and `docs/benchmarks/BACKEND_COMPARISON.md` for evidence
 and remaining export improvements.
+
+Recognized UPX-packed PE inputs stop before native analysis or model work. Static
+unpacking is a separate preparation step; never run a sample to unpack it.
+`--allow-partial` can inspect the packed stub, but coverage must retain the missing
+payload and remain incomplete. See `src/clawmark/backends/packing.py` and
+`docs/guides/GHIDRA.md`.
 
 ## Configuration
 

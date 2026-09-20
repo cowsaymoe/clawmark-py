@@ -1,6 +1,27 @@
 """Static backend fixture shared by offline tests and synthetic benchmarks."""
 
 import contextlib
+import struct
+
+
+def upx_pe_header() -> bytes:
+    """Synthetic packed PE headers with no executable code or payload."""
+    header = bytearray(1024)
+    header[:2] = b"MZ"
+    struct.pack_into("<I", header, 60, 128)
+    header[128:132] = b"PE\0\0"
+    struct.pack_into("<H", header, 134, 2)
+    struct.pack_into("<H", header, 148, 224)
+    start = 128 + 24 + 224
+    for index, (name, virtual_size, raw_size) in enumerate(
+        ((b"UPX0", 8192, 0), (b"UPX1", 4096, 512))
+    ):
+        offset = start + index * 40
+        header[offset : offset + len(name)] = name
+        struct.pack_into("<I", header, offset + 8, virtual_size)
+        struct.pack_into("<I", header, offset + 16, raw_size)
+    header[992:996] = b"UPX!"
+    return bytes(header)
 
 
 class FakeBackend:

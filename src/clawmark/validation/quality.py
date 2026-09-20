@@ -222,7 +222,8 @@ def quality_report(
     for function in evidence.get("functions", []):
         target = function.get("thunk_target")
         if function.get("is_import") and target and target.get("external"):
-            symbols[function["address"]] = target["name"]
+            if not target.get("unresolved_overload"):
+                symbols[function["address"]] = target.get("c_name") or target["name"]
     rows = []
     for name, body in bodies.items():
         emitted = names.function_renames[name]
@@ -250,6 +251,9 @@ def quality_report(
     )
     for path, expected in evidence.get("layouts", {}).items():
         actual = ast.get("layouts", {}).get(expected["name"])
+        if actual is None:
+            emitted = evidence.get("type_renames", {}).get(expected["name"])
+            actual = ast.get("layouts", {}).get(emitted)
         if actual and layout_names[expected["name"]] == 1:
             equal = (
                 actual["size"] == expected["size"]

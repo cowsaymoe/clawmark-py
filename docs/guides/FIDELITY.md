@@ -44,12 +44,19 @@ LLVM's linker, nm, objdump, and strip tools for the cross-target fixture benchma
 These are native tools, not additional Python packages. `scripts/setup_environment.py` checks for
 Clang and reports the available fallback.
 
-The initial target mappings cover ELF x86-32, x86-64, ARM32, and AArch64, including
-big-endian ARM variants. Ghidra exports pointer, integer, and long sizes. Its C
+The target mappings cover ELF x86-32, x86-64, ARM32, and AArch64, including
+big-endian ARM variants, plus Windows PE x86-32 and x86-64. Windows validation
+uses the Windows ABI, including 32-bit `long` on 64-bit targets. Ghidra exports
+pointer, integer, and long sizes. Its C
 headers use compiler resource headers and project-local library declarations,
 avoiding host POSIX typedefs and macros. Known standard sink names/signatures are
 retained; other prototypes come from recovered types. Callback declarators are
 rendered inline when Ghidra's transient type names would otherwise be undefined.
+Explicit `pointer32` and `pointer64` aliases retain pointer semantics and their
+declared widths with Clang's Microsoft extensions. Other compilers supply only
+the alias matching their native pointer width; unsupported widths remain errors.
+Recovered `wchar_t` definitions receive a separate name to retain their signedness
+and size without conflicting with the compiler's standard headers.
 
 GCC remains the syntax-check fallback. Missing Clang, unsupported targets, missing
 data organization, invalid ASTs, and uncertain calling conventions are not proof

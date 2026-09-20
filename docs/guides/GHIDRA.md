@@ -56,6 +56,13 @@ analysis survives a killed worker. Extractor changes can refresh C/facts without
 repeating native analysis. Export checkpoints live separately in the cache's
 SQLite store.
 
+The default `.clawmark-cache` directory is supported. Ghidra rejects hidden
+components and certain characters in project paths, so the worker opens such
+caches through a temporary symlink with an acceptable path. Project data and
+writer locks remain in the configured cache, and the alias is removed after
+the project closes. Hidden parent directories and `TMPDIR` paths are supported;
+the worker falls back to `/tmp` or `/var/tmp` when `TMPDIR` is unsuitable.
+
 The worker exports symbols, signatures, call edges, strings, data bytes, native
 type declarations, function address ranges, symbol/signature source, and
 analysis bookmarks. Function ID evidence is retained when present in these
@@ -64,6 +71,17 @@ native `recovered-types.h` preserves the original registry. Shared C declaration
 use recovered target types and project-local API declarations. Clang validates
 supported targets without importing host POSIX layouts. Remaining unknown types,
 unsupported lowering, or ABI ambiguity remain visible in validation/evidence.
+
+C++ namespaces, template specializations, and destructor names receive stable C
+identifiers during export. Class placeholders retain their recorded byte extent
+without inventing fields. Callback types and dynamic string types omitted by
+Ghidra's type writer are exported from typed decompiler tokens, using native
+paths and checked source offsets to distinguish identical short names. Those
+bindings are retained in `EVIDENCE.json`; cached original C remains unchanged.
+Uniquely identified C++ imports get separate C declarations. Overloaded imports
+use native external addresses and consistent recovered thunk prototypes; a call
+is renamed only when its native call edges select one target. Calls with multiple
+possible targets or conflicting prototypes remain unresolved.
 See [FIDELITY.md](FIDELITY.md) for the evidence reports and selective CFG/P-code
 extraction. Basic evidence reuses the ordinary decompile result.
 
@@ -92,6 +110,53 @@ Keep the native project closed in the GUI while a worker uses it. Failed or time
 out extraction remains incomplete; model repair cannot manufacture a missing
 function. Incomplete C is retained and requires `--allow-partial` to upload.
 
+## When scan does not reach ZeroPath
+
+`scan` reconstructs and validates C before submitting it. If reconstruction is
+incomplete, it reports that the ZeroPath scan was skipped and points to
+`RECONSTRUCTION_REPORT.md`. `DIAGNOSTICS.json` contains individual compiler
+errors. Fix shared-header errors first: they prevent every dependent source
+file from being checked. `--resume --repair off --max-llm-calls 0 --no-upload`
+rechecks an existing export locally without model requests or submission.
+
+An emitted function is not necessarily valid C. Large C++ binaries can also
+contain unresolved overloads, globals, unusual register types, or native
+decompiler failures. The terminal shows the first blocking diagnostics and
+the number of missing functions; the reports retain the full details. Parseable
+counts are conservative: one blocking source error marks its entire grouped
+source file unresolved. They are not a measurement of ZeroPath's coverage.
+
+`provider attempts: 0/100` does not by itself indicate a provider failure.
+Inspect `REPAIR_PLAN.json` and the manifest's `repair_outcomes`: a request
+larger than `MAX_PROMPT_BYTES` is rejected before contacting a provider. Shared
+header failures should be fixed in deterministic export before increasing any
+model budget. Repairs cannot fill functions Ghidra failed to decompile.
+See the [large C++ export regression](../benchmarks/CPP_EXPORT_REGRESSION.md) for
+measured improvements, remaining blockers, and a local reproduction command.
+
+Packed executables need an unpacking step before application analysis. For
+example, UPX sections can expose only an unpacking stub and callbacks to Ghidra;
+successfully exporting those functions does not establish coverage of the
+compressed application. ClawMark does not automatically unpack executables.
+Recognized UPX-packed PE inputs stop before native analysis or model requests.
+An explicit `--allow-partial` permits stub inspection and records the missing
+payload in coverage; the export remains incomplete even if its C parses.
+For a UPX-packed input, install [UPX](https://upx.github.io/) and use its
+[decompression command](https://github.com/upx/upx/blob/devel/doc/upx.pod#decompress)
+to write a separate input, then reconstruct that file:
+
+```bash
+mkdir -p unpacked
+upx --no-env -d -o unpacked/program.exe program.exe
+python -m clawmark scan unpacked/program.exe -o program_reconstructed \
+  --no-upload --repair off --max-llm-calls 0
+```
+
+After resolving the reported validation and coverage gaps, submit the exported
+project with `python -m clawmark upload program_reconstructed`. The unpacking
+step does not run the sample. `--allow-partial` accepts known export gaps but
+cannot recover a compressed payload or make an invalid source file parseable.
+
 ## Verification
 
 ```bash
@@ -101,8 +166,11 @@ CLAWMARK_TEST_GHIDRA=1 python -m unittest tests.test_backends
 python -m benchmarks.benchmark_reconstruction ./binary --backend ghidra --report ./ghidra-benchmark.json
 ```
 
-The native test compiles a trusted fixture and statically inspects it. It verifies
-project reuse, writer exclusion, crash recovery, and retained calls. It fails if
+The native tests compile trusted C and C++ fixtures and statically inspect them. They verify
+project reuse, writer exclusion, crash recovery, and retained calls with ordinary
+cache paths, the default `.clawmark-cache` name, hidden parent directories, and
+Ghidra-restricted characters, a hidden `TMPDIR`, and C export of a C++ template
+method. They fail if
 the selected toolchain is unavailable. The corpus benchmark uses no model calls
 and never uploads source. See [BENCHMARK_RESULTS.md](../benchmarks/BENCHMARK_RESULTS.md).
 

@@ -36,7 +36,7 @@ from clawmark.zeropath import PackagingError, ScanResult, package_project
 from clawmark.llm.provider import ClaudeCodeProvider, CodexProvider, LocalCliProvider
 
 
-from tests.support import FakeBackend
+from tests.support import FakeBackend, upx_pe_header
 
 
 class RecordingProvider:
@@ -71,6 +71,68 @@ class PipelineTests(unittest.TestCase):
 
     def manifest(self):
         return json.loads((self.output / "MANIFEST.json").read_text())
+
+    def test_incomplete_export_explains_shared_header_errors_without_model_work(self):
+        with patch("builtins.print") as printed:
+            completed, _ = self.run_pipeline(
+                FakeBackend({"0x1000": "missing_type main(void) { return 0; }"}),
+                max_llm_calls=0,
+            )
+        self.assertFalse(completed)
+        output = "\n".join(
+            str(call.args[0]) for call in printed.call_args_list if call.args
+        )
+        self.assertIn("Shared header errors prevent source validation", output)
+        self.assertIn("include/functions.h:", output)
+        self.assertIn("unknown type name", output)
+
+    def test_packed_input_stops_before_native_analysis_or_model_work(self):
+        self.binary.write_bytes(upx_pe_header())
+        with self.assertLogs("clawmark.reconstruction.pipeline", level="ERROR") as logs:
+            result, backend = self.run_pipeline(
+                ai_factory=lambda: self.fail("packed input must not create a provider")
+            )
+        self.assertFalse(result)
+        self.assertEqual(backend.opens, 0)
+        self.assertFalse(self.output.exists())
+        self.assertIn("UPX-packed PE", "\n".join(logs.output))
+
+    def test_explicit_packed_stub_export_cannot_claim_complete_application_coverage(
+        self,
+    ):
+        self.binary.write_bytes(upx_pe_header())
+        result, backend = self.run_pipeline(allow_partial=True, max_llm_calls=0)
+        self.assertTrue(result)
+        coverage = self.manifest()["coverage"]
+        self.assertEqual(coverage["parseable_functions"], 1)
+        self.assertFalse(coverage["complete"])
+        self.assertEqual(coverage["input_limitations"][0]["packer"], "UPX")
+        with self.assertRaisesRegex(PackagingError, "coverage is incomplete"):
+            validate_upload(str(self.output))
+        with self.assertLogs("clawmark.reconstruction.pipeline", level="ERROR"):
+            resumed, _ = self.run_pipeline(
+                backend=backend, resume=True, max_llm_calls=0
+            )
+        self.assertFalse(resumed)
+        self.assertEqual(backend.opens, 1)
+
+    def test_scan_explains_why_incomplete_reconstruction_was_not_uploaded(self):
+        self.output.mkdir()
+        report = self.output / "RECONSTRUCTION_REPORT.md"
+        report.write_text("Source declarations failed validation.\n")
+        analyzer = ClawMarkAnalyzer()
+        captured = io.StringIO()
+        with (
+            patch("clawmark.cli.zeropath_client.require_zeropath_cli"),
+            patch.object(analyzer, "reconstruct_binary", return_value=False),
+            patch.object(analyzer, "upload_project") as upload,
+            contextlib.redirect_stdout(captured),
+        ):
+            result = analyzer.scan_binary(str(self.binary), str(self.output))
+        self.assertFalse(result)
+        upload.assert_not_called()
+        self.assertIn("ZeroPath scan skipped", captured.getvalue())
+        self.assertIn(str(report), captured.getvalue())
 
     def test_valid_output_does_not_initialize_model(self):
         def forbidden():
