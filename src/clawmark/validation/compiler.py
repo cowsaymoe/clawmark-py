@@ -52,7 +52,7 @@ _PARSE_ERROR_PATTERNS = re.compile(
     r"|stray |unterminated |invalid preprocessing"
     r"|unknown type name|missing binary operator"
     r"|declaration specifiers|invalid suffix .*constant|^#error\b"
-    r"|conflicting types for|conflicting type qualifiers",
+    r"|conflicting types for|conflicting type qualifiers|static assertion failed",
 )
 
 # "-std=gnu17" matters: under C23 rules an empty parameter list "()" means
@@ -213,7 +213,7 @@ def validate_project(project_dir: str, *, store=None) -> ValidationReport:
     for source in [*headers, *sources]:
         key = fingerprint(
             [
-                2,
+                3,
                 str(Path(source).relative_to(project_dir)),
                 file_hash(source),
                 header_hashes,

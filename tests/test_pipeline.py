@@ -72,6 +72,17 @@ class PipelineTests(unittest.TestCase):
     def manifest(self):
         return json.loads((self.output / "MANIFEST.json").read_text())
 
+    def test_unchanged_export_is_written_once(self):
+        with patch.object(
+            ProjectWriter,
+            "write_project",
+            autospec=True,
+            side_effect=ProjectWriter.write_project,
+        ) as write:
+            result, _ = self.run_pipeline(max_llm_calls=0)
+        self.assertTrue(result)
+        self.assertEqual(write.call_count, 1)
+
     def test_incomplete_export_explains_shared_header_errors_without_model_work(self):
         with patch("builtins.print") as printed:
             completed, _ = self.run_pipeline(
@@ -401,6 +412,46 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(len(provider.calls), 1)
 
+    def test_failed_resume_preserves_the_previous_complete_export(self):
+        result, backend = self.run_pipeline(max_llm_calls=0)
+        self.assertTrue(result)
+        before = {
+            str(path.relative_to(self.output)): path.read_bytes()
+            for path in self.output.rglob("*")
+            if path.is_file()
+        }
+        for stage, error in (
+            ("_rename", KeyboardInterrupt()),
+            ("_validate", RuntimeError("fixture validation failure")),
+        ):
+            with (
+                self.subTest(stage=stage),
+                patch(
+                    "clawmark.reconstruction.pipeline.ReconstructionPipeline." + stage,
+                    side_effect=error,
+                ),
+            ):
+                result, _ = self.run_pipeline(backend, resume=True, max_llm_calls=0)
+            self.assertFalse(result)
+            after = {
+                str(path.relative_to(self.output)): path.read_bytes()
+                for path in self.output.rglob("*")
+                if path.is_file()
+            }
+            self.assertEqual(after, before)
+        store = ReconstructionStore(str(self.cache))
+        try:
+            self.assertEqual(
+                store.connection.execute(
+                    "SELECT COUNT(*) FROM artifacts WHERE stage='metrics'"
+                ).fetchone()[0],
+                3,
+            )
+        finally:
+            store.close()
+        result, _ = self.run_pipeline(backend, resume=True, max_llm_calls=0)
+        self.assertTrue(result)
+
     def test_header_repair_is_cached_before_body_repairs(self):
         backend = FakeBackend({"0x1000": "missing_t main(void) { return 0; }"})
         provider = RecordingProvider(
@@ -429,7 +480,9 @@ class PipelineTests(unittest.TestCase):
             {"edits": [{"old": "return 0\n", "new": "return 0;\n"}]}
         )
         result, _ = self.run_pipeline(
-            FakeBackend(codes), AIAnalyzer(model_name="fixture", provider=provider)
+            FakeBackend(codes),
+            AIAnalyzer(model_name="fixture", provider=provider),
+            no_rename=True,
         )
         self.assertFalse(result)
         self.assertEqual(len(provider.calls), 1)
@@ -480,7 +533,7 @@ class PipelineTests(unittest.TestCase):
                 )
                 ai = AIAnalyzer(model_name="fixture", provider=provider)
                 ai.max_retries = 1
-                result, _ = self.run_pipeline(backend, ai)
+                result, _ = self.run_pipeline(backend, ai, no_rename=True)
                 self.assertFalse(result)
                 self.assertEqual(len(provider.calls), 2)
                 self.assertEqual(self.manifest()["coverage"]["parseable_functions"], 1)

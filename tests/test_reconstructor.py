@@ -896,7 +896,13 @@ def test_cli_providers_disable_tool_use():
         for provider, required_flags, model in (
             (
                 llm_provider.ClaudeCodeProvider(),
-                ["-p", "--allowedTools", "--output-format", "--json-schema"],
+                [
+                    "-p",
+                    "--tools",
+                    "--disallowedTools",
+                    "--output-format",
+                    "--json-schema",
+                ],
                 "fable",
             ),
             (
@@ -919,11 +925,15 @@ def test_cli_providers_disable_tool_use():
                 check(flag in argv, f"{name} passes {flag}")
 
             if name == "ClaudeCodeProvider":
-                idx = argv.index("--allowedTools")
+                idx = argv.index("--tools")
                 check(
                     argv[idx + 1] == "",
-                    "ClaudeCodeProvider denies every tool",
+                    "ClaudeCodeProvider removes built-in tools",
                     f"got {argv[idx + 1]!r}",
+                )
+                check(
+                    argv[argv.index("--disallowedTools") + 1] == "mcp__*",
+                    "ClaudeCodeProvider also removes MCP tools",
                 )
             else:
                 idx = argv.index("--sandbox")

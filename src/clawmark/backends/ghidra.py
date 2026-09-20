@@ -33,14 +33,18 @@ class GhidraBackend:
         self.decompile_timeout = int(os.getenv("GHIDRA_DECOMPILE_TIMEOUT", "60"))
         if min(self.timeout, self.decompile_timeout) < 1:
             raise ValueError("Ghidra timeouts must be positive")
-        self.options = json.loads(os.getenv("GHIDRA_ANALYSIS_OPTIONS", "{}"))
-        if not isinstance(self.options, dict) or any(
+        configured = json.loads(os.getenv("GHIDRA_ANALYSIS_OPTIONS", "{}"))
+        if not isinstance(configured, dict) or any(
             not isinstance(k, str) or type(v) not in (bool, int, str)
-            for k, v in self.options.items()
+            for k, v in configured.items()
         ):
             raise ValueError(
                 "GHIDRA_ANALYSIS_OPTIONS must be a JSON object of boolean, integer, or string options"
             )
+        # Commit native callee parameter recovery before exporting callers.
+        # Otherwise each independent decompile can omit arguments that the
+        # callee's own body needs. Explicit user settings still take priority.
+        self.options = {"Decompiler Parameter ID": True, **configured}
         self.process: Optional[subprocess.Popen] = None
         self.log = None
         self.facts: Dict = {}
@@ -86,8 +90,13 @@ class GhidraBackend:
             # Import settings affect native analysis, so they must invalidate
             # the project as well as exported facts from earlier imports.
             "elf_image_base_policy": "linked-zero-base-v1",
-            "evidence_schema": 3,
-            "type_export_schema": 3,
+            # Native signature changes affect callers during decompilation and
+            # belong in the analyzed project identity, not just the export.
+            "recovery_sha256": file_hash(
+                str(Path(__file__).with_name("ghidra_recovery.py"))
+            ),
+            "evidence_schema": 6,
+            "type_export_schema": 4,
             "evidence_sha256": file_hash(
                 str(Path(__file__).with_name("ghidra_evidence.py"))
             ),

@@ -345,13 +345,17 @@ def mark_function_validity(
         r"^(.+?):(\d+):\d+:\s*(?:fatal )?error:", stderr, flags=re.MULTILINE
     )
     invalid, global_error = set(), bool(returncode and not errors)
+    source_path = source.resolve()
+    source_files = {}
     for file, line in errors:
-        path = Path(file)
-        if not path.is_absolute():
-            path = root / path
+        if file not in source_files:
+            path = Path(file)
+            if not path.is_absolute():
+                path = root / path
+            source_files[file] = path.resolve() == source_path
         matched = (
             [name for name, (start, end) in spans.items() if start <= int(line) <= end]
-            if path.resolve() == source.resolve()
+            if source_files[file]
             else []
         )
         if not matched:

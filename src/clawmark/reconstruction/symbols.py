@@ -187,20 +187,36 @@ def _native_import_overloads(functions: list, identities: set) -> dict:
 
 def native_import_call_targets(functions: Iterable[Dict]) -> Dict[str, str]:
     """Map native thunk addresses to prepared, unambiguous C import identities."""
-    return {
-        function["address"]: function["thunk_target"]["c_name"]
-        for function in functions
-        if function.get("is_import")
-        and (function.get("thunk_target") or {}).get("external")
-        and function["thunk_target"].get("c_name")
-        and not function["thunk_target"].get("unresolved_overload")
-    }
+    from clawmark.reconstruction.writer import sanitize_c_identifier
+
+    targets = {}
+    for function in functions:
+        target = function.get("thunk_target") or {}
+        if (
+            not function.get("is_import")
+            or not target.get("external")
+            or target.get("unresolved_overload")
+        ):
+            continue
+        canonical = target.get("c_name")
+        if canonical is None:
+            # Ordinary C imports already have their final name. Qualified or
+            # overloaded names require the prepared native identity above.
+            name = target.get("name", "")
+            namespace = native_namespace(
+                function.get("provenance", {}).get("namespace", "")
+            )
+            if not name or namespace or sanitize_c_identifier(name) != name:
+                continue
+            canonical = name
+        targets[function["address"]] = canonical
+    return targets
 
 
 def apply_native_source_tokens(
     code: str, evidence: Dict, call_targets: Optional[Dict[str, str]] = None
 ) -> str:
-    """Apply types, byte lvalues, and calls against one immutable source digest.
+    """Apply native types and references against one immutable source digest.
 
     A call's own instruction target disambiguates overloads even when a caller
     reaches several. All spans are applied together, before lexical cleanup, so
@@ -212,6 +228,15 @@ def apply_native_source_tokens(
     bindings.extend(
         (record, f"({record['alias']}[0])")
         for record in evidence.get("source_objects", [])
+    )
+    bindings.extend(
+        (record, record["alias"]) for record in evidence.get("source_globals", [])
+    )
+    bindings.extend(
+        (record, record["alias"]) for record in evidence.get("source_registers", [])
+    )
+    bindings.extend(
+        (record, record["alias"]) for record in evidence.get("source_functions", [])
     )
     for record in evidence.get("source_calls", []):
         target = (call_targets or {}).get(record["target"])

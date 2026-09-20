@@ -11,7 +11,9 @@ installed application.
 flowchart LR
     CLI[CLI] --> Backend[Static backend extraction]
     Backend --> Store[Persistent facts and evidence]
-    Store --> Writer[Normalize and emit C]
+    Store --> Normalize[Normalize native identities]
+    Normalize --> Naming[Cached batched naming]
+    Naming --> Writer[Emit C]
     Writer --> Validation[Compiler and evidence checks]
     Validation --> Repair[Bounded diagnostic repairs]
     Repair --> Validation
@@ -21,6 +23,11 @@ flowchart LR
 
 The pipeline emits and checks deterministic C before requesting model repairs.
 Native analysis, extracted facts, and accepted repairs are cached separately.
+Disposable C drafts use the system temporary directory before publication, so
+WSL validation does not need to work on a Windows-mounted cache filesystem.
+Naming is enabled by default, with function and local-variable suggestions bundled
+in the same request. `--no-rename` skips it. Each decision is cached independently
+of its batch. Default exports go under the ignored `output/` directory.
 The Ghidra JVM runs in its own worker process. `analyze` is a separate legacy
 workflow using radare2, model analysis, and the findings database.
 
@@ -50,16 +57,19 @@ commands can use a project's `.env` outside this checkout.
 | [backends/ghidra.py](../src/clawmark/backends/ghidra.py) | Worker lifecycle, RPC, version checks, and persistent native project identity. |
 | [backends/ghidra_worker.py](../src/clawmark/backends/ghidra_worker.py) | The isolated `python -m clawmark.backends.ghidra_worker` process that owns the JVM and native project. |
 | [backends/ghidra_evidence.py](../src/clawmark/backends/ghidra_evidence.py) | Static call, P-code, control-flow, and layout evidence extracted inside the worker. |
+| [backends/ghidra_recovery.py](../src/clawmark/backends/ghidra_recovery.py) | Recover untyped tail-wrapper return signatures from native exits before C export. |
 
 ## Reconstruction
 
 | File | Responsibility |
 |---|---|
-| [reconstruction/pipeline.py](../src/clawmark/reconstruction/pipeline.py) | Stage orchestration, opt-in naming, validation, bounded repairs, and publication. |
+| [reconstruction/pipeline.py](../src/clawmark/reconstruction/pipeline.py) | Stage orchestration, naming, validation, bounded repairs, and publication. |
+| [reconstruction/naming.py](../src/clawmark/reconstruction/naming.py) | Complete-function naming batches, per-function decision caches, shared request budgets, and naming coverage. |
 | [reconstruction/writer.py](../src/clawmark/reconstruction/writer.py) | `Reconstructor`, `ProjectWriter`, `RenameMap`, C normalization, and source/header/build-file emission. |
 | [reconstruction/store.py](../src/clawmark/reconstruction/store.py) | Job SQLite store, content-addressed artifacts, locks, and atomic publication. Separate from the findings database. |
 | [reconstruction/symbols.py](../src/clawmark/reconstruction/symbols.py) | Native aliases, C++ import identities, and source tokens bound to native types, bytes, and individual call targets. |
 | [reconstruction/native_types.py](../src/clawmark/reconstruction/native_types.py) | Native type spelling and declarations, preserving recorded opaque storage extents. |
+| [reconstruction/recovery.py](../src/clawmark/reconstruction/recovery.py) | Evidence-based startup roles, typed global views over exported bytes, and native recovery summaries. |
 | [reconstruction/context.py](../src/clawmark/reconstruction/context.py) | Reference indexing, bounded repair context, and dependency scheduling. |
 | [reconstruction/repair_guard.py](../src/clawmark/reconstruction/repair_guard.py) | Anchored edits and conservative operation-preservation checks. |
 | [reconstruction/manifest.py](../src/clawmark/reconstruction/manifest.py) | Mapping emitted functions and skipped coverage back to binary addresses. |
