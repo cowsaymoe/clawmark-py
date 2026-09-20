@@ -81,9 +81,12 @@ stays intact. `--single-file` explicitly overrides grouping.
 
 C++ namespace and template spellings must be normalized as complete identities.
 Do not merge different namespaces or ambiguous overloads by their short names.
-Native source-token type bindings are tied to the original C digest and offsets;
+Native source-token type, byte, and call bindings are tied to the original C digest and offsets;
 apply them before lexical cleanup, preserving the immutable cached C and native
-type paths. Opaque type storage uses recorded extents, never invented fields.
+type paths. Per-call bindings require native instruction targets; preserve
+distinct overloads even within one caller. Opaque type storage uses recorded
+extents, never invented fields. Undefined byte references use incomplete arrays
+when the containing object's extent is unknown; never invent a bound or contents.
 
 The default request budget is 100 provider attempts per invocation, including
 retries, with one model worker. Backend access is serialized. Repairs use full
@@ -108,6 +111,10 @@ analysis/decompiler deadlines, and no sample execution. The original coverage
 parity target remains unmet; this default change does not waive validation or
 upload gates. See `docs/design/IMPLEMENTATION_PLAN.md` and `docs/benchmarks/BACKEND_COMPARISON.md` for evidence
 and remaining export improvements.
+
+Zero-based ELF shared objects/PIEs retain their linked image base during import.
+Import policy belongs in the native project identity: reusing analysis from a
+different load bias can preserve incorrect exception boundaries and false code.
 
 Recognized UPX-packed PE inputs stop before native analysis or model work. Static
 unpacking is a separate preparation step; never run a sample to unpack it.

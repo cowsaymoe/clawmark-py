@@ -5,7 +5,7 @@ import re
 from typing import Dict, Iterable, List
 
 
-EVIDENCE_SCHEMA = 2
+EVIDENCE_SCHEMA = 3
 MAX_OPERATIONS = 20000
 MAX_REFERENCES = 10000
 
@@ -151,14 +151,8 @@ def c_declaration(datatype, name: str = "", depth: int = 0) -> str:
     return f"{prefix}{datatype.getName()} {name}".strip()
 
 
-def source_type_tokens(tokens: Iterable, code: str) -> List[Dict]:
-    """Locate omitted native types using the decompiler's typed source tokens.
-
-    DataTypeWriter deliberately skips function definitions and dynamic strings.
-    Export only types actually printed in this function, with identities based
-    on both their native paths and declarations. Token positions distinguish two
-    types with the same spelling in one function.
-    """
+def source_token_spans(tokens: Iterable, code: str) -> Iterable:
+    """Align the complete native token stream with Ghidra's printed C."""
     from ghidra.app.decompiler import (
         ClangFieldToken,
         ClangFuncNameToken,
@@ -167,7 +161,6 @@ def source_type_tokens(tokens: Iterable, code: str) -> List[Dict]:
         ClangTypeToken,
         ClangVariableToken,
     )
-    from ghidra.program.model.data import AbstractStringDataType, FunctionDefinition
     from ghidra.program.model.symbol import IllegalCharCppTransformer
 
     transformer = IllegalCharCppTransformer()
@@ -178,7 +171,7 @@ def source_type_tokens(tokens: Iterable, code: str) -> List[Dict]:
         ClangTypeToken,
         ClangVariableToken,
     )
-    cursor, records = 0, {}
+    cursor = 0
     for token in tokens:
         spelling = str(token.getText())
         # Match DecompileResults' PrettyPrinter, including native names with
@@ -192,8 +185,20 @@ def source_type_tokens(tokens: Iterable, code: str) -> List[Dict]:
             continue
         position = code.find(spelling, cursor)
         if position < 0 or code[cursor:position].strip():
-            raise ValueError("Decompiler type tokens do not match the printed source")
+            raise ValueError("Decompiler tokens do not match the printed source")
         cursor = position + len(spelling)
+        yield token, spelling, position, cursor
+    if code[cursor:].strip():
+        raise ValueError("Decompiler tokens do not cover the printed source")
+
+
+def source_type_tokens(located: Iterable) -> List[Dict]:
+    """Export omitted callback/string types using native identities and spans."""
+    from ghidra.app.decompiler import ClangTypeToken
+    from ghidra.program.model.data import AbstractStringDataType, FunctionDefinition
+
+    records = {}
+    for token, spelling, position, end in located:
         if not isinstance(token, ClangTypeToken):
             continue
         datatype = token.getDataType()
@@ -221,10 +226,113 @@ def source_type_tokens(tokens: Iterable, code: str) -> List[Dict]:
                 "certainty": "inferred",
                 "spans": [],
             }
-        records[key]["spans"].append([position, cursor])
-    if code[cursor:].strip():
-        raise ValueError("Decompiler type tokens do not cover the printed source")
+        records[key]["spans"].append([position, end])
     return list(records.values())
+
+
+def source_object_tokens(program, high, located: Iterable) -> List[Dict]:
+    """Declare native byte references whose containing object's extent is unknown.
+
+    Ghidra prints address-taken undefined data as scalars, but its defined-data
+    iterator omits them. An incomplete byte array and its first element preserve
+    that byte lvalue and pointer arithmetic without inventing an array bound or
+    an initializer. Only native global storage in non-code memory qualifies.
+    """
+    from ghidra.app.decompiler import ClangVariableToken
+    from ghidra.program.model.data import Undefined
+
+    records = {}
+    for token, spelling, position, end in located:
+        if not isinstance(token, ClangVariableToken):
+            continue
+        symbol = token.getHighSymbol(high)
+        if symbol is None or not symbol.isGlobal():
+            continue
+        datatype = symbol.getDataType()
+        if not Undefined.isUndefined(datatype) or datatype.getLength() != 1:
+            continue
+        storage = list(symbol.getStorage().getVarnodes())
+        if len(storage) != 1 or storage[0].getSize() != 1:
+            continue
+        address = storage[0].getAddress()
+        if not address.isMemoryAddress() or address.getAddressSpace() != (
+            program.getAddressFactory().getDefaultAddressSpace()
+        ):
+            continue
+        block = program.getMemory().getBlock(address)
+        if block is None or block.isExecute():
+            continue
+        alias = f"ghidra_bytes_at_{address_offset(address):x}"
+        key = spelling, alias
+        if key not in records:
+            qualifier = "" if block.isWrite() else "const "
+            records[key] = {
+                "source": spelling,
+                "alias": alias,
+                "address": address_text(address),
+                "address_space": str(address.getAddressSpace().getName()),
+                "declaration": f"extern {qualifier}unsigned char {alias}[];",
+                "extent": None,
+                "origin": "ghidra_global_token",
+                "certainty": "inferred",
+                "spans": [],
+            }
+        records[key]["spans"].append([position, end])
+    return list(records.values())
+
+
+def native_call(program, site, destination, kind) -> Dict:
+    """Describe a call destination established by a native instruction reference."""
+    target = program.getFunctionManager().getFunctionAt(destination)
+    thunk = target.getThunkedFunction(True) if target and target.isThunk() else None
+    resolved = thunk or target
+    return {
+        "site": address_text(site),
+        "target": address_text(destination),
+        "name": str(target.getName()) if target else None,
+        "resolved_name": str(resolved.getName()) if resolved else None,
+        "external": bool(resolved and resolved.isExternal()),
+        "kind": "tail" if kind.isJump() else "direct",
+        "origin": "instruction_reference",
+        "certainty": "confirmed",
+    }
+
+
+def source_call_tokens(located: Iterable, code: str, sites: Dict) -> List[Dict]:
+    """Bind each printed call to its own native instruction, including overloads."""
+    from ghidra.app.decompiler import ClangFuncNameToken
+    from ghidra.program.model.pcode import PcodeOp
+    from clawmark.reconstruction.symbols import native_name_before
+
+    records = []
+    for token, spelling, position, end in located:
+        if not isinstance(token, ClangFuncNameToken):
+            continue
+        operation = token.getPcodeOp()
+        if operation is None or operation.getOpcode() != PcodeOp.CALL:
+            continue
+        site = address_text(operation.getSeqnum().getTarget())
+        call = sites.get(site)
+        target = address_text(operation.getInput(0).getAddress())
+        if call is None or call["target"] != target:
+            continue
+        if re.search(r"(?:\.|->)\s*$", code[:position]):
+            # A receiver expression would need separate, typed lowering.
+            continue
+        span = native_name_before(code[:end])
+        if span is None or span[0] > position:
+            continue
+        records.append(
+            {
+                "source": code[span[0] : end],
+                "spans": [[span[0], end]],
+                "site": site,
+                "target": target,
+                "origin": "ghidra_call_token",
+                "certainty": "confirmed",
+            }
+        )
+    return records
 
 
 def varnode_record(node) -> Dict:
@@ -282,7 +390,7 @@ def function_evidence(
         "returns": [],
         "gaps": [],
     }
-    manager, listing = program.getFunctionManager(), program.getListing()
+    listing = program.getListing()
     for instruction in listing.getInstructions(function.getBody(), True):
         site = address_text(instruction.getAddress())
         for reference in instruction.getReferencesFrom():
@@ -291,24 +399,8 @@ def function_evidence(
             if kind.isCall() or (
                 kind.isJump() and not function.getBody().contains(destination)
             ):
-                target = manager.getFunctionAt(destination)
-                thunk = (
-                    target.getThunkedFunction(True)
-                    if target and target.isThunk()
-                    else None
-                )
-                resolved = thunk or target
                 packet["calls"].append(
-                    {
-                        "site": site,
-                        "target": address_text(destination),
-                        "name": str(target.getName()) if target else None,
-                        "resolved_name": str(resolved.getName()) if resolved else None,
-                        "external": bool(resolved and resolved.isExternal()),
-                        "kind": "tail" if kind.isJump() else "direct",
-                        "origin": "instruction_reference",
-                        "certainty": "confirmed",
-                    }
+                    native_call(program, instruction.getAddress(), destination, kind)
                 )
             elif kind.isData():
                 symbol = program.getSymbolTable().getPrimarySymbol(destination)
@@ -385,6 +477,31 @@ def function_evidence(
                 }
             )
         if opcode in (PcodeOp.CALL, PcodeOp.CALLIND):
+            # The decompiler can follow a shared tail beyond the function's
+            # listed address ranges. Retain those calls only when the actual
+            # instruction reference agrees with the direct P-code target.
+            if (
+                opcode == PcodeOp.CALL
+                and site not in sites
+                and len(packet["calls"]) + len(packet["references"]) < MAX_REFERENCES
+            ):
+                instruction = listing.getInstructionAt(
+                    operation.getSeqnum().getTarget()
+                )
+                if instruction is not None:
+                    destination = operation.getInput(0).getAddress()
+                    for reference in instruction.getReferencesFrom():
+                        kind = reference.getReferenceType()
+                        if (
+                            kind.isCall() or kind.isJump()
+                        ) and reference.getToAddress() == destination:
+                            call = native_call(
+                                program, instruction.getAddress(), destination, kind
+                            )
+                            call["outside_function_body"] = True
+                            packet["calls"].append(call)
+                            sites[site] = call
+                            break
             if site in sites:
                 sites[site]["high_pcode_present"] = True
                 sites[site]["arguments"] = inputs[1:]
@@ -421,12 +538,19 @@ def function_evidence(
                             call["source_token"] = str(token.getText())
             if source:
                 try:
-                    packet["source_types"] = source_type_tokens(tokens, source)
+                    located = list(source_token_spans(tokens, source))
+                    packet["source_types"] = source_type_tokens(located)
+                    packet["source_objects"] = source_object_tokens(
+                        program, high, located
+                    )
+                    packet["source_calls"] = source_call_tokens(located, source, sites)
                     packet["source_sha256"] = hashlib.sha256(
                         source.encode()
                     ).hexdigest()
                 except (ValueError, AttributeError) as error:
-                    packet["gaps"].append({"kind": "type_export", "reason": str(error)})
+                    packet["gaps"].append(
+                        {"kind": "source_export", "reason": str(error)}
+                    )
     if normalized:
         blocks = list(high.getBasicBlocks())
         packet["cfg"] = [

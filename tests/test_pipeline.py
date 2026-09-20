@@ -505,6 +505,34 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(len(provider.calls), 1)
 
+    def test_provider_failures_are_reported_without_leaking_exception_payloads(self):
+        class Broken:
+            def chat(self, **kwargs):
+                raise RuntimeError("upstream payload with secret-token-123")
+
+        backend = FakeBackend(
+            {
+                hex(0x1000 + index * 0x100): f"int f{index}(void) {{\n return 0\n}}"
+                for index in range(3)
+            }
+        )
+        with (
+            patch("clawmark.llm.analyzer.time.sleep"),
+            patch("builtins.print") as printed,
+        ):
+            result, _ = self.run_pipeline(
+                backend, AIAnalyzer(model_name="fixture", provider=Broken())
+            )
+        self.assertFalse(result)
+        console = "\n".join(
+            str(call.args[0]) for call in printed.call_args_list if call.args
+        )
+        report = (self.output / "RECONSTRUCTION_REPORT.md").read_text()
+        for output in (console, report):
+            self.assertIn("Provider requests failed: 9 (RuntimeError)", output)
+            self.assertIn("Three consecutive jobs exhausted transient retries", output)
+            self.assertNotIn("secret-token-123", output)
+
     def test_interrupted_publishing_accepts_only_recorded_hashes(self):
         self.output.mkdir()
         (self.output / "old.c").write_text("old")

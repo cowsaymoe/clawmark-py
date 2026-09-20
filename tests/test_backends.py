@@ -4,6 +4,7 @@ import json
 import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import shutil
 import sys
@@ -14,11 +15,113 @@ from unittest.mock import Mock, patch
 
 from clawmark.backends.base import BinaryBackend, select_backend
 from clawmark.backends.ghidra import GhidraBackend
-from clawmark.backends.ghidra_worker import GhidraSession, split_type_definitions
+from clawmark.backends.ghidra_worker import (
+    GhidraSession,
+    elf_loader_args,
+    split_type_definitions,
+)
 from clawmark.backends.radare2 import RadareAnalyzer
 
 
 class BackendTests(unittest.TestCase):
+    def test_native_call_binding_requires_a_direct_target_and_keeps_receivers(self):
+        from clawmark.backends.ghidra_evidence import source_call_tokens
+
+        class CallToken:
+            def __init__(self, operation):
+                self.operation = operation
+
+            def getPcodeOp(self):
+                return self.operation
+
+        code = "ns::step(1); object.step(2); object->step(3); ns::step(4); ns::step(5);"
+        located, sites = [], {}
+        for index, match in enumerate(re.finditer("step", code)):
+            operation = Mock()
+            operation.getOpcode.return_value = 2 if index == 3 else 1
+            operation.getSeqnum.return_value.getTarget.return_value.getOffset.return_value = (
+                0x10 + index
+            )
+            operation.getInput.return_value.getAddress.return_value.getOffset.return_value = 0x1000
+            sites[hex(0x10 + index)] = {"target": "0x2000" if index == 4 else "0x1000"}
+            located.append((CallToken(operation), "step", match.start(), match.end()))
+        with patch.dict(
+            sys.modules,
+            {
+                "ghidra.app.decompiler": SimpleNamespace(ClangFuncNameToken=CallToken),
+                "ghidra.program.model.pcode": SimpleNamespace(
+                    PcodeOp=SimpleNamespace(CALL=1, CALLIND=2)
+                ),
+            },
+        ):
+            bindings = source_call_tokens(located, code, sites)
+        self.assertEqual(len(bindings), 1)
+        self.assertEqual(bindings[0]["source"], "ns::step")
+        self.assertEqual(bindings[0]["spans"], [[0, len("ns::step")]])
+        self.assertEqual(bindings[0]["target"], "0x1000")
+
+    def test_elf_import_policy_preserves_other_native_loader_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input"
+            source.write_bytes(b"MZ\0\0")
+            # A PE must not even need Java's ELF parser.
+            self.assertEqual(elf_loader_args(str(source)), {})
+            source.write_bytes(b"\x7fELF" + b"\0" * 60)
+            for shared, base, expected in (
+                (True, 0, {"-loader-imagebase": "0"}),
+                (True, 0x10000, {}),
+                (False, 0, {}),
+                (False, 0x400000, {}),
+            ):
+                with self.subTest(shared=shared, base=base):
+                    provider = Mock()
+                    header = Mock()
+                    header.isSharedObject.return_value = shared
+                    header.findImageBase.return_value = base
+                    with patch.dict(
+                        sys.modules,
+                        {
+                            "ghidra.app.util.bin": SimpleNamespace(
+                                RandomAccessByteProvider=Mock(return_value=provider)
+                            ),
+                            "ghidra.app.util.bin.format.elf": SimpleNamespace(
+                                ElfHeader=Mock(return_value=header)
+                            ),
+                            "ghidra.app.util.opinion": SimpleNamespace(
+                                Loader=SimpleNamespace(
+                                    COMMAND_LINE_ARG_PREFIX="-loader"
+                                )
+                            ),
+                            "java.io": SimpleNamespace(File=lambda path: path),
+                        },
+                    ):
+                        self.assertEqual(elf_loader_args(str(source)), expected)
+                        provider.close.assert_called_once()
+
+    def test_invalid_elf_import_does_not_fall_back_to_a_guessed_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input"
+            source.write_bytes(b"\x7fELF")
+            provider = Mock()
+            with patch.dict(
+                sys.modules,
+                {
+                    "ghidra.app.util.bin": SimpleNamespace(
+                        RandomAccessByteProvider=Mock(return_value=provider)
+                    ),
+                    "ghidra.app.util.bin.format.elf": SimpleNamespace(
+                        ElfHeader=Mock(side_effect=ValueError("truncated ELF"))
+                    ),
+                    "ghidra.app.util.opinion": SimpleNamespace(
+                        Loader=SimpleNamespace(COMMAND_LINE_ARG_PREFIX="-loader")
+                    ),
+                    "java.io": SimpleNamespace(File=lambda path: path),
+                },
+            ):
+                with self.assertRaisesRegex(ValueError, "truncated ELF"):
+                    elf_loader_args(str(source))
+                provider.close.assert_called_once()
+
     def test_native_type_split_preserves_directives_and_trailing_annotations(self):
         text = (
             "#define FIRST 1\n"
@@ -263,8 +366,139 @@ class BackendTests(unittest.TestCase):
     "Optional native integration; set CLAWMARK_TEST_GHIDRA=1",
 )
 class NativeGhidraTests(unittest.TestCase):
+    def test_undefined_native_byte_table_exports_with_unknown_extent(self):
+        from clawmark.reconstruction.symbols import apply_native_source_tokens
+        from clawmark.reconstruction.writer import (
+            ProjectWriter,
+            canonicalize_function_definition,
+            clean_decompiler_output,
+            generate_intrinsics_header,
+        )
+        from clawmark.validation.target import compiler_flags, find_clang
+
+        if not find_clang():
+            self.skipTest("Clang is required for target C validation")
+        with tempfile.TemporaryDirectory(prefix="clawmark-native-bytes-") as directory:
+            root = Path(directory)
+            source, binary = root / "fixture.c", root / "fixture.so"
+            source.write_text(
+                # A native data label with no recorded object size reproduces
+                # the byte lvalue omitted by Ghidra's defined-data iterator.
+                '__asm__(".pushsection .data\\n'
+                ".globl native_byte_table\\n.hidden native_byte_table\\n"
+                'native_byte_table: .byte 0x80, 0x81, 0x82, 0x83\\n.popsection\\n");\n'
+                'extern unsigned char native_byte_table[] __attribute__((visibility("hidden")));\n'
+                "unsigned int read_native_byte(long index) {\n"
+                "  return native_byte_table[index];\n}\n"
+            )
+            subprocess.run(
+                [
+                    "gcc",
+                    "-O2",
+                    "-shared",
+                    "-fPIC",
+                    str(source),
+                    "-o",
+                    str(binary),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            backend = GhidraBackend(cache_dir=str(root / "cache"))
+            try:
+                backend.open_binary(str(binary))
+                function = next(
+                    item
+                    for item in backend.get_functions_list()
+                    if item["original_name"] == "read_native_byte"
+                )
+                code = backend.decompile_function(function["address"])
+                evidence = backend.get_function_evidence(function["address"])
+                info = backend.get_binary_info(str(binary))
+            finally:
+                backend.close()
+            objects = evidence["source_objects"]
+            self.assertTrue(objects, code)
+            self.assertTrue(all(item["extent"] is None for item in objects))
+            normalized = canonicalize_function_definition(
+                clean_decompiler_output(apply_native_source_tokens(code, evidence)),
+                "read_native_byte",
+            )
+            writer = ProjectWriter(str(root), info)
+            (root / "types.h").write_text(
+                writer._generate_types_header(
+                    [], [item["declaration"] for item in objects]
+                )
+            )
+            (root / "decompiler_intrinsics.h").write_text(generate_intrinsics_header())
+            (root / "check.c").write_text('#include "types.h"\n' + normalized)
+            checked = subprocess.run(
+                [
+                    find_clang(),
+                    *compiler_flags(info, clang=True),
+                    str(root / "check.c"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    @unittest.skipUnless(shutil.which("g++"), "C++ fixture compiler is required")
+    def test_pie_exception_functions_keep_linked_addresses(self):
+        with tempfile.TemporaryDirectory(prefix="clawmark-native-pie-") as directory:
+            root = Path(directory)
+            source, binary = root / "fixture.cpp", root / "fixture"
+            source.write_text(
+                'extern "C" __attribute__((noinline)) int checked(int value) {\n'
+                "  if (value < 0) throw value; return value + 1;\n}\n"
+                'extern "C" __attribute__((noinline)) int guarded(int value) {\n'
+                "  try { return checked(value); } catch (int error) { return error; }\n}\n"
+                "int main(int argc, char **) { return guarded(argc); }\n"
+            )
+            subprocess.run(
+                ["g++", "-O2", "-fPIE", "-pie", str(source), "-o", str(binary)],
+                check=True,
+                capture_output=True,
+            )
+            symbols = subprocess.run(
+                ["nm", "--defined-only", str(binary)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            expected = {
+                name: hex(int(address, 16))
+                for address, kind, name in (
+                    line.split() for line in symbols.splitlines()
+                )
+                if name in ("checked", "guarded", "main")
+            }
+            self.assertEqual(len(expected), 3)
+            backend = GhidraBackend(cache_dir=str(root / "cache"))
+            try:
+                backend.open_binary(str(binary))
+                self.assertEqual(
+                    backend.get_binary_info(str(binary))["image_base"], "0x0"
+                )
+                functions = {
+                    item["original_name"]: item for item in backend.get_functions_list()
+                }
+                for name, address in expected.items():
+                    self.assertEqual(functions[name]["address"], address)
+                    code = backend.decompile_function(address)
+                    self.assertIn("return", code)
+                    self.assertNotIn("BADSPACEBASE", code)
+            finally:
+                backend.close()
+
     @unittest.skipUnless(shutil.which("g++"), "C++ fixture compiler is required")
     def test_cpp_template_method_exports_as_parseable_c(self):
+        from clawmark.reconstruction.symbols import (
+            apply_native_source_tokens,
+            native_import_call_targets,
+            prepare_import_symbols,
+        )
         from clawmark.reconstruction.writer import (
             ProjectWriter,
             canonicalize_function_definition,
@@ -288,6 +522,9 @@ class NativeGhidraTests(unittest.TestCase):
                 "__attribute__((noinline)) T read(T delta) { return value + delta; } }; "
                 "box<int> stored{7}; }\n"
                 'extern "C" int exported(int value) { return sample::stored.read(value); }\n'
+                "namespace overloads { int step(int); long step(long); }\n"
+                'extern "C" long call_both(int first, long second) {\n'
+                "  return overloads::step(first) + overloads::step(second);\n}\n"
             )
             subprocess.run(
                 [
@@ -321,6 +558,28 @@ class NativeGhidraTests(unittest.TestCase):
                     backend.get_detected_types(), [], backend.get_type_layouts()
                 )
                 info = backend.get_binary_info(str(binary))
+                caller = next(
+                    item
+                    for item in backend.get_functions_list()
+                    if item["original_name"] == "call_both"
+                )
+                calls_code = backend.decompile_function(caller["address"])
+                calls_evidence = backend.get_function_evidence(caller["address"])
+                _, prepared = prepare_import_symbols(
+                    backend.get_imports(), backend.get_functions_list()
+                )
+                targets = native_import_call_targets(prepared)
+                bindings = [
+                    item
+                    for item in calls_evidence["source_calls"]
+                    if item["source"] == "overloads::step"
+                ]
+                self.assertEqual(len(bindings), 2)
+                self.assertEqual(len({item["target"] for item in bindings}), 2)
+                bound = apply_native_source_tokens(calls_code, calls_evidence, targets)
+                self.assertNotIn("overloads::step", bound)
+                for item in bindings:
+                    self.assertIn(targets[item["target"]], bound)
             finally:
                 backend.close()
             normalized = canonicalize_function_definition(

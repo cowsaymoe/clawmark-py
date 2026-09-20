@@ -9,8 +9,11 @@ import subprocess
 import tempfile
 import unittest
 
-from clawmark.reconstruction.native_types import apply_native_type_tokens
-from clawmark.reconstruction.symbols import prepare_import_symbols
+from clawmark.reconstruction.symbols import (
+    apply_native_source_tokens,
+    native_import_call_targets,
+    prepare_import_symbols,
+)
 from clawmark.validation.quality import quality_report
 from clawmark.reconstruction.writer import (
     BUILTIN_TYPE_NAMES,
@@ -309,16 +312,110 @@ class NativeTypeTests(unittest.TestCase):
         evidence = token_evidence(
             code, "string", "native_chars", "typedef char native_chars;"
         )
-        result = apply_native_type_tokens(code, evidence)
+        result = apply_native_source_tokens(code, evidence)
         self.assertEqual(
             result,
             'void f(native_chars *data, string *object) { int string=1; puts("string"); }',
         )
         with self.assertRaisesRegex(ValueError, "does not match"):
-            apply_native_type_tokens(code + "\n", evidence)
+            apply_native_source_tokens(code + "\n", evidence)
         evidence["source_types"][0]["spans"][0][0] += 1
         with self.assertRaisesRegex(ValueError, "does not match"):
-            apply_native_type_tokens(code, evidence)
+            apply_native_source_tokens(code, evidence)
+
+    def test_individual_call_targets_share_original_offsets_with_type_bindings(self):
+        code = (
+            'int f(cb *step) { /* sample::step */ puts("sample::step"); '
+            "return step(1) + sample::step(2) + sample::step(3); }"
+        )
+        evidence = token_evidence(
+            code, "cb", "native_callback", "typedef int native_callback(int);"
+        )
+        evidence["source_calls"] = []
+        source = "sample::step"
+        functions = []
+        for argument, address, name in (
+            (2, "0x2000", "step_int"),
+            (3, "0x3000", "step_long"),
+        ):
+            start = code.index(f"{source}({argument})")
+            evidence["source_calls"].append(
+                {
+                    "source": source,
+                    "spans": [[start, start + len(source)]],
+                    "target": address,
+                }
+            )
+            functions.append(
+                {
+                    "address": address,
+                    "is_import": True,
+                    "thunk_target": {"external": True, "c_name": name},
+                }
+            )
+        functions.append({"address": "0x4000", "is_import": True, "thunk_target": None})
+        result = apply_native_source_tokens(
+            code, evidence, native_import_call_targets(functions)
+        )
+        self.assertIn("native_callback *step", result)
+        self.assertIn("return step(1) + step_int(2) + step_long(3);", result)
+        self.assertIn('/* sample::step */ puts("sample::step")', result)
+        unresolved = apply_native_source_tokens(code, evidence, {"0x2000": "step_int"})
+        self.assertIn("step_int(2) + sample::step(3)", unresolved)
+        evidence["source_calls"][0]["spans"] = [[0, 3]]
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            apply_native_source_tokens(
+                code, evidence, native_import_call_targets(functions)
+            )
+
+    def test_native_byte_references_keep_unknown_extent_and_byte_lvalue(self):
+        code = "int main(int index) { return (byte)(&DAT_5000)[index]; }"
+        start = code.index("DAT_5000")
+        binding = {
+            "source": "DAT_5000",
+            "spans": [[start, start + len("DAT_5000")]],
+            "alias": "ghidra_bytes_at_5000",
+            "declaration": "extern unsigned char ghidra_bytes_at_5000[];",
+            "address": "0x5000",
+            "extent": None,
+        }
+
+        class NativeFixture(FakeBackend):
+            def get_type_layouts(self):
+                return {}
+
+            def get_function_evidence(self, address, *, normalized=False):
+                return {
+                    "origin": "ghidra",
+                    "source_sha256": hashlib.sha256(code.encode()).hexdigest(),
+                    "source_objects": [binding],
+                }
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "binary").write_bytes(b"static fixture")
+            with contextlib.redirect_stdout(io.StringIO()):
+                completed = Reconstructor(NativeFixture({"0x1000": code}), None).run(
+                    str(root / "binary"),
+                    str(root / "out"),
+                    cache_dir=str(root / "cache"),
+                    max_llm_calls=0,
+                    no_rewrite=True,
+                )
+            self.assertTrue(
+                completed, (root / "out/RECONSTRUCTION_REPORT.md").read_text()
+            )
+            self.assertIn(
+                binding["declaration"], (root / "out/include/types.h").read_text()
+            )
+            source = "\n".join(
+                path.read_text() for path in (root / "out/src").glob("*.c")
+            )
+            self.assertIn("(byte)(&(ghidra_bytes_at_5000[0]))[index]", source)
+            evidence = json.loads((root / "out/EVIDENCE.json").read_text())
+            self.assertIsNone(
+                evidence["packets"]["0x1000"]["source_objects"][0]["extent"]
+            )
 
     @unittest.skipUnless(find_clang(), "Clang is required for C export validation")
     def test_cpp_and_omitted_callback_types_export_without_a_provider(self):

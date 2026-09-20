@@ -7,6 +7,8 @@ Input: x86-64 ELF, SHA-256
 The original scan emitted 7,805 functions but reported zero parseable functions.
 Malformed shared headers prevented source validation. Both header repair requests
 exceeded the 48,000-byte prompt limit, so neither reached a model provider.
+The first measurements below are historical. The follow-up at the end records
+the subsequent import correction and successful local upload eligibility check.
 
 ## Export changes
 
@@ -65,7 +67,7 @@ about 98 seconds in validation. It used a workspace and replay store under WSL
 including five 60-second timeouts. These measure different stages and storage
 locations; they are not an end-to-end speed comparison.
 
-## Verification and use
+## Verification of the first export fix
 
 All 110 regression tests passed, including actual native C and C++ fixture
 extraction. Ruff formatting, lint, and whitespace checks passed. Fixtures and
@@ -78,15 +80,76 @@ python clawmark.py scan samples/3cxsbc --resume \
   --no-upload --repair off --max-llm-calls 0
 ```
 
-Successful extraction stays cached; failed functions can be retried. Keep the
-cache when updating the exporter. The default scan gate still rejects this
-incomplete project. An explicit partial submission is available after reviewing
-its reports:
+At this stage, the default scan gate still rejected the incomplete reconstruction.
+The following changes address those remaining blockers.
+
+## Follow-up: ELF import and native source bindings
+
+A fresh comparison reproduced the same 8,749-function inventory with Ghidra's
+default image base of `0x100000`. Importing this ELF at its linked base of zero
+produced 10,852 functions. The three input-varnode failures were incorrect
+function starts inside a larger function; the five timed-out entries were in
+non-executable data. The corrected import removes those erroneous entries and
+recovers additional code. This comparison used fresh native projects, ruling
+out stale cache contents as the explanation.
+
+ClawMark now preserves zero-based ELF shared objects/PIEs at zero, using Ghidra's
+ELF parser to identify their preferred base. Ghidra otherwise chooses a synthetic
+base for these inputs; see the pinned [ELF loader implementation](https://github.com/NationalSecurityAgency/ghidra/blob/Ghidra_12.1.3_build/Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/ElfLoaderOptionsFactory.java).
+The import policy participates in the native project identity, so earlier
+analysis cannot be silently reused after the address policy changes.
+
+Two exporter changes resolve the remaining source errors:
+
+- Bind each printed C++ call to its own native instruction target, preserving
+  distinct overloads within one caller. Calls in shared tails require matching
+  instruction references even when outside the function's listed ranges.
+- Export omitted native byte references as elements of incomplete arrays.
+  Their containing object extent and initializer stay unknown. These bindings,
+  like type bindings, require the original source digest and exact token spans.
+
+| Measurement | Reported scan after first fixes | Corrected native extraction and export |
+|---|---:|---:|
+| Discovered functions | 8,749 | 10,852 |
+| Emitted functions | 7,805 | 9,916 |
+| Functions passing the local syntax gate | 6,945 | 9,916 |
+| Import/linkage entries excluded | 936 | 936 |
+| Native extraction failures | 8 | 0 |
+| Blocking source diagnostics | 15 | 0 |
+| Source files with blocking diagnostics | 9 | 0 |
+| Other type diagnostics | 30,353 | 36,506 |
+| Provider attempts | 9 (failed requests) | 0 |
+| Recorded coverage complete | No | Yes |
+
+The corrected run emitted all 9,916 discovered non-import functions, covering
+1,474,559 native bytes. Its quality report records 1,996 passing properties,
+zero confirmed mismatches, and 14,341 unknown properties. The remaining type
+diagnostics and unknowns limit semantic confidence; these counts measure the
+existing local syntax/coverage gate, not compiler cleanliness or scanner recall.
+
+The real `scan --no-upload --repair off --max-llm-calls 0` run completed in about
+381 seconds, including 168 seconds extracting fresh C/evidence and 189 seconds
+in validation/evidence checks. It reused the corrected native analysis and used
+a WSL `/tmp` cache and output. A subsequent `--resume` completed in 20.3 seconds,
+with zero decompilations and 109 cached compiler checks. Earlier timings used
+different storage and analysis cache states; these are not a controlled speed
+ratio against the user's NTFS workspace.
+
+The production upload validator also passed with its default settings, without
+`--allow-partial`, in 67.5 seconds. This was a local check; no ZeroPath submission
+or model request was made. All 118 regression tests passed, including native
+PIE/C++ exception addresses, two overloads in one caller, and an undefined byte
+table. Formatter, lint, and whitespace checks also passed.
+
+To refresh the existing reconstruction and then submit it through the normal
+scan flow, using the same cache that owns that output:
 
 ```bash
-python clawmark.py upload 3cxsbc_reconstructed --allow-partial
+python clawmark.py scan samples/3cxsbc --resume --repair off --max-llm-calls 0
 ```
 
-Partial submission accepts the recorded gaps; it does not repair invalid source
-or establish scanner coverage. See [the Ghidra guide](../guides/GHIDRA.md) and
-[fidelity limits](../guides/FIDELITY.md).
+Add `--no-upload` for a local-only check. The first run after this importer update
+performs fresh native analysis; later runs reuse the corrected project and
+completed extraction. For a new output under WSL, placing the cache in the Linux
+filesystem can also reduce filesystem overhead. See [the Ghidra guide](../guides/GHIDRA.md)
+and [fidelity limits](../guides/FIDELITY.md).

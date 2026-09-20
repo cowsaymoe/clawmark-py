@@ -45,7 +45,7 @@ from clawmark.reconstruction.store import (
 from clawmark.reconstruction.repair_guard import preserves_operations
 
 
-PIPELINE_VERSION = 4
+PIPELINE_VERSION = 5
 EXTRACTION_SCHEMA = 2
 
 
@@ -248,7 +248,8 @@ class ReconstructionPipeline:
                     {
                         record["declaration"]
                         for body in extracted["bodies"].values()
-                        for record in body.get("evidence", {}).get("source_types", [])
+                        for kind in ("source_types", "source_objects")
+                        for record in body.get("evidence", {}).get(kind, [])
                     }
                 )
                 extracted["types"], extracted["type_renames"] = type_namespace(
@@ -557,6 +558,22 @@ class ReconstructionPipeline:
             print(
                 "Some repair requests exceeded MAX_PROMPT_BYTES; see REPAIR_PLAN.json."
             )
+        for note in self._provider_failure_notes():
+            print(note)
+
+    def _provider_failure_notes(self) -> List[str]:
+        """Report failed requests without copying credentials or provider payloads."""
+        metrics = self.ledger.snapshot()
+        failures = [item["error"] for item in metrics["requests"] if item["error"]]
+        if not failures:
+            return []
+        notes = [
+            f"Provider requests failed: {len(failures)} "
+            f"({', '.join(sorted(set(failures)))}); see RECONSTRUCTION_METRICS.json."
+        ]
+        if metrics["stop_reason"]:
+            notes.append("Model requests stopped: " + metrics["stop_reason"] + ".")
+        return notes
 
     def _normalize(self, extracted: Dict, minimum: int):
         from clawmark.reconstruction.writer import (
@@ -585,15 +602,20 @@ class ReconstructionPipeline:
             decompiled = cached["bodies"]
         else:
             from clawmark.validation.target import rewrite_type_names
-            from clawmark.reconstruction.native_types import apply_native_type_tokens
+            from clawmark.reconstruction.symbols import (
+                apply_native_source_tokens,
+                native_import_call_targets,
+            )
+
+            call_targets = native_import_call_targets(extracted["functions"])
 
             decompiled = {
                 name: {
                     **data,
                     "code": rewrite_type_names(
                         clean_decompiler_output(
-                            apply_native_type_tokens(
-                                data["code"], data.get("evidence", {})
+                            apply_native_source_tokens(
+                                data["code"], data.get("evidence", {}), call_targets
                             ),
                             extracted["str_map"],
                         ),
@@ -626,6 +648,11 @@ class ReconstructionPipeline:
             ]
         )
         rename_map.reserve_identifiers(BUILTIN_TYPE_NAMES)
+        rename_map.reserve_identifiers(
+            record["alias"]
+            for body in extracted["bodies"].values()
+            for record in body.get("evidence", {}).get("source_objects", [])
+        )
         rename_map.reserve_function_names(decompiled, extracted["functions"])
         strings, objects = (
             copy.deepcopy(extracted["strings"]),
@@ -1479,6 +1506,11 @@ class ReconstructionPipeline:
             + json.dumps(self.quality["summary"], sort_keys=True)
             + "\n\nSee QUALITY_REPORT.json for individual checked properties and unknowns.\n"
         )
+        provider_notes = self._provider_failure_notes()
+        if provider_notes:
+            text += (
+                "\n## Model request failures\n\n" + "\n\n".join(provider_notes) + "\n"
+            )
         (output / "RECONSTRUCTION_REPORT.md").write_text(text, encoding="utf-8")
         atomic_json(
             output / "RECONSTRUCTION_STATUS.json",

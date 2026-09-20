@@ -110,6 +110,33 @@ def split_type_definitions(text: str) -> List[str]:
     return definitions
 
 
+def elf_loader_args(source: str) -> Dict[str, str]:
+    """Keep zero-based ELF shared objects/PIEs at their linked addresses.
+
+    Ghidra otherwise introduces a synthetic load bias. On some C++ ELFs that
+    corrupts exception-derived function boundaries and makes data look like
+    code. Let Ghidra's ELF parser establish the preferred base; relocatable
+    objects and images linked at a nonzero base retain native loader defaults.
+    """
+    with open(source, "rb") as handle:
+        if handle.read(4) != b"\x7fELF":
+            return {}
+
+    from ghidra.app.util.bin import RandomAccessByteProvider
+    from ghidra.app.util.bin.format.elf import ElfHeader
+    from ghidra.app.util.opinion import Loader
+    from java.io import File
+
+    provider = RandomAccessByteProvider(File(source))
+    try:
+        header = ElfHeader(provider, None)
+        if header.isSharedObject() and header.findImageBase() == 0:
+            return {str(Loader.COMMAND_LINE_ARG_PREFIX) + "-imagebase": "0"}
+        return {}
+    finally:
+        provider.close()
+
+
 class GhidraSession:
     def __init__(self):
         self.resources = ExitStack()
@@ -142,6 +169,8 @@ class GhidraSession:
                 .source(request["source"])
                 .name("binary")
             )
+            for name, value in elf_loader_args(request["source"]).items():
+                loader.addLoaderArg(name, value)
             with loader.load() as loaded:
                 loaded.save(pyghidra.task_monitor())
         program = self.resources.enter_context(

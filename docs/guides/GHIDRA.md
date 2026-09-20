@@ -50,11 +50,21 @@ one `DecompInterface`. Every import is static; samples are never executed or
 emulated by ClawMark.
 
 Native projects live under `<cache-dir>/ghidra/<identity>/`. The identity includes
-the binary digest, toolchain versions, and analysis settings. An OS lock enforces
-one writer, including across different export directories. Completed native
+the binary digest, toolchain versions, import policy, and analysis settings.
+An OS lock enforces one writer, including across different export directories. Completed native
 analysis survives a killed worker. Extractor changes can refresh C/facts without
 repeating native analysis. Export checkpoints live separately in the cache's
 SQLite store.
+
+ELF shared objects and position-independent executables linked at address zero
+are imported at zero. Ghidra's ELF parser determines the preferred base before
+import. This avoids the synthetic load bias that produced incorrect exception
+boundaries, functions in data, and decompiler failures in the `3cxsbc` regression.
+Other formats, relocatable object files, and nonzero linked bases retain native
+loader defaults. The import policy participates in the native project key:
+updating from the older importer requires one fresh analysis and extraction,
+even with `--resume`. Existing caches remain intact, and subsequent runs reuse
+the corrected project. See the [measured regression](../benchmarks/CPP_EXPORT_REGRESSION.md).
 
 The default `.clawmark-cache` directory is supported. Ghidra rejects hidden
 components and certain characters in project paths, so the worker opens such
@@ -78,10 +88,17 @@ without inventing fields. Callback types and dynamic string types omitted by
 Ghidra's type writer are exported from typed decompiler tokens, using native
 paths and checked source offsets to distinguish identical short names. Those
 bindings are retained in `EVIDENCE.json`; cached original C remains unchanged.
+Undefined byte references omitted by the native data iterator get incomplete
+array declarations and byte lvalues. Their containing array extent and initializer
+remain unknown instead of being guessed.
 Uniquely identified C++ imports get separate C declarations. Overloaded imports
-use native external addresses and consistent recovered thunk prototypes; a call
-is renamed only when its native call edges select one target. Calls with multiple
-possible targets or conflicting prototypes remain unresolved.
+use native external addresses and consistent recovered thunk prototypes. Printed
+calls are bound individually to native instruction targets with checked source
+offsets, so two overloads in one caller stay distinct. The decompiler can follow
+shared tails outside a function's listed ranges; those call targets require
+matching instruction references too. When token bindings are unavailable, the
+caller-wide fallback requires a single target. Ambiguous targets, indirect calls,
+and conflicting prototypes remain unresolved.
 See [FIDELITY.md](FIDELITY.md) for the evidence reports and selective CFG/P-code
 extraction. Basic evidence reuses the ordinary decompile result.
 
@@ -131,6 +148,10 @@ Inspect `REPAIR_PLAN.json` and the manifest's `repair_outcomes`: a request
 larger than `MAX_PROMPT_BYTES` is rejected before contacting a provider. Shared
 header failures should be fixed in deterministic export before increasing any
 model budget. Repairs cannot fill functions Ghidra failed to decompile.
+When provider calls fail, the terminal and report show failed-attempt counts and
+the reason scheduling stopped. `RECONSTRUCTION_METRICS.json` retains individual
+attempts and exception types. Unknown usage remains unknown; a failed request
+does not establish that the provider billed nothing.
 See the [large C++ export regression](../benchmarks/CPP_EXPORT_REGRESSION.md) for
 measured improvements, remaining blockers, and a local reproduction command.
 
@@ -170,7 +191,9 @@ The native tests compile trusted C and C++ fixtures and statically inspect them.
 project reuse, writer exclusion, crash recovery, and retained calls with ordinary
 cache paths, the default `.clawmark-cache` name, hidden parent directories, and
 Ghidra-restricted characters, a hidden `TMPDIR`, and C export of a C++ template
-method. They fail if
+method, two imported overloads in one caller, and an undefined byte table. A PIE
+with C++ exceptions checks function addresses against the linker's symbol table.
+The tests fail if
 the selected toolchain is unavailable. The corpus benchmark uses no model calls
 and never uploads source. See [BENCHMARK_RESULTS.md](../benchmarks/BENCHMARK_RESULTS.md).
 
