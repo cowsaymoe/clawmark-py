@@ -236,6 +236,11 @@ python -m clawmark export /path/to/binary.exe --output report.json
 
 ### Reconstruct Source Without Scanning
 
+`reconstruct` and `scan` write to `output/<binary>_reconstructed/` by default.
+The repository ignores `output/`; use `-o` to choose another destination.
+Existing reconstruction directories stay in place. To resume an older output,
+pass its original path with `-o` and keep using the same cache directory.
+
 ```bash
 # Emit and validate with Ghidra/PyGhidra, without any LLM requests
 python -m clawmark reconstruct /path/to/binary -o ./out --repair off --max-llm-calls 0
@@ -243,8 +248,11 @@ python -m clawmark reconstruct /path/to/binary -o ./out --repair off --max-llm-c
 # Reuse extraction and accepted repairs; protect manually edited output
 python -m clawmark reconstruct /path/to/binary -o ./out --resume --max-llm-calls 100
 
-# Opt into naming, with bounded concurrent model work
-python -m clawmark reconstruct /path/to/binary -o ./named --rename --llm-workers 2
+# Naming is enabled by default; optionally process two batches concurrently
+python -m clawmark reconstruct /path/to/binary --llm-workers 2
+
+# Keep native names and allow only diagnostic repairs to use a model
+python -m clawmark reconstruct /path/to/binary --no-rename
 
 # Select radare2 and its Ghidra decompiler plugin explicitly
 python -m clawmark reconstruct /path/to/binary --backend radare2 --decompiler pdg --repair off
@@ -254,8 +262,14 @@ python -m clawmark reconstruct /path/to/binary --backend radare2 --decompiler pd
 radare2 plugin and requires `--backend radare2`. When resuming an existing
 radare2 export, include `--backend radare2` to reuse its extraction cache.
 
-Naming is off by default. Repairs default to `auto`, one worker, and at most 100
-provider attempts per invocation, including retries. A function/dependency revision
+Naming is enabled by default. Each request bundles multiple complete functions
+and their local variables, returning both kinds of names together. Meaningful
+native function names are preserved. Claude Code and Codex handle a whole batch
+in one CLI invocation; API providers receive the same structured request.
+`--no-rename` disables naming. See [naming and batch limits](docs/guides/NAMING.md).
+
+Repairs default to `auto`, one worker, and at most 100 shared provider attempts
+per invocation, including naming and retries. A function/dependency revision
 gets at most two repair rounds across resumes. Complete requests are capped at
 48,000 UTF-8 bytes; source bodies are never truncated to fit. Oversized bodies are
 exported and unresolved repairs remain visible. The configured model is retained.
@@ -382,22 +396,27 @@ AI_PROVIDER=claude-code
 AI_MODEL=fable
 ```
 
-Both run in an empty working directory. Claude receives `--allowedTools ""`;
-Codex receives `--sandbox read-only`. Codex token accounting comes from its
+Both run in an empty working directory. Claude receives `--tools ""` and
+`--disallowedTools "mcp__*"`; Codex receives `--sandbox read-only`.
+Codex token accounting comes from its
 structured `turn.completed` events, while the final answer is read separately.
 See the [official non-interactive mode documentation](https://learn.chatgpt.com/docs/non-interactive-mode).
 
-Two practical caveats. They are **slower** than the API providers, because every
-call pays process startup on top of inference.
+CLI invocations add process startup overhead to inference. Naming batches amortize
+that overhead across multiple complete functions and their local variables.
 
-And a signed-out CLI can **hang** rather than fail — the Claude CLI in particular
-will block indefinitely with no output when its session has expired. If calls
-stall, check that the CLI works on its own first:
+A signed-out CLI can fail immediately or stall until the configured timeout.
+Recognized authentication failures stop model requests after one attempt and
+show a login instruction in the console and reconstruction report. Renew the
+session in the same environment that runs ClawMark:
 
 ```bash
-claude -p 'hi' </dev/null      # should answer immediately
-codex login                    # if codex calls fail
+claude auth login             # for AI_PROVIDER=claude-code
+codex login                  # for AI_PROVIDER=codex
 ```
+
+Then retry reconstruction with `--resume` to reuse extraction and completed
+naming decisions. See [naming troubleshooting](docs/guides/NAMING.md#when-no-names-were-applied).
 
 If you have more than one install and the wrong one is first on `PATH` (a common
 WSL situation, where a Linux `claude` and a Windows `claude.exe` can both exist),
@@ -407,8 +426,8 @@ point `AI_CLI_PATH` at the one you want:
 AI_CLI_PATH=claude.exe
 ```
 
-Reconstruction pays only for explicitly requested naming and eligible unresolved
-repairs. `--max-llm-calls` caps provider invocations, including retries, rather than
+Reconstruction requests batched naming by default and repairs eligible unresolved
+diagnostics. `--max-llm-calls` caps provider invocations, including retries, rather than
 setting a dollar ceiling. CLI tools may make internal requests of their own.
 Unknown token usage or cost remains `null`; reported subtotals and completeness
 flags distinguish partial accounting from known totals. `--repair off

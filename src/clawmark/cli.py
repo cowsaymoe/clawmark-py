@@ -20,6 +20,12 @@ from clawmark.backends.base import DEFAULT_BACKEND, select_backend
 from dotenv import find_dotenv, load_dotenv
 
 
+def default_reconstruction_dir(file_path: str) -> str:
+    """Keep each binary's reconstruction together under the output directory."""
+    binary_name = os.path.splitext(os.path.basename(file_path))[0]
+    return os.path.join("output", f"{binary_name}_reconstructed")
+
+
 class ClawMarkAnalyzer:
     """Main application class for automated binary reverse engineering."""
 
@@ -491,7 +497,7 @@ class ClawMarkAnalyzer:
         file_path: str,
         output_dir: Optional[str] = None,
         decompiler: Optional[str] = None,
-        no_rename: bool = True,
+        no_rename: bool = False,
         no_rewrite: bool = False,
         single_file: bool = False,
         force: bool = False,
@@ -512,9 +518,7 @@ class ClawMarkAnalyzer:
         if repair not in ("auto", "off"):
             raise ValueError("repair must be auto or off")
         if output_dir is None:
-            output_dir = (
-                f"{os.path.splitext(os.path.basename(file_path))[0]}_reconstructed"
-            )
+            output_dir = default_reconstruction_dir(file_path)
         selected = select_backend(backend, decompiler)
         if selected == "ghidra":
             from clawmark.backends.ghidra import GhidraBackend
@@ -551,7 +555,7 @@ class ClawMarkAnalyzer:
         output_dir: Optional[str] = None,
         sarif_path: Optional[str] = None,
         decompiler: Optional[str] = None,
-        no_rename: bool = True,
+        no_rename: bool = False,
         single_file: bool = False,
         force: bool = False,
         strict: bool = False,
@@ -573,7 +577,7 @@ class ClawMarkAnalyzer:
         if strict and allow_partial:
             raise ValueError("--strict conflicts with --allow-partial")
         binary_name = os.path.splitext(os.path.basename(file_path))[0]
-        output_dir = output_dir or f"{binary_name}_reconstructed"
+        output_dir = output_dir or default_reconstruction_dir(file_path)
         sarif_path = sarif_path or f"{binary_name}.sarif"
         if not no_upload:
             try:
@@ -821,7 +825,9 @@ Examples:
         "binary_path", help="Path to the binary file to reconstruct"
     )
     recon_parser.add_argument(
-        "--output", "-o", help="Output directory (default: <binary>_reconstructed/)"
+        "--output",
+        "-o",
+        help="Output directory (default: output/<binary>_reconstructed/)",
     )
     recon_parser.add_argument(
         "--decompiler",
@@ -858,7 +864,9 @@ Examples:
     )
     scan_parser.add_argument("binary_path", help="Path to the binary file to scan")
     scan_parser.add_argument(
-        "--output", "-o", help="Output directory (default: <binary>_reconstructed/)"
+        "--output",
+        "-o",
+        help="Output directory (default: output/<binary>_reconstructed/)",
     )
     scan_parser.add_argument(
         "--sarif", help="Where to write scan results (default: <binary>.sarif)"
@@ -918,15 +926,15 @@ Examples:
             "--rename",
             dest="no_rename",
             action="store_false",
-            help="Opt into AI function and variable naming",
+            help="Enable batched AI function and variable naming (default)",
         )
         naming.add_argument(
             "--no-rename",
             dest="no_rename",
             action="store_true",
-            help="Keep stable recovered names (default)",
+            help="Keep recovered names without AI naming requests",
         )
-        reconstruction_parser.set_defaults(no_rename=True)
+        reconstruction_parser.set_defaults(no_rename=False)
         repairs = reconstruction_parser.add_mutually_exclusive_group()
         repairs.add_argument(
             "--repair",

@@ -895,12 +895,9 @@ class RenameMap:
     _SKIP_FUNCTIONS = CRT_FUNCTIONS | {"main"}
 
     def should_rename_function(self, name: str) -> bool:
-        """Check whether a function name should be sent for AI renaming.
-
-        Uses a denylist approach: rename everything except known imports,
-        runtime/linker functions, and names that start with underscores
-        (typically compiler-generated).
-        """
+        """Spend naming requests on address placeholders, preserving symbols."""
+        if self.function_renames.get(name) in self._SKIP_FUNCTIONS:
+            return False
         bare = self._strip_import_prefix(name)
         # Don't rename imports
         if bare in self._known_imports:
@@ -911,7 +908,12 @@ class RenameMap:
         # Don't rename compiler-internal names (double underscore prefix)
         if bare.startswith("__"):
             return False
-        return True
+        return any(
+            re.fullmatch(
+                r"(?:fcn[._]|func_|FUN_|sub[._])[0-9a-fA-F]+(?:_\d+)?", candidate
+            )
+            for candidate in (name, bare)
+        )
 
     def add_function_rename(
         self, old_name: str, new_name: str, *, renamed_by_ai: bool = False
@@ -1067,11 +1069,20 @@ class RenameMap:
 
         aliases = sorted(var_map, key=len, reverse=True)
         pattern = re.compile(
-            r"(?<!\w)(?:" + "|".join(map(re.escape, aliases)) + r")(?!\w)"
+            r"(?P<member>(?:\.|->|::)\s*)?(?<!\w)(?P<name>"
+            + "|".join(map(re.escape, aliases))
+            + r")(?!\w)"
         )
 
         def replace_names(syntax: str) -> str:
-            return pattern.sub(lambda match: var_map[match.group(0)], syntax)
+            return pattern.sub(
+                lambda match: (
+                    match.group(0)
+                    if match.group("member")
+                    else var_map[match.group("name")]
+                ),
+                syntax,
+            )
 
         return _transform_c_syntax(code, replace_names)
 
@@ -1796,7 +1807,12 @@ class ProjectWriter:
             main_name = main_funcs[0]
             for comp in components:
                 if main_name in comp:
-                    groups["main.c"] = comp
+                    # A large connected component is split below. Keep the
+                    # entry body in main.c even when its address sorts last.
+                    groups["main.c"] = [
+                        main_name,
+                        *(name for name in comp if name != main_name),
+                    ]
                     components.remove(comp)
                     break
 
@@ -2707,7 +2723,7 @@ class Reconstructor:
         file_path: str,
         output_dir: str,
         decompiler: str = "auto",
-        no_rename: bool = True,
+        no_rename: bool = False,
         no_rewrite: bool = False,
         single_file: bool = False,
         force: bool = False,
@@ -2723,7 +2739,7 @@ class Reconstructor:
         evidence: str = "basic",
         max_evidence_functions: int = 100,
     ) -> bool:
-        """Run resumable stages; model work is driven by validation diagnostics."""
+        """Run resumable stages with batched naming and diagnostic-driven repairs."""
         from clawmark.reconstruction.pipeline import ReconstructionPipeline
 
         return ReconstructionPipeline(self, ai_factory=ai_factory).run(

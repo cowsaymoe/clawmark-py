@@ -3,7 +3,9 @@
 ## Decisions
 
 - Deterministic emission and validation precede selective AI repair.
-- AI naming is opt-in; keep the configured model.
+- AI naming is enabled by default in combined function/variable batches, as
+  requested after the initial scalability work. Keep the configured model and
+  support `--no-rename`; see [the naming guide](../guides/NAMING.md).
 - Default to 100 provider attempts per invocation, including retries, and one
   worker. Usage that a provider does not report remains unknown.
 - Stop uploads on incomplete output unless `--allow-partial` is explicit.

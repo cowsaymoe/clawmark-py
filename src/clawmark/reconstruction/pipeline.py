@@ -43,9 +43,10 @@ from clawmark.reconstruction.store import (
     verify_output,
 )
 from clawmark.reconstruction.repair_guard import preserves_operations
+from clawmark.reconstruction.naming import NamingLimits, NamingPass
 
 
-PIPELINE_VERSION = 5
+PIPELINE_VERSION = 8
 EXTRACTION_SCHEMA = 2
 
 
@@ -58,6 +59,8 @@ class ReconstructionPipeline:
         self.ai = reconstructor.ai
         self.header_overrides: Dict[str, str] = {}
         self.repair_notes: List[Dict] = []
+        self.naming_summary: Dict = {"enabled": False}
+        self.native_recovery: Dict = {}
         self.input_limitations: List[Dict] = []
         self.run_id = uuid.uuid4().hex
         self.extraction_stats = {
@@ -70,7 +73,7 @@ class ReconstructionPipeline:
     def _analyzer(self):
         if self.ai is None:
             if self.ai_factory is None:
-                raise ValueError("AI repairs need a configured provider")
+                raise ValueError("AI naming and repairs need a configured provider")
             try:
                 self.ai = self.ai_factory()
             except (ValueError, ImportError, FileNotFoundError):
@@ -105,6 +108,8 @@ class ReconstructionPipeline:
         store = None
         workspace = None
         output_ready = False
+        previous_complete = False
+        publication_started = False
         self.ledger = RequestLedger(max_llm_calls)
         self.plan_only = plan_only
         self.evidence_mode = evidence
@@ -213,6 +218,19 @@ class ReconstructionPipeline:
                     shutil.rmtree(output)
                 output.mkdir(parents=True, exist_ok=True)
                 destination = output
+                if saved_output is not None and not force:
+                    try:
+                        previous_complete = (
+                            json.loads(
+                                (destination / "MANIFEST.json").read_text(
+                                    encoding="utf-8"
+                                )
+                            )
+                            .get("coverage", {})
+                            .get("complete", False)
+                        )
+                    except (OSError, ValueError):
+                        previous_complete = False
                 store.put(
                     "output",
                     output_key,
@@ -221,7 +239,10 @@ class ReconstructionPipeline:
                         "inventory": output_inventory(str(destination)),
                     },
                 )
-                workspace = tempfile.TemporaryDirectory(prefix="draft-", dir=cache)
+                # Drafts are disposable; expensive native/model work lives in
+                # the persistent store. Use the system temporary filesystem so
+                # WSL drafts avoid drive-mount latency and Windows file locks.
+                workspace = tempfile.TemporaryDirectory(prefix="clawmark-draft-")
                 output = Path(workspace.name)
                 output_ready = True
                 print(
@@ -239,16 +260,23 @@ class ReconstructionPipeline:
                     rewrite_type_names,
                 )
                 from clawmark.reconstruction.symbols import prepare_import_symbols
+                from clawmark.reconstruction.recovery import (
+                    global_type_declaration,
+                    recover_native_references,
+                )
 
                 extracted["imports"], extracted["functions"] = prepare_import_symbols(
                     extracted["imports"], extracted["functions"]
                 )
+                recover_native_references(extracted)
 
                 native_declarations = sorted(
                     {
-                        record["declaration"]
+                        global_type_declaration(record)
+                        if kind == "source_globals"
+                        else record["declaration"]
                         for body in extracted["bodies"].values()
-                        for kind in ("source_types", "source_objects")
+                        for kind in ("source_types", "source_objects", "source_globals")
                         for record in body.get("evidence", {}).get(kind, [])
                     }
                 )
@@ -273,9 +301,25 @@ class ReconstructionPipeline:
                     decompiled, rename_map, skipped, strings, objects = self._normalize(
                         extracted, min_function_size
                     )
-                if rename and decompiled and not plan_only:
-                    with self.ledger.stage("naming"):
-                        self._rename(decompiled, rename_map, extracted)
+                from clawmark.reconstruction.recovery import recovery_summary
+
+                self.native_recovery = recovery_summary(decompiled)
+                for role in self.native_recovery["roles"]:
+                    print(f"Native startup role: {role['role']} at {role['address']}")
+                if (
+                    self.native_recovery["indirect_call_casts"]
+                    or self.native_recovery["typed_global_references"]
+                    or self.native_recovery["tail_return_signatures"]
+                    or self.native_recovery["stack_pointer_references"]
+                    or self.native_recovery["import_function_references"]
+                ):
+                    print(
+                        f"Native type recovery: {self.native_recovery['indirect_call_casts']} callback casts; "
+                        f"{self.native_recovery['typed_global_references']} global references; "
+                        f"{self.native_recovery['tail_return_signatures']} tail-return signatures; "
+                        f"{self.native_recovery['stack_pointer_references']} stack references; "
+                        f"{self.native_recovery['import_function_references']} import references"
+                    )
                 self.names = rename_map
                 self.decompiled = decompiled
                 self.extracted = extracted
@@ -293,13 +337,20 @@ class ReconstructionPipeline:
                     for rank, group in enumerate(self.dependency_groups)
                     for name in group
                 }
+                self.naming_summary = {"enabled": rename and not plan_only}
+                if rename and decompiled and not plan_only:
+                    with self.ledger.stage("naming"):
+                        self._rename(decompiled, rename_map, extracted, llm_workers)
 
                 # Step 3: emit deterministic C and reuse accepted body repairs.
                 with self.ledger.stage("emission"):
                     self._emit(output)
                     self._restore_header_repairs(output)
                     self._restore_body_repairs()
-                    self._emit(output)
+                    # Header repairs are already written by their restore
+                    # method. Regenerate sources only if a body actually changed.
+                    if any(data.get("was_rewritten") for data in decompiled.values()):
+                        self._emit(output)
 
                 # Step 4: validate shared headers first, then translation units.
                 with self.ledger.stage("validation"):
@@ -340,6 +391,7 @@ class ReconstructionPipeline:
                     atomic_json(output / "MANIFEST.json", record)
                     self._write_report(output, report, record)
                 self._save_metrics(output, started)
+                publication_started = True
                 publish_output(
                     store, output_key, binary_hash, str(output), str(destination)
                 )
@@ -351,6 +403,11 @@ class ReconstructionPipeline:
                     f"Emitted {len(decompiled)} functions; parseable: {record['coverage']['parseable_functions']}; "
                     f"provider attempts: {self.ledger.snapshot()['attempts']}/{max_llm_calls}"
                 )
+                if report is not None and report.type_errors:
+                    print(
+                        f"Unresolved C type/signature diagnostics: {len(report.type_errors)}; "
+                        "see RECONSTRUCTION_REPORT.md."
+                    )
                 if not complete:
                     self._show_incomplete_reasons(report)
                     print(
@@ -358,7 +415,19 @@ class ReconstructionPipeline:
                     )
                 return complete or allow_partial
         except (Exception, KeyboardInterrupt) as error:
-            self.logger.error("Reconstruction stopped: %s", error)
+            reason = (
+                "Interrupted; completed extraction and model decisions remain cached."
+                if isinstance(error, KeyboardInterrupt)
+                else str(error)
+            )
+            self.logger.error("Reconstruction stopped: %s", reason)
+            if output_ready and previous_complete and not publication_started:
+                # A failed resume must not replace a validated export with an
+                # empty or partly written draft. Keep its report/source hashes
+                # together, and retain this invocation's usage in the cache.
+                self._save_metrics(output, started)
+                print(f"Previous completed export retained at {destination}")
+                return False
             if output_ready:
                 manifest_path = output / "MANIFEST.json"
                 try:
@@ -372,10 +441,10 @@ class ReconstructionPipeline:
                         "validation": None,
                     }
                 previous.setdefault("coverage", {})["complete"] = False
-                previous["failure"] = str(error)
+                previous["failure"] = reason
                 atomic_json(manifest_path, previous)
                 (output / "RECONSTRUCTION_REPORT.md").write_text(
-                    f"# Reconstruction stopped\n\n{error}\n\nCompleted artifacts remain cached.\n",
+                    f"# Reconstruction stopped\n\n{reason}\n\nCompleted artifacts remain cached.\n",
                     encoding="utf-8",
                 )
                 atomic_json(
@@ -384,7 +453,7 @@ class ReconstructionPipeline:
                         "status": "interrupted"
                         if isinstance(error, KeyboardInterrupt)
                         else "failed",
-                        "error": str(error),
+                        "error": reason,
                         "complete": False,
                     },
                 )
@@ -571,6 +640,13 @@ class ReconstructionPipeline:
             f"Provider requests failed: {len(failures)} "
             f"({', '.join(sorted(set(failures)))}); see RECONSTRUCTION_METRICS.json."
         ]
+        notes.extend(
+            dict.fromkeys(
+                item["error_hint"]
+                for item in metrics["requests"]
+                if item.get("error_hint")
+            )
+        )
         if metrics["stop_reason"]:
             notes.append("Model requests stopped: " + metrics["stop_reason"] + ".")
         return notes
@@ -651,7 +727,13 @@ class ReconstructionPipeline:
         rename_map.reserve_identifiers(
             record["alias"]
             for body in extracted["bodies"].values()
-            for record in body.get("evidence", {}).get("source_objects", [])
+            for kind in ("source_objects", "source_globals", "source_registers")
+            for record in body.get("evidence", {}).get(kind, [])
+        )
+        rename_map.reserve_identifiers(
+            f"ghidra_storage_at_{int(record['address'], 0):x}"
+            for body in extracted["bodies"].values()
+            for record in body.get("evidence", {}).get("source_globals", [])
         )
         rename_map.reserve_function_names(decompiled, extracted["functions"])
         strings, objects = (
@@ -660,6 +742,11 @@ class ReconstructionPipeline:
         )
         globals_map = ProjectWriter.allocate_global_identifiers(
             strings, objects, reserved=rename_map.reserved_identifiers
+        )
+        from clawmark.reconstruction.recovery import global_view_declarations
+
+        extracted["types"].extend(
+            global_view_declarations(extracted["bodies"], objects, strings)
         )
         rename_map.add_global_renames(globals_map)
         rename_map.reserve_identifiers(
@@ -673,6 +760,19 @@ class ReconstructionPipeline:
             decompiled, extracted["call_graph"], extracted["functions"], rename_map
         )
         self.owner._backfill_renames(decompiled, rename_map)
+        from clawmark.reconstruction.recovery import startup_roles
+
+        for name, role in startup_roles(extracted).items():
+            if name not in decompiled:
+                continue
+            decompiled[name]["native_role"] = role
+            if (
+                rename_map.should_rename_function(name)
+                and "main" not in rename_map.reserved_identifiers
+                and "main" not in rename_map.function_renames.values()
+            ):
+                rename_map.add_function_rename(name, "main")
+        rename_map.resolve_conflicts()
         for name, data in decompiled.items():
             data["renamed_code"] = rename_map.apply_function_renames(
                 rename_map.apply_global_renames(data["code"])
@@ -902,6 +1002,11 @@ class ReconstructionPipeline:
                 "attempts_used": self.ledger.snapshot()["attempts"],
                 "estimate_basis": "prompt text plus full source, diagnostics, and bounded context; provider overhead excluded",
                 "selected_jobs": pending,
+                "native_recovery": self.native_recovery,
+                "unresolved_type_diagnostics": len(report.type_errors)
+                if report
+                else None,
+                "type_repair_policy": "Native evidence restores supported call and global types. Other type/signature conflicts remain explicit; model body repairs only insert missing terminators.",
                 "dependency_groups": self.dependency_groups,
                 "cache": self.extraction_stats,
                 "extraction_gaps": self.skipped,
@@ -911,99 +1016,30 @@ class ReconstructionPipeline:
             },
         )
 
-    def _rename(self, bodies: Dict, names, extracted: Dict):
-        from clawmark.reconstruction.writer import filter_variable_renames
-
-        candidates = [
-            (name, data)
-            for name, data in bodies.items()
-            if names.should_rename_function(name)
-        ]
-        limit = self.prompt_limits.request_bytes - 4000
-        batches, batch, size = [], [], 0
-        for name, data in candidates:
-            item = {"name": name, "code": data["code"]}
-            item_size = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
-            if item_size > limit:
-                self.repair_notes.append(
-                    {
-                        "target": name,
-                        "status": "naming_skipped",
-                        "reason": "complete function exceeds prompt limit",
-                    }
-                )
-                continue
-            if batch and (len(batch) >= 12 or size + item_size > limit):
-                batches.append(batch)
-                batch, size = [], 0
-            batch.append(item)
-            size += item_size
-        if batch:
-            batches.append(batch)
-        for batch in batches:
-            key = fingerprint(
-                [
-                    "function-naming-v2",
-                    self.model_identity,
-                    AIAnalyzer.RENAME_FUNCTIONS_PROMPT,
-                    batch,
-                ]
+    def _rename(self, bodies: Dict, names, extracted: Dict, workers: int):
+        naming = NamingPass(
+            store=self.store,
+            extraction_key=self.extraction_key,
+            model_identity=self.model_identity,
+            prompt_limits=self.prompt_limits,
+            naming_limits=NamingLimits(
+                batch_functions=int(os.getenv("NAMING_BATCH_FUNCTIONS", "64")),
+                output_tokens=int(os.getenv("NAMING_MAX_OUTPUT_TOKENS", "8000")),
+            ),
+            ledger=self.ledger,
+            analyzer=self._analyzer,
+        )
+        try:
+            naming.run(
+                bodies,
+                names,
+                extracted,
+                [name for group in self.dependency_groups for name in group],
+                workers,
             )
-            renames = self.store.get("names", key)
-            if renames is None:
-                if not self.ledger.can_schedule:
-                    continue
-                try:
-                    renames = self._analyzer().rename_functions_batch(
-                        batch, raise_errors=True
-                    )
-                except Exception as error:
-                    self.repair_notes.append(
-                        {"status": "naming_unavailable", "reason": type(error).__name__}
-                    )
-                    continue
-                self.store.put("names", key, renames)
-            for old, new in renames.items():
-                names.add_function_rename(old, new, renamed_by_ai=True)
-        names.resolve_conflicts()
-        for name, data in bodies.items():
-            data["renamed_code"] = names.apply_function_renames(
-                names.apply_global_renames(data["code"])
-            )
-            code = data["renamed_code"]
-            if not AIAnalyzer._AUTO_VARIABLE_RE.search(code):
-                continue
-            context = self._context(code, extracted, name)
-            key = fingerprint(
-                [
-                    "variable-naming-v2",
-                    self.model_identity,
-                    AIAnalyzer.RENAME_VARIABLES_PROMPT,
-                    code,
-                    context,
-                ]
-            )
-            renames = self.store.get("names", key)
-            if renames is None:
-                if not self.ledger.can_schedule:
-                    continue
-                try:
-                    proposed = self._analyzer().rename_variables(
-                        code, names.function_renames[name], context, raise_errors=True
-                    )
-                    renames = filter_variable_renames(code, proposed)
-                except Exception as error:
-                    self.repair_notes.append(
-                        {
-                            "target": name,
-                            "status": "naming_unavailable",
-                            "reason": type(error).__name__,
-                        }
-                    )
-                    continue
-                self.store.put("names", key, renames)
-            names.add_variable_renames(name, renames)
-            data["renamed_code"] = names.apply_variable_renames(code, name)
+        finally:
+            self.naming_summary = {"enabled": True, **naming.summary}
+            self.repair_notes.extend(naming.notes)
 
     def _body_key(self, name: str, source: str) -> str:
         return fingerprint(
@@ -1397,6 +1433,7 @@ class ReconstructionPipeline:
                     "renamed_by_ai": name in self.names.ai_function_renames,
                     "variable_renames": self.names.variable_renames.get(name, {}),
                     "rewritten_by_ai": bool(data.get("was_rewritten")),
+                    "native_role": data.get("native_role"),
                     "disposition": "parseable" if parseable else "unresolved",
                 }
             )
@@ -1473,6 +1510,8 @@ class ReconstructionPipeline:
             else None,
             "ai_renaming_enabled": rename,
             "ai_rewrite_enabled": repair,
+            "naming": self.naming_summary,
+            "native_recovery": self.native_recovery,
             "functions": records,
             "skipped_functions": self.skipped,
             "validation": validation,
@@ -1501,6 +1540,24 @@ class ReconstructionPipeline:
             + "\n```\n"
         )
         text += "\nSyntax checks and repair guards do not prove semantic equivalence or scanner recall.\n"
+        text += (
+            "\n## Native recovery\n\n```json\n"
+            + json.dumps(self.native_recovery, indent=2)
+            + "\n```\n\nStartup roles and source types use native evidence; they are separate "
+            "from AI edits. The recovered `main` keeps its decompiled ABI types. "
+            "Callback types remain native inferences. Global views retain existing byte storage "
+            "where its address and extent match; missing storage remains external. "
+            "Other type/signature conflicts are retained in DIAGNOSTICS.json. "
+            "Model body repairs only insert missing statement terminators; they do not "
+            "guess missing arguments, change signatures, or reconstruct discarded source structure.\n"
+        )
+        text += (
+            "\n## Naming\n\n```json\n"
+            + json.dumps(self.naming_summary, indent=2)
+            + "\n```\n\nNaming coverage is separate from extraction coverage. "
+            "Unprocessed or uncertain names retain their recovered spelling. "
+            "AI suggestions describe inferred roles, not recovered original identifiers.\n"
+        )
         text += (
             "\n## Evidence checks\n\n"
             + json.dumps(self.quality["summary"], sort_keys=True)
@@ -1533,6 +1590,8 @@ class ReconstructionPipeline:
         metrics = self.ledger.snapshot()
         metrics["run_id"] = self.run_id
         metrics["extraction"] = dict(self.extraction_stats)
+        metrics["naming"] = dict(self.naming_summary)
+        metrics["native_recovery"] = dict(self.native_recovery)
         metrics["elapsed_seconds"] = time.monotonic() - started
         try:
             import resource

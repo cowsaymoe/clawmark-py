@@ -17,7 +17,10 @@ need GCC or Clang; target-aware evidence tests use Clang.
 |---|---|
 | `test_reconstructor.py` | C emission, normalization, provider isolation, persistence, and packaging invariants. Included in discovery and runnable with `python -m tests.test_reconstructor`. |
 | `test_pipeline.py` | Caches, resume, budgets, guarded repairs, publication, and upload policy. |
-| `test_backends.py` | Backend contracts, worker deadlines, and optional native Ghidra reuse/locking/recovery. |
+| `test_naming.py` | Combined function/variable batches, CLI provider contracts, scoped mappings, byte/response limits, cache reuse, and default output/naming options. |
+| `test_cli_providers.py` | Structured CLI authentication/model failures, safe recovery hints, retry classification, and refusal handling. |
+| `test_recovery.py` | Native startup roles, typed global storage, safe tail/callback signatures, imported function references, input stack-register identity, unchanged ABI expressions, and diagnostic-path lookup costs. |
+| `test_backends.py` | Backend contracts, worker deadlines, and optional native Ghidra reuse/locking/recovery, including ARM64 entry and tail-return fixtures. |
 | `test_fidelity.py` | Native aliases, target ABI, evidence checks, repair planning, and compiler caches. |
 | `test_comparison.py` | Known-source benchmark scoring. |
 | `test_entrypoints.py` | Installed commands, compatibility launcher, setup bootstrap, and configuration outside the checkout. |

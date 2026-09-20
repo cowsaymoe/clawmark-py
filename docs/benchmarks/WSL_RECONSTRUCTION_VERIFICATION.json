@@ -1,0 +1,954 @@
+{
+  "measured_at_utc": "2026-09-20T06:21:36.256388+00:00",
+  "environment": {
+    "platform": "WSL; checkout and persistent cache on /mnt/f",
+    "python": "3.13.12",
+    "ghidra": "12.1.3 PUBLIC",
+    "pyghidra": "3.1.0",
+    "jpype": "1.5.2",
+    "compiler": "Clang 21.1.8",
+    "base_commit": "e7a2a3b",
+    "branch": "fix/ghidra-project-paths",
+    "uncommitted_working_tree": true,
+    "provider": "claude-code",
+    "configured_model": "claude-fable-5-1"
+  },
+  "policy": {
+    "static_analysis_only": true,
+    "sample_execution": false,
+    "zeropath_upload": false
+  },
+  "cases": {
+    "3cxsbc": {
+      "sample": "samples/3cxsbc",
+      "sha256": "11da5f8754e0f564a0dbeda50c9a030bc7d09f383e4f8f6f8aba86c0adff5e83",
+      "bytes": 2560360,
+      "output": "output/3cxsbc_reconstructed",
+      "backend": {
+        "backend": "ghidra",
+        "version": "12.1.3",
+        "pyghidra": "3.1.0",
+        "revision": "8b4c91d4d5bd1549622bfbade0df199585b98365",
+        "worker_schema": 1,
+        "elf_image_base_policy": "linked-zero-base-v1",
+        "recovery_sha256": "f8a655e4517444f362ff0e463e52ca80399627f50dba23b12439f74d549f3f44",
+        "evidence_schema": 6,
+        "type_export_schema": 4,
+        "evidence_sha256": "06ab32657991dc4a8e065a19fc041c151b01725fc4c193e25f021cdd89e0c112",
+        "worker_sha256": "bb92d3da3d5bfd26dd442dbb850cdbba7ceb7914fe1db0786dc0a104156994a1",
+        "analysis_options": {
+          "Decompiler Parameter ID": true
+        },
+        "analysis_timeout": 300,
+        "decompile_timeout": 60
+      },
+      "coverage": {
+        "discovered_functions": 10852,
+        "emitted_functions": 9916,
+        "parseable_functions": 9916,
+        "excluded_functions": 936,
+        "unresolved_functions": 0,
+        "discovered_bytes": 1477781,
+        "emitted_bytes": 1474559,
+        "parseable_bytes": 1474559,
+        "complete": true,
+        "input_limitations": [],
+        "byte_coverage_basis": "native_address_ranges"
+      },
+      "validation": {
+        "compiler": "clang",
+        "files_checked": 109,
+        "parse_errors": 0,
+        "type_errors": 14329,
+        "is_parseable": true,
+        "strict_success": false,
+        "target": "x86_64-unknown-linux-gnu",
+        "target_aware": true,
+        "cached_files": 0
+      },
+      "naming": {
+        "enabled": true,
+        "eligible_functions": 9751,
+        "cached_functions": 1842,
+        "planned_batches": 273,
+        "submitted_batches": 1,
+        "submitted_functions": 10,
+        "reviewed_functions": 1852,
+        "functions_renamed": 1696,
+        "variables_renamed": 9984,
+        "unprocessed_functions": 7899,
+        "oversized_functions": 2,
+        "batch_function_limit": 64,
+        "response_token_limit": 8000
+      },
+      "native_recovery": {
+        "roles": [
+          {
+            "role": "main",
+            "origin": "native_startup_argument",
+            "certainty": "inferred",
+            "caller": "0x5be60",
+            "call_site": "0x5be7b",
+            "runtime": "__libc_start_main",
+            "address": "0x543a0"
+          }
+        ],
+        "indirect_call_casts": 2662,
+        "callback_declarations": 130,
+        "typed_global_references": 7295,
+        "tail_return_signatures": 175,
+        "stack_pointer_references": 0,
+        "import_function_references": 206
+      },
+      "quality": {
+        "pass": 12431,
+        "mismatch": 0,
+        "unknown": 31314
+      },
+      "metrics": {
+        "run_id": "d6a18305c042488182ec30ff0aab1411",
+        "attempts": 1,
+        "unfinished_attempts": 0,
+        "limit": 1,
+        "elapsed_seconds": 190.40034701699915,
+        "stages_seconds": {
+          "extraction": 1.8022540160018252,
+          "normalization": 12.258885474002454,
+          "naming": 66.91548535700713,
+          "emission": 3.314152152990573,
+          "validation": 97.26659439499781,
+          "evidence": 5.966998287476599e-06,
+          "reporting": 3.819468093002797
+        },
+        "extraction": {
+          "binary_cache_hits": 1,
+          "function_cache_hits": 0,
+          "decompilations": 0,
+          "failures": 0
+        },
+        "stop_reason": null,
+        "provider_reported_usd": 0.24442675,
+        "provider_reported_usd_complete": true
+      },
+      "source_verification": {
+        "binary": "3cxsbc",
+        "functions_checked": 9916,
+        "ai_function_definitions": 1696,
+        "renamed_local_identifiers_found": 9984,
+        "source_hashes_match": true,
+        "main": {
+          "address": "0x543a0",
+          "emitted_name": "main",
+          "source_file": "src/main.c",
+          "start_line": 2459,
+          "signature": "undefined8 main(int argc,char **argv)"
+        },
+        "examples": [
+          {
+            "address": "0x39952",
+            "emitted_name": "throw_missing_param_sip_instance",
+            "source_file": "src/main_005.c",
+            "start_line": 1717,
+            "signature": "void throw_missing_param_sip_instance(void)"
+          },
+          {
+            "address": "0x445a0",
+            "emitted_name": "throw_cannot_disconnect_socket",
+            "source_file": "src/main_008.c",
+            "start_line": 999,
+            "signature": "void throw_cannot_disconnect_socket(void)"
+          },
+          {
+            "address": "0x4fd74",
+            "emitted_name": "throw_bad_alloc",
+            "source_file": "src/module_3.c",
+            "start_line": 9,
+            "signature": "void throw_bad_alloc(void)"
+          },
+          {
+            "address": "0x50e58",
+            "emitted_name": "throw_parse_exception",
+            "source_file": "src/main_013.c",
+            "start_line": 915,
+            "signature": "void throw_parse_exception(void)"
+          },
+          {
+            "address": "0x534fe",
+            "emitted_name": "config_parse_throw_exception_line_481",
+            "source_file": "src/main_014.c",
+            "start_line": 406,
+            "signature": "void config_parse_throw_exception_line_481(void)"
+          },
+          {
+            "address": "0x535ed",
+            "emitted_name": "config_parse_throw_exception_line_139",
+            "source_file": "src/main_045.c",
+            "start_line": 2248,
+            "signature": "void config_parse_throw_exception_line_139(void)"
+          },
+          {
+            "address": "0x53668",
+            "emitted_name": "config_parse_throw_exception_line_122",
+            "source_file": "src/main_045.c",
+            "start_line": 2224,
+            "signature": "void config_parse_throw_exception_line_122(void)"
+          },
+          {
+            "address": "0x537fb",
+            "emitted_name": "config_parse_throw_help_requested_exception",
+            "source_file": "src/main_014.c",
+            "start_line": 222,
+            "signature": "void config_parse_throw_help_requested_exception(void)"
+          },
+          {
+            "address": "0x5397c",
+            "emitted_name": "config_parse_throw_exception_line_162",
+            "source_file": "src/main_014.c",
+            "start_line": 99,
+            "signature": "void config_parse_throw_exception_line_162(void)"
+          },
+          {
+            "address": "0x53a7d",
+            "emitted_name": "config_parse_throw_exception_line_460",
+            "source_file": "src/main_014.c",
+            "start_line": 9,
+            "signature": "void config_parse_throw_exception_line_460(void)"
+          }
+        ],
+        "missing": []
+      },
+      "common_diagnostics": [
+        [
+          "incompatible pointer to integer conversion passing 'unsigned char *' to parameter of type 'undefined8' (aka 'unsigned long long') [-Wint-conversion]",
+          1544
+        ],
+        [
+          "incompatible pointer to integer conversion assigning to 'undefined8' (aka 'unsigned long long') from 'const ghidra_storage_type_a819ed5f1b1d *' (aka 'unsigned char *const *') [-Wint-conversion]",
+          1428
+        ],
+        [
+          "member reference base type 'undefined1[16]' (aka 'unsigned char[16]') is not a structure or union",
+          727
+        ],
+        [
+          "incompatible pointer to integer conversion assigning to 'undefined8' (aka 'unsigned long long') from 'undefined8 *' (aka 'unsigned long long *'); dereference with * [-Wint-conversion]",
+          652
+        ],
+        [
+          "used type 'undefined1[16]' (aka 'unsigned char[16]') where arithmetic or pointer type is required",
+          615
+        ],
+        [
+          "incompatible pointer to integer conversion assigning to 'undefined8' (aka 'unsigned long long') from 'const ghidra_storage_type_f935cea8a80f *' (aka 'void *const *') [-Wint-conversion]",
+          611
+        ],
+        [
+          "operand of type 'void' where arithmetic or pointer type is required",
+          405
+        ],
+        [
+          "assigning to 'long' from incompatible type 'void'",
+          375
+        ]
+      ]
+    },
+    "wpa_cli": {
+      "sample": "samples/wpa_cli",
+      "sha256": "07d22b034c8af2f073c626f6669d41dd148e01be9706fce8722b7517de8fd8bb",
+      "bytes": 85336,
+      "output": "output/wpa_cli_reconstructed",
+      "backend": {
+        "backend": "ghidra",
+        "version": "12.1.3",
+        "pyghidra": "3.1.0",
+        "revision": "8b4c91d4d5bd1549622bfbade0df199585b98365",
+        "worker_schema": 1,
+        "elf_image_base_policy": "linked-zero-base-v1",
+        "recovery_sha256": "f8a655e4517444f362ff0e463e52ca80399627f50dba23b12439f74d549f3f44",
+        "evidence_schema": 6,
+        "type_export_schema": 4,
+        "evidence_sha256": "06ab32657991dc4a8e065a19fc041c151b01725fc4c193e25f021cdd89e0c112",
+        "worker_sha256": "bb92d3da3d5bfd26dd442dbb850cdbba7ceb7914fe1db0786dc0a104156994a1",
+        "analysis_options": {
+          "Decompiler Parameter ID": true
+        },
+        "analysis_timeout": 300,
+        "decompile_timeout": 60
+      },
+      "coverage": {
+        "discovered_functions": 404,
+        "emitted_functions": 196,
+        "parseable_functions": 196,
+        "excluded_functions": 208,
+        "unresolved_functions": 0,
+        "discovered_bytes": 32323,
+        "emitted_bytes": 30564,
+        "parseable_bytes": 30564,
+        "complete": true,
+        "input_limitations": [],
+        "byte_coverage_basis": "native_address_ranges"
+      },
+      "validation": {
+        "compiler": "clang",
+        "files_checked": 14,
+        "parse_errors": 0,
+        "type_errors": 110,
+        "is_parseable": true,
+        "strict_success": false,
+        "target": "aarch64-unknown-linux-gnu",
+        "target_aware": true,
+        "cached_files": 18
+      },
+      "naming": {
+        "enabled": true,
+        "eligible_functions": 193,
+        "cached_functions": 193,
+        "planned_batches": 0,
+        "submitted_batches": 0,
+        "submitted_functions": 0,
+        "reviewed_functions": 193,
+        "functions_renamed": 177,
+        "variables_renamed": 1068,
+        "unprocessed_functions": 0,
+        "oversized_functions": 0,
+        "batch_function_limit": 64,
+        "response_token_limit": 8000
+      },
+      "native_recovery": {
+        "roles": [
+          {
+            "role": "main",
+            "origin": "native_startup_argument",
+            "certainty": "inferred",
+            "caller": "0x402d50",
+            "call_site": "0x402d74",
+            "runtime": "__libc_start_main",
+            "address": "0x402820"
+          }
+        ],
+        "indirect_call_casts": 8,
+        "callback_declarations": 3,
+        "typed_global_references": 370,
+        "tail_return_signatures": 5,
+        "stack_pointer_references": 32,
+        "import_function_references": 0
+      },
+      "quality": {
+        "pass": 304,
+        "mismatch": 0,
+        "unknown": 777
+      },
+      "metrics": {
+        "run_id": "ddfc2d9282cc422c94d61f454203c5ee",
+        "attempts": 0,
+        "unfinished_attempts": 0,
+        "limit": 0,
+        "elapsed_seconds": 2.016166297995369,
+        "stages_seconds": {
+          "extraction": 0.0343476629932411,
+          "normalization": 0.18533658199885394,
+          "naming": 0.8261591740010772,
+          "emission": 0.1176371939945966,
+          "validation": 0.13820625199878123,
+          "evidence": 4.83199255540967e-06,
+          "reporting": 0.16280550700321328
+        },
+        "extraction": {
+          "binary_cache_hits": 1,
+          "function_cache_hits": 0,
+          "decompilations": 0,
+          "failures": 0
+        },
+        "stop_reason": null,
+        "provider_reported_usd": 0,
+        "provider_reported_usd_complete": true
+      },
+      "source_verification": {
+        "binary": "wpa_cli",
+        "functions_checked": 196,
+        "ai_function_definitions": 177,
+        "renamed_local_identifiers_found": 1068,
+        "source_hashes_match": true,
+        "main": {
+          "address": "0x402820",
+          "emitted_name": "main",
+          "source_file": "src/main.c",
+          "start_line": 3558,
+          "signature": "ulong main(int argc,char **argv)"
+        },
+        "examples": [
+          {
+            "address": "0x4030e4",
+            "emitted_name": "wpa_ctrl_command_join_args",
+            "source_file": "src/main_002.c",
+            "start_line": 924,
+            "signature": "ulong wpa_ctrl_command_join_args(char *ctrl,char *cmd,char *arg)"
+          },
+          {
+            "address": "0x4036d4",
+            "emitted_name": "wpa_ctrl_command_ifname",
+            "source_file": "src/main.c",
+            "start_line": 381,
+            "signature": "ulong wpa_ctrl_command_ifname(uint *ctrl,char *cmd,int print)"
+          },
+          {
+            "address": "0x40382c",
+            "emitted_name": "wpa_ctrl_command",
+            "source_file": "src/main.c",
+            "start_line": 689,
+            "signature": "ulong wpa_ctrl_command(uint *ctrl,char *cmd)"
+          },
+          {
+            "address": "0x403b98",
+            "emitted_name": "wpa_cli_cmd_wps_er_config",
+            "source_file": "src/main.c",
+            "start_line": 2036,
+            "signature": "undefined8 wpa_cli_cmd_wps_er_config(uint *ctrl,int argc,undefined8 *argv)"
+          },
+          {
+            "address": "0x405770",
+            "emitted_name": "wpa_cli_wps_er_nfc_config_token_usage_error",
+            "source_file": "src/module_4.c",
+            "start_line": 61,
+            "signature": "undefined8 wpa_cli_wps_er_nfc_config_token_usage_error(void)"
+          },
+          {
+            "address": "0x4057b0",
+            "emitted_name": "wpa_cli_wps_er_set_config_usage_error",
+            "source_file": "src/module_4.c",
+            "start_line": 48,
+            "signature": "undefined8 wpa_cli_wps_er_set_config_usage_error(void)"
+          },
+          {
+            "address": "0x40618c",
+            "emitted_name": "wpa_ctrl_command_copy_first_line",
+            "source_file": "src/main.c",
+            "start_line": 3173,
+            "signature": "ulong wpa_ctrl_command_copy_first_line(uint *ctrl,char *cmd,char *dst,int skip_probe_req)"
+          },
+          {
+            "address": "0x407360",
+            "emitted_name": "wpa_ctrl_open2",
+            "source_file": "src/main.c",
+            "start_line": 530,
+            "signature": "int * wpa_ctrl_open2(char *ctrl_path,char *cli_path)"
+          },
+          {
+            "address": "0x407554",
+            "emitted_name": "wpa_ctrl_open",
+            "source_file": "src/main.c",
+            "start_line": 1951,
+            "signature": "int * wpa_ctrl_open(char *ctrl_path)"
+          },
+          {
+            "address": "0x40755c",
+            "emitted_name": "wpa_ctrl_close",
+            "source_file": "src/main.c",
+            "start_line": 339,
+            "signature": "void wpa_ctrl_close(int *ctrl)"
+          }
+        ],
+        "missing": []
+      },
+      "common_diagnostics": [
+        [
+          "passing 'undefined1 **' (aka 'unsigned char **') to parameter of incompatible type '__gnuc_va_list' (aka '__builtin_va_list')",
+          18
+        ],
+        [
+          "incompatible pointer to integer conversion passing 'char *' to parameter of type 'undefined8' (aka 'unsigned long long') [-Wint-conversion]",
+          14
+        ],
+        [
+          "incompatible pointer to integer conversion passing 'undefined1 **' (aka 'unsigned char **') to parameter of type 'undefined8' (aka 'unsigned long long') [-Wint-conversion]",
+          11
+        ],
+        [
+          "incompatible pointer to integer conversion assigning to 'undefined8' (aka 'unsigned long long') from 'char *' [-Wint-conversion]",
+          7
+        ],
+        [
+          "incompatible integer to pointer conversion assigning to 'long *' from 'ghidra_storage_type_bf5d4c323a73' (aka 'unsigned long long') [-Wint-conversion]",
+          5
+        ],
+        [
+          "member reference base type 'unsigned char' is not a structure or union",
+          4
+        ],
+        [
+          "use of undeclared identifier 'LAB_00402f04'",
+          3
+        ],
+        [
+          "indirection requires pointer operand ('ghidra_storage_type_bf5d4c323a73' (aka 'unsigned long long') invalid)",
+          3
+        ]
+      ]
+    }
+  },
+  "starting_type_diagnostics": {
+    "3cxsbc": 32006,
+    "wpa_cli": 274
+  },
+  "intermediate_native_results": {
+    "3cxsbc": {
+      "coverage": {
+        "discovered_functions": 10852,
+        "emitted_functions": 9916,
+        "parseable_functions": 9916,
+        "excluded_functions": 936,
+        "unresolved_functions": 0,
+        "discovered_bytes": 1477781,
+        "emitted_bytes": 1474559,
+        "parseable_bytes": 1474559,
+        "complete": true,
+        "input_limitations": [],
+        "byte_coverage_basis": "native_address_ranges"
+      },
+      "validation": {
+        "compiler": "clang",
+        "files_checked": 109,
+        "parse_errors": 0,
+        "type_errors": 14530,
+        "is_parseable": true,
+        "strict_success": false,
+        "target": "x86_64-unknown-linux-gnu",
+        "target_aware": true,
+        "cached_files": 0
+      },
+      "native_recovery": {
+        "roles": [
+          {
+            "role": "main",
+            "origin": "native_startup_argument",
+            "certainty": "inferred",
+            "caller": "0x5be60",
+            "call_site": "0x5be7b",
+            "runtime": "__libc_start_main",
+            "address": "0x543a0"
+          }
+        ],
+        "indirect_call_casts": 2662,
+        "callback_declarations": 130,
+        "typed_global_references": 7295,
+        "tail_return_signatures": 175,
+        "stack_pointer_references": 0
+      },
+      "quality": {
+        "pass": 11889,
+        "mismatch": 0,
+        "unknown": 30476
+      },
+      "metrics": {
+        "attempts": 0,
+        "unfinished_attempts": 0,
+        "limit": 100,
+        "stop_reason": null,
+        "stages_seconds": {
+          "extraction": 319.544778889991,
+          "normalization": 24.20090543400147,
+          "emission": 4.387689649011008,
+          "validation": 92.64838779599813,
+          "evidence": 6.1920000007376075e-06,
+          "reporting": 3.7879999190045055
+        },
+        "usage": {
+          "input_tokens": 0,
+          "input_tokens_reported": 0,
+          "input_tokens_complete": true,
+          "output_tokens": 0,
+          "output_tokens_reported": 0,
+          "output_tokens_complete": true,
+          "cost_usd": 0,
+          "cost_usd_reported": 0,
+          "cost_usd_complete": true,
+          "cached_input_tokens": 0,
+          "cached_input_tokens_reported": 0,
+          "cached_input_tokens_complete": true,
+          "reasoning_output_tokens": 0,
+          "reasoning_output_tokens_reported": 0,
+          "reasoning_output_tokens_complete": true
+        },
+        "requests": [],
+        "run_id": "87abc8f7fa644f8dafdbbe10afa43d0d",
+        "extraction": {
+          "binary_cache_hits": 0,
+          "function_cache_hits": 0,
+          "decompilations": 9916,
+          "failures": 0
+        },
+        "naming": {
+          "enabled": false
+        },
+        "native_recovery": {
+          "roles": [
+            {
+              "role": "main",
+              "origin": "native_startup_argument",
+              "certainty": "inferred",
+              "caller": "0x5be60",
+              "call_site": "0x5be7b",
+              "runtime": "__libc_start_main",
+              "address": "0x543a0"
+            }
+          ],
+          "indirect_call_casts": 2662,
+          "callback_declarations": 130,
+          "typed_global_references": 7295,
+          "tail_return_signatures": 175,
+          "stack_pointer_references": 0
+        },
+        "elapsed_seconds": 459.987380563005,
+        "peak_rss_kib": 942708,
+        "child_peak_rss_kib": 942708
+      },
+      "diagnostic_classes": [
+        [
+          "incompatible pointer to integer conversion passing 'unsigned char *' to parameter of type 'undefined8' (aka 'unsigned long long') [-Wint-conversion]",
+          1544
+        ],
+        [
+          "incompatible pointer to integer conversion assigning to 'undefined8' (aka 'unsigned long long') from 'const ghidra_storage_type_a819ed5f1b1d *' (aka 'unsigned char *const *') [-Wint-conversion]",
+          1428
+        ],
+        [
+          "member reference base type 'undefined1[16]' (aka 'unsigned char[16]') is not a structure or union",
+          727
+        ],
+        [
+          "incompatible pointer to integer conversion assigning to 'undefined8' (aka 'unsigned long long') from 'undefined8 *' (aka 'unsigned long long *'); dereference with * [-Wint-conversion]",
+          652
+        ],
+        [
+          "used type 'undefined1[16]' (aka 'unsigned char[16]') where arithmetic or pointer type is required",
+          615
+        ],
+        [
+          "incompatible pointer to integer conversion assigning to 'undefined8' (aka 'unsigned long long') from 'const ghidra_storage_type_f935cea8a80f *' (aka 'void *const *') [-Wint-conversion]",
+          611
+        ],
+        [
+          "use of undeclared identifier 'std'",
+          494
+        ],
+        [
+          "operand of type 'void' where arithmetic or pointer type is required",
+          405
+        ],
+        [
+          "assigning to 'long' from incompatible type 'void'",
+          375
+        ],
+        [
+          "incompatible pointer to integer conversion passing 'long *' to parameter of type 'undefined8' (aka 'unsigned long long') [-Wint-conversion]",
+          356
+        ],
+        [
+          "too many arguments to function call, expected single argument 'param_1', have 2 arguments",
+          330
+        ],
+        [
+          "call to undeclared function 'LOCK'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]",
+          322
+        ]
+      ]
+    },
+    "wpa_cli": {
+      "validation": {
+        "compiler": "clang",
+        "files_checked": 14,
+        "parse_errors": 0,
+        "type_errors": 142,
+        "is_parseable": true,
+        "strict_success": false,
+        "target": "aarch64-unknown-linux-gnu",
+        "target_aware": true,
+        "cached_files": 0
+      },
+      "native_recovery": {
+        "roles": [
+          {
+            "role": "main",
+            "origin": "native_startup_argument",
+            "certainty": "inferred",
+            "caller": "0x402d50",
+            "call_site": "0x402d74",
+            "runtime": "__libc_start_main",
+            "address": "0x402820"
+          }
+        ],
+        "indirect_call_casts": 8,
+        "callback_declarations": 3,
+        "typed_global_references": 370,
+        "tail_return_signatures": 5
+      }
+    }
+  },
+  "naming_runs": {
+    "wpa_cli_iterations": [
+      {
+        "run_id": "f41099adbd614a67bfdca6f8ee4dc268",
+        "attempts": 7,
+        "unfinished_attempts": 0,
+        "limit": 100,
+        "elapsed_seconds": 597.4981525140029,
+        "stages_seconds": {
+          "extraction": 18.91258807000122,
+          "normalization": 0.32980267000675667,
+          "naming": 574.8320369029971,
+          "emission": 0.13577683300536592,
+          "validation": 2.7350987149984576,
+          "evidence": 6.198999471962452e-06,
+          "reporting": 0.1341911260096822
+        },
+        "extraction": {
+          "binary_cache_hits": 0,
+          "function_cache_hits": 0,
+          "decompilations": 196,
+          "failures": 0
+        },
+        "stop_reason": null,
+        "provider_reported_usd": 4.1123675,
+        "provider_reported_usd_complete": true
+      },
+      {
+        "run_id": "30bccec9f22444edaf81d1d5b31a7af1",
+        "attempts": 6,
+        "unfinished_attempts": 0,
+        "limit": 100,
+        "elapsed_seconds": 230.80069877300411,
+        "stages_seconds": {
+          "extraction": 15.06410264200531,
+          "normalization": 0.3457459880009992,
+          "naming": 212.08186386899615,
+          "emission": 0.10475952399428934,
+          "validation": 2.1663485460012453,
+          "evidence": 5.231995601207018e-06,
+          "reporting": 0.12632439499429893
+        },
+        "extraction": {
+          "binary_cache_hits": 0,
+          "function_cache_hits": 0,
+          "decompilations": 196,
+          "failures": 0
+        },
+        "stop_reason": null,
+        "provider_reported_usd": 2.98842425,
+        "provider_reported_usd_complete": true
+      },
+      {
+        "run_id": "8e7d218822c8427a895953fbfae4fc04",
+        "attempts": 1,
+        "unfinished_attempts": 0,
+        "limit": 100,
+        "elapsed_seconds": 72.32526275300188,
+        "stages_seconds": {
+          "extraction": 0.0444193000002997,
+          "normalization": 0.17736651599989273,
+          "naming": 68.8205205330014,
+          "emission": 0.11132055400230456,
+          "validation": 2.41025761399942,
+          "evidence": 5.1679962780326605e-06,
+          "reporting": 0.13358589800191112
+        },
+        "extraction": {
+          "binary_cache_hits": 1,
+          "function_cache_hits": 0,
+          "decompilations": 0,
+          "failures": 0
+        },
+        "stop_reason": null,
+        "provider_reported_usd": 0.207308,
+        "provider_reported_usd_complete": true
+      },
+      {
+        "run_id": "2e32b95b4f9d482d8e720e82d4f67041",
+        "attempts": 1,
+        "unfinished_attempts": 0,
+        "limit": 8,
+        "elapsed_seconds": 69.64663328400638,
+        "stages_seconds": {
+          "extraction": 15.655868473011651,
+          "normalization": 0.3261103800032288,
+          "naming": 50.218427955012885,
+          "emission": 0.10527275799540803,
+          "validation": 2.362800819988479,
+          "evidence": 5.160007276572287e-06,
+          "reporting": 0.12644658199860714
+        },
+        "extraction": {
+          "binary_cache_hits": 0,
+          "function_cache_hits": 0,
+          "decompilations": 196,
+          "failures": 0
+        },
+        "stop_reason": null,
+        "provider_reported_usd": 0.59890025,
+        "provider_reported_usd_complete": true
+      }
+    ],
+    "3cxsbc_interrupted_iteration": {
+      "run_id": "33299618519d4784911f0cbabb14f75f",
+      "attempts": 15,
+      "unfinished_attempts": 0,
+      "limit": 100,
+      "elapsed_seconds": 404.6566348759952,
+      "stages_seconds": {
+        "extraction": 1.7389638839958934,
+        "normalization": 13.317088597992552,
+        "naming": 384.7217785480025
+      },
+      "extraction": {
+        "binary_cache_hits": 1,
+        "function_cache_hits": 0,
+        "decompilations": 0,
+        "failures": 0
+      },
+      "stop_reason": null,
+      "provider_reported_usd": 9.523451,
+      "provider_reported_usd_complete": true
+    },
+    "3cxsbc_100_attempt_run": {
+      "run_id": "0630c2ec5bc54d91b4783ac346237c6d",
+      "attempts": 100,
+      "unfinished_attempts": 0,
+      "limit": 100,
+      "elapsed_seconds": 2143.024478129999,
+      "stages_seconds": {
+        "extraction": 81.16330923800706,
+        "normalization": 23.309277027990902,
+        "naming": 1915.0938449679961,
+        "emission": 3.3911672109970823,
+        "validation": 98.68067398000858,
+        "evidence": 8.870003512129188e-06,
+        "repair": 0.3144333919917699,
+        "reporting": 4.35621338999772
+      },
+      "extraction": {
+        "binary_cache_hits": 0,
+        "function_cache_hits": 9137,
+        "decompilations": 779,
+        "failures": 0
+      },
+      "stop_reason": null,
+      "provider_reported_usd": 47.060626500000005,
+      "provider_reported_usd_complete": true
+    },
+    "3cxsbc_corrected_input_refresh": {
+      "run_id": "d6a18305c042488182ec30ff0aab1411",
+      "attempts": 1,
+      "unfinished_attempts": 0,
+      "limit": 1,
+      "elapsed_seconds": 190.40034701699915,
+      "stages_seconds": {
+        "extraction": 1.8022540160018252,
+        "normalization": 12.258885474002454,
+        "naming": 66.91548535700713,
+        "emission": 3.314152152990573,
+        "validation": 97.26659439499781,
+        "evidence": 5.966998287476599e-06,
+        "reporting": 3.819468093002797
+      },
+      "extraction": {
+        "binary_cache_hits": 1,
+        "function_cache_hits": 0,
+        "decompilations": 0,
+        "failures": 0
+      },
+      "stop_reason": null,
+      "provider_reported_usd": 0.24442675,
+      "provider_reported_usd_complete": true
+    }
+  },
+  "zero_call_timings": {
+    "3cxsbc_corrected_export_with_compilation": {
+      "run_id": "7794e886b35540f89b686df9762d7307",
+      "attempts": 0,
+      "unfinished_attempts": 0,
+      "limit": 0,
+      "elapsed_seconds": 203.14891935799096,
+      "stages_seconds": {
+        "extraction": 1.9010285460099112,
+        "normalization": 25.721666803001426,
+        "naming": 26.975253589000204,
+        "emission": 4.039878849012894,
+        "validation": 101.13017962100275,
+        "evidence": 8.11599602457136e-06,
+        "reporting": 4.704607858002419
+      },
+      "extraction": {
+        "binary_cache_hits": 1,
+        "function_cache_hits": 0,
+        "decompilations": 0,
+        "failures": 0
+      },
+      "stop_reason": null,
+      "provider_reported_usd": 0,
+      "provider_reported_usd_complete": true
+    },
+    "3cxsbc_unchanged_resume": {
+      "run_id": "dfbea78b413a4c09b41697471ef05b58",
+      "attempts": 0,
+      "unfinished_attempts": 0,
+      "limit": 0,
+      "elapsed_seconds": 53.62148022100155,
+      "stages_seconds": {
+        "extraction": 2.0314209669886623,
+        "normalization": 12.327931651001563,
+        "naming": 23.605069668992655,
+        "emission": 3.380085536002298,
+        "validation": 2.240415174004738,
+        "evidence": 7.0390087785199285e-06,
+        "reporting": 4.543972765997751
+      },
+      "extraction": {
+        "binary_cache_hits": 1,
+        "function_cache_hits": 0,
+        "decompilations": 0,
+        "failures": 0
+      },
+      "stop_reason": null,
+      "provider_reported_usd": 0,
+      "provider_reported_usd_complete": true
+    },
+    "3cxsbc_unchanged_resume_cached_files": 113,
+    "wpa_cli_unchanged_resume": {
+      "run_id": "ddfc2d9282cc422c94d61f454203c5ee",
+      "attempts": 0,
+      "unfinished_attempts": 0,
+      "limit": 0,
+      "elapsed_seconds": 2.016166297995369,
+      "stages_seconds": {
+        "extraction": 0.0343476629932411,
+        "normalization": 0.18533658199885394,
+        "naming": 0.8261591740010772,
+        "emission": 0.1176371939945966,
+        "validation": 0.13820625199878123,
+        "evidence": 4.83199255540967e-06,
+        "reporting": 0.16280550700321328
+      },
+      "extraction": {
+        "binary_cache_hits": 1,
+        "function_cache_hits": 0,
+        "decompilations": 0,
+        "failures": 0
+      },
+      "stop_reason": null,
+      "provider_reported_usd": 0,
+      "provider_reported_usd_complete": true
+    }
+  },
+  "verification_model_usage": {
+    "attempts": 131,
+    "provider_reported_usd": 64.73550425,
+    "not_a_verified_subscription_charge": true,
+    "earlier_historical_baseline_requests_excluded": true,
+    "cli_input_token_count_not_used_as_total_prompt_tokens": true
+  },
+  "tests": {
+    "total": 172,
+    "native_ghidra_included": 6,
+    "seconds": 152.662,
+    "result": "OK"
+  }
+}

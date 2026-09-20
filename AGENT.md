@@ -16,7 +16,7 @@ commands are:
   security vulnerabilities, and store everything in a SQLite database.
 - **`reconstruct`** — decompile the binary and emit a C source project with recovered
   names/types, headers, and build descriptions for a source-level SAST scanner.
-  Naming is opt-in and model repairs are diagnostic-driven; binary equivalence
+  Batched naming is enabled by default and model repairs are diagnostic-driven; binary equivalence
   or a clean native build is not guaranteed.
 - **`scan`** — `reconstruct`, then package the result as a git repository and
   submit it to ZeroPath SAST, writing findings back as SARIF.
@@ -45,6 +45,7 @@ packaging, dependencies, console commands, and Ruff's sample exclusions.
 | `scripts/setup_environment.py` | Environment installer and native toolchain verification, distinct from Python packaging. |
 | `docs/guides/`, `docs/design/`, `docs/benchmarks/` | Usage, architecture decisions, and historical measurements with their original JSON snapshots. |
 | `clawmark.py` | Small compatibility launcher for old commands; redirects imports to the actual package so it cannot shadow it. |
+| `output/` | Ignored default destination for `<binary>_reconstructed/` projects; `-o` overrides the destination. |
 | `.env.example`, `requirements.txt` | Configuration reference and compatibility installer (`-e .[dev]`). |
 | `test_files/`, `samples/` | Ignored, local third-party samples. Never lint, refactor, execute, or move them. |
 
@@ -59,7 +60,7 @@ directory. Historical JSON reports retain their measured paths and hashes.
 
 `Reconstructor.run()` delegates to `ReconstructionPipeline.run()`. Its numbered
 stages are: extract/cache immutable facts -> normalize identities/declarations ->
-optional naming -> emit deterministic C and reuse accepted repairs -> validate
+batched naming (unless disabled) -> emit C and reuse accepted repairs -> validate
 headers then sources and evidence -> optional bounded native evidence -> bounded
 diagnostic repairs -> publish provenance, coverage, quality, plan, status, and
 usage. Keep these stage comments accurate when changing the flow.
@@ -88,6 +89,35 @@ distinct overloads even within one caller. Opaque type storage uses recorded
 extents, never invented fields. Undefined byte references use incomplete arrays
 when the containing object's extent is unknown; never invent a bound or contents.
 
+Native callback casts use the uniquely identified call's argument/return types.
+Callback declarations require agreement across every native call through the
+same variable; incomplete or conflicting evidence cannot establish a signature.
+Typed global views share exported byte storage by address and extent; unresolved
+storage remains external. Recover ELF `main` only when native startup evidence
+and the first `__libc_start_main` argument agree, preserving ABI types and body
+arithmetic. Native inferences are separate from AI edits in the manifest. Other
+type/signature diagnostics stay visible; do not suppress them with empty
+prototypes or guessed call arguments.
+
+Synthetic external-block bytes can actually identify imported functions. Join
+source-token storage addresses to confirmed import thunks before emitting byte
+lvalues; keep C++ destructor and ordinary C callback references as functions.
+Consume complete qualified names, preserve the immutable source, and leave
+ambiguous import identities unresolved.
+
+An unnamed stack register can use the existing symbolic frame base only when
+the native token identifies the input stack pointer at the target's pointer
+width. Register spelling alone is insufficient; modified or other registers
+remain unresolved. Preserve the source digest and token offsets for this binding.
+
+Ghidra's Decompiler Parameter ID analyzer is enabled by default, with explicit
+`GHIDRA_ANALYSIS_OPTIONS` overrides taking priority. Read ELF startup from the
+native ELF header and actual load bias; ARM64 need not use `processEntry`.
+Untyped tail wrappers can inherit a return type only when every exit jumps to
+compatible known functions. Preserve explicit void, imported, and user signatures,
+and ambiguous exits. Native signature recovery belongs in the analyzed project
+identity, and its evidence stays in function provenance.
+
 The default request budget is 100 provider attempts per invocation, including
 retries, with one model worker. Backend access is serialized. Repairs use full
 source and uniquely anchored edits, preserve operands/operations, and must improve
@@ -96,6 +126,18 @@ allowed per function/dependency revision across resumes. Transport/configuration
 failures consume provider attempts, but do not permanently exhaust candidate rounds.
 Permanent provider failures stop scheduling; three exhausted transient jobs open
 the invocation's circuit. Prompt limits are bytes, not estimates of model tokens.
+
+Naming bundles complete functions and their eligible local variables into one
+structured request, shared by API and CLI providers. Preserve meaningful native
+function names. Cache validated decisions per function/model/prompt/context;
+changing batch membership must not discard completed decisions. Missing or failed
+responses must remain retryable. An interrupt stops new attempts/retries and
+retains responses from already dispatched batches before exiting. A failed
+resume must preserve the previous completed export until publication starts.
+Pack the full request envelope, including schema,
+under the byte limit; response sizing is an estimate, not a token guarantee.
+Keep naming coverage separate from binary coverage in reports. `--no-rename`
+disables naming; a zero attempt budget must not create a provider.
 
 `scan` and `upload` require current validation and complete recorded coverage;
 successful AI rewriting is not a prerequisite. Incomplete reconstruction retains
@@ -132,7 +174,8 @@ Configuration is environment-based, loaded via `python-dotenv` at CLI startup.
 `MIN_FUNCTION_SIZE`, and `ENABLE_DEEP_ANALYSIS` tune analysis behavior.
 `PARALLEL_ANALYSIS` is a legacy unused setting. Reconstruction uses
 `RECONSTRUCTION_CACHE_DIR`, `RECONSTRUCTION_DEEP_ANALYSIS`, `ANALYSIS_TIMEOUT`,
-`MAX_LLM_CALLS`, `LLM_WORKERS`, and the three prompt/context byte limits. Optional
+`MAX_LLM_CALLS`, `LLM_WORKERS`, `NAMING_BATCH_FUNCTIONS`,
+`NAMING_MAX_OUTPUT_TOKENS`, and the three prompt/context byte limits. Optional
 Ghidra settings and the paired toolchain are documented in `docs/guides/GHIDRA.md`.
 `HUGGINGFACE_TOKEN` and the `--hf-token` flag are legacy aliases for
 `AI_API_KEY`. When you add a setting, document it in `.env.example` in the same
@@ -352,25 +395,30 @@ contract with the model, including the exact JSON keys the parsing code expects.
 If you change a prompt's requested output shape, change the parser in the same
 commit, and say so in your response.
 
-**The CLI providers must never be allowed to act as agents.** `claude` and `codex`
-are agentic coding tools: by default they read and edit the working directory.
-ClawMark drives them purely as text generators, so `ClaudeCodeProvider` passes
-`--allowedTools ""` and `CodexProvider` passes `--sandbox read-only`. Those flags
+**CLI naming runs process whole batches and return structured decisions.** `claude`
+and `codex` are agentic coding tools; ClawMark supplies the complete naming packet
+to one invocation, including multiple functions and their variables. ClawMark
+validates and applies the resulting mappings. `ClaudeCodeProvider` passes
+`--tools "" --disallowedTools "mcp__*"` and `CodexProvider` passes `--sandbox read-only`. Those flags
 are load-bearing, not hygiene — without them, analyzing a binary could rewrite the
 ClawMark checkout the command was launched from. Both providers also use the CLIs'
 native structured output (`--json-schema` / `--output-schema`) rather than asking
 for JSON in the prompt, so schema conformance is enforced by the tool. If you add
 a third CLI provider, disable its tools in the same commit as you add it.
 
-A signed-out Claude CLI **hangs** rather than exiting with an error — no output at
-all, not even with `--debug`. That is why `LocalCliProvider._run` always passes a
-timeout, and why its timeout message points at authentication rather than just
-saying "timed out". `AI_CLI_PATH` exists for the separate case of several installs
+A signed-out Claude CLI can return an OAuth error in JSON with either exit status,
+or hang without output. `LocalCliProvider._run` always passes a timeout and inspects
+structured error fields even when stderr contains an unrelated warning. Expired
+authentication is permanent for that invocation: stop after one attempt and retain
+only the adapter's safe login hint in metrics, naming notes, and reports. Never
+copy raw provider exception payloads into those artifacts. `AI_CLI_PATH` exists
+for the separate case of several installs
 on one machine (e.g. a Linux `claude` and a Windows `claude.exe` under WSL) where
 `PATH` resolves to the wrong one.
 
-**Cost and latency are real constraints.** Emit and validate before model work.
-Keep naming opt-in, full function inputs, prompt byte limits, cached decisions,
+**Cost and latency are real constraints.** Emit and validate before model repairs.
+Keep naming enabled by default with an explicit opt-out, full function inputs,
+batched function/variable requests, prompt byte limits, cached decisions,
 shared retry-inclusive request budgets, and the provider circuit breaker. Never
 filter export coverage using an AI eligibility limit. Unknown provider usage is
 unknown, including interrupted requests; a request cap is not a dollar cap and

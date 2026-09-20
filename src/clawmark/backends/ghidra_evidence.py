@@ -5,7 +5,7 @@ import re
 from typing import Dict, Iterable, List
 
 
-EVIDENCE_SCHEMA = 3
+EVIDENCE_SCHEMA = 6
 MAX_OPERATIONS = 20000
 MAX_REFERENCES = 10000
 
@@ -192,14 +192,33 @@ def source_token_spans(tokens: Iterable, code: str) -> Iterable:
         raise ValueError("Decompiler tokens do not cover the printed source")
 
 
-def source_type_tokens(located: Iterable) -> List[Dict]:
+def source_type_tokens(located: Iterable, callbacks: Dict) -> List[Dict]:
     """Export omitted callback/string types using native identities and spans."""
-    from ghidra.app.decompiler import ClangTypeToken
+    from ghidra.app.decompiler import ClangTypeToken, ClangVariableDecl
     from ghidra.program.model.data import AbstractStringDataType, FunctionDefinition
 
     records = {}
     for token, spelling, position, end in located:
         if not isinstance(token, ClangTypeToken):
+            continue
+        parent = token.Parent()
+        callback = None
+        if isinstance(parent, ClangVariableDecl) and spelling in (
+            "code",
+            "undefined",
+            "undefined1",
+            "void",
+        ):
+            callback = callbacks.get(parent.getHighVariable())
+            if callback is not None:
+                callback = {**callback, "kind": "indirect_call_declaration"}
+        elif spelling == "code":
+            callback = indirect_call_type(token)
+        if callback is not None:
+            key = (spelling, callback["alias"], callback["kind"])
+            if key not in records:
+                records[key] = {"source": spelling, **callback, "spans": []}
+            records[key]["spans"].append([position, end])
             continue
         datatype = token.getDataType()
         if not isinstance(datatype, (AbstractStringDataType, FunctionDefinition)):
@@ -227,6 +246,232 @@ def source_type_tokens(located: Iterable) -> List[Dict]:
                 "spans": [],
             }
         records[key]["spans"].append([position, end])
+    return list(records.values())
+
+
+def indirect_call_type(token) -> Dict | None:
+    """Recover one code cast from the native call's argument/return types.
+
+    Only follow transparent result wrappers in the enclosing statement. Do
+    not guess a shared prototype for every use of Ghidra's generic `code`.
+    """
+    from ghidra.app.decompiler import ClangStatement, ClangTypeToken
+    from ghidra.program.model.pcode import PcodeOp
+    from java.util import ArrayList
+
+    parent = token.Parent()
+    while parent is not None and not isinstance(parent, ClangStatement):
+        parent = parent.Parent()
+    if parent is None:
+        return None
+    tokens = ArrayList()
+    parent.flatten(tokens)
+    if (
+        sum(
+            isinstance(item, ClangTypeToken) and str(item.getText()) == "code"
+            for item in tokens
+        )
+        != 1
+    ):
+        return None
+    operation = parent.getPcodeOp()
+    for _ in range(8):
+        if operation is None:
+            return None
+        opcode = operation.getOpcode()
+        if opcode == PcodeOp.CALLIND:
+            break
+        if opcode in (PcodeOp.COPY, PcodeOp.CAST):
+            node = operation.getInput(0)
+        elif opcode == PcodeOp.RETURN and operation.getNumInputs() == 2:
+            node = operation.getInput(1)
+        elif opcode == PcodeOp.STORE:
+            node = operation.getInput(2)
+        else:
+            return None
+        operation = node.getDef()
+    else:
+        return None
+    return callback_type(operation)
+
+
+def callback_type(operation) -> Dict | None:
+    """Describe exactly the native operands of one indirect call."""
+    from ghidra.program.model.data import Array, FunctionDefinition
+
+    arguments = []
+    for index in range(1, operation.getNumInputs()):
+        node = operation.getInput(index)
+        high = node.getHigh()
+        if high is None or isinstance(high.getDataType(), (Array, FunctionDefinition)):
+            return None
+        arguments.append(c_declaration(high.getDataType()))
+    output = operation.getOutput()
+    if output is not None:
+        high = output.getHigh()
+        if high is None or isinstance(high.getDataType(), (Array, FunctionDefinition)):
+            return None
+        return_type = high.getDataType()
+    else:
+        return_type = None
+
+    def declaration(name: str) -> str:
+        signature = f"{name}({', '.join(arguments) or 'void'})"
+        return (
+            c_declaration(return_type, signature)
+            if return_type is not None
+            else f"void {signature}"
+        )
+
+    digest = hashlib.sha256(declaration("native_callback").encode()).hexdigest()[:12]
+    alias = "ghidra_callback_" + digest
+    return {
+        "alias": alias,
+        "declaration": f"typedef {declaration(alias)};",
+        "kind": "indirect_call",
+        "site": address_text(operation.getSeqnum().getTarget()),
+        "origin": "ghidra_call_types",
+        "certainty": "inferred",
+    }
+
+
+def callback_variable_types(high) -> Dict:
+    """Infer an untyped callback only when every call through it agrees.
+
+    HighVariable identities distinguish scopes and storage, even when two
+    symbols have the same printed name. A partial operation walk cannot
+    establish agreement, so oversized functions retain their original types.
+    """
+    from ghidra.program.model.data import Pointer, Undefined, VoidDataType
+    from ghidra.program.model.pcode import PcodeOp
+
+    callbacks = {}
+    for index, operation in enumerate(high.getPcodeOps()):
+        if index >= MAX_OPERATIONS:
+            return {}
+        if operation.getOpcode() != PcodeOp.CALLIND:
+            continue
+        node = operation.getInput(0)
+        # A cast to Ghidra's generic `code *` can introduce a temporary high
+        # variable. Bind a declaration to the original variable, crossing
+        # only width-preserving copies/casts, never loads or arithmetic.
+        for _ in range(8):
+            variable = node.getHigh()
+            if variable is not None and variable.getSymbol() is not None:
+                break
+            definition = node.getDef()
+            if definition is None or definition.getOpcode() not in (
+                PcodeOp.COPY,
+                PcodeOp.CAST,
+            ):
+                break
+            original = definition.getInput(0)
+            if original.getSize() != node.getSize():
+                break
+            node = original
+        variable = node.getHigh()
+        if variable is None:
+            continue
+        datatype = variable.getDataType()
+        if not isinstance(datatype, Pointer):
+            continue
+        pointee = datatype.getDataType()
+        if pointee is not None and not (
+            (Undefined.isUndefined(pointee) and pointee.getLength() == 1)
+            or isinstance(pointee, VoidDataType)
+        ):
+            continue
+        callback = callback_type(operation)
+        if variable in callbacks:
+            previous = callbacks[variable]
+            if (
+                previous is None
+                or callback is None
+                or previous["alias"] != callback["alias"]
+            ):
+                callbacks[variable] = None
+        else:
+            callbacks[variable] = callback
+    return callbacks
+
+
+def source_global_tokens(
+    program, high, located: Iterable, code: str, callbacks: Dict
+) -> List[Dict]:
+    """Bind typed global lvalues by address, including qualified C++ names."""
+    from ghidra.app.decompiler import ClangVariableToken
+    from ghidra.program.model.data import Undefined
+    from clawmark.reconstruction.symbols import native_name_before
+    from clawmark.reconstruction.writer import LIBC_GLOBALS
+
+    records = {}
+    for token, spelling, position, end in located:
+        if not isinstance(token, ClangVariableToken):
+            continue
+        symbol = token.getHighSymbol(high)
+        if symbol is None or not symbol.isGlobal():
+            continue
+        datatype = symbol.getDataType()
+        # The existing byte-view exporter handles unknown single-byte extents.
+        if datatype.getLength() < 1 or (
+            Undefined.isUndefined(datatype) and datatype.getLength() == 1
+        ):
+            continue
+        storage = list(symbol.getStorage().getVarnodes())
+        if len(storage) != 1:
+            continue
+        address = storage[0].getAddress()
+        if (
+            not address.isMemoryAddress()
+            or address.getAddressSpace()
+            != program.getAddressFactory().getDefaultAddressSpace()
+        ):
+            continue
+        block = program.getMemory().getBlock(address)
+        if block is None or block.isExecute():
+            continue
+        span = native_name_before(code[:end])
+        if (
+            span is None
+            or span[0] > position
+            or re.search(r"(?:\.|->)\s*$", code[: span[0]])
+        ):
+            continue
+        source = code[span[0] : end]
+        if source in LIBC_GLOBALS:
+            continue
+        native_path = str(datatype.getPathName())
+        shape = c_declaration(datatype, "native_storage")
+        callback = callbacks.get(token.getHighVariable())
+        if callback is not None:
+            shape = callback["declaration"].replace(
+                callback["alias"] + "(", "(*native_storage)(", 1
+            )
+        digest = hashlib.sha256(f"{native_path}\n{shape}".encode()).hexdigest()[:12]
+        type_alias = "ghidra_storage_type_" + digest
+        alias = f"ghidra_global_at_{address_offset(address):x}_{digest}"
+        key = source, alias
+        if key not in records:
+            records[key] = {
+                "source": source,
+                "alias": alias,
+                "type_alias": type_alias,
+                "declaration": (
+                    callback["declaration"].replace(
+                        callback["alias"] + "(", f"(*{type_alias})(", 1
+                    )
+                    if callback is not None
+                    else f"typedef {c_declaration(datatype, type_alias)};"
+                ),
+                "address": address_text(address),
+                "size": int(datatype.getLength()),
+                "readonly": not block.isWrite(),
+                "origin": "ghidra_typed_global_token",
+                "certainty": "inferred",
+                **({"call_site": callback["site"]} if callback else {}),
+                "spans": [],
+            }
+        records[key]["spans"].append([span[0], end])
     return list(records.values())
 
 
@@ -278,6 +523,47 @@ def source_object_tokens(program, high, located: Iterable) -> List[Dict]:
                 "spans": [],
             }
         records[key]["spans"].append([position, end])
+    return list(records.values())
+
+
+def source_register_tokens(program, located: Iterable) -> List[Dict]:
+    """Bind an unnamed input stack register to the existing symbolic frame.
+
+    Require native register identity and pointer width. Other registers and
+    values modified inside the function remain unresolved; their spelling
+    alone cannot establish a value or a stack-frame relationship.
+    """
+    from ghidra.app.decompiler import ClangVariableToken
+
+    stack = program.getCompilerSpec().getStackPointer()
+    if stack is None:
+        return []
+    width = program.getDataTypeManager().getDataOrganization().getPointerSize()
+    records = {}
+    for token, spelling, position, end in located:
+        if not isinstance(token, ClangVariableToken) or not re.fullmatch(
+            r"register0x[0-9a-fA-F]+", spelling
+        ):
+            continue
+        node = token.getVarnode()
+        if (
+            node is None
+            or not node.isInput()
+            or node.getAddress() != stack.getAddress()
+            or node.getSize() != width
+        ):
+            continue
+        if spelling not in records:
+            records[spelling] = {
+                "source": spelling,
+                "alias": "__frame_base",
+                "register": str(stack.getName()),
+                "size": int(width),
+                "origin": "ghidra_input_stack_pointer",
+                "certainty": "confirmed",
+                "spans": [],
+            }
+        records[spelling]["spans"].append([position, end])
     return list(records.values())
 
 
@@ -539,14 +825,20 @@ def function_evidence(
             if source:
                 try:
                     located = list(source_token_spans(tokens, source))
-                    packet["source_types"] = source_type_tokens(located)
-                    packet["source_objects"] = source_object_tokens(
-                        program, high, located
-                    )
-                    packet["source_calls"] = source_call_tokens(located, source, sites)
-                    packet["source_sha256"] = hashlib.sha256(
-                        source.encode()
-                    ).hexdigest()
+                    callbacks = callback_variable_types(high)
+                    # Publish token bindings atomically with their digest. A
+                    # later unsupported token must not leave partial bindings.
+                    bindings = {
+                        "source_types": source_type_tokens(located, callbacks),
+                        "source_objects": source_object_tokens(program, high, located),
+                        "source_globals": source_global_tokens(
+                            program, high, located, source, callbacks
+                        ),
+                        "source_registers": source_register_tokens(program, located),
+                        "source_calls": source_call_tokens(located, source, sites),
+                        "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+                    }
+                    packet.update(bindings)
                 except (ValueError, AttributeError) as error:
                     packet["gaps"].append(
                         {"kind": "source_export", "reason": str(error)}

@@ -34,4 +34,4 @@ where = ["src"]
 namespaces = false
 
 [tool.ruff]
-extend-exclude = ["test_files", "samples"]
+extend-exclude = ["test_files", "samples", "output"]

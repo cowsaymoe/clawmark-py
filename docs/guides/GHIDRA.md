@@ -49,12 +49,37 @@ The worker opens or imports one program, analyzes it once, saves it, and reuses
 one `DecompInterface`. Every import is static; samples are never executed or
 emulated by ClawMark.
 
+The Decompiler Parameter ID analyzer is enabled by default. It records callee
+parameters before individual callers are exported, reducing missing arguments
+and conflicting signatures. Native tail-return recovery then retains return
+values that the decompiler otherwise drops from untyped wrappers: a jump to
+`calloc` can become a function returning its pointer instead of a void body.
+Every exit must reach a compatible known function. Ordinary returns, unresolved
+exits, explicit void signatures, and imported/user signatures are preserved.
+These inferences appear in each affected function's `provenance.native_return`.
+
+Unnamed input stack-pointer tokens can refer to the existing symbolic
+`__frame_base` when native register identity and pointer width agree. This removes
+undeclared register placeholders without inventing register values. Other
+registers remain unresolved; this does not reconstruct a variadic argument list.
+
+Ghidra can print imported function references as one-byte symbols in its
+synthetic external block. The reconstruction pass joins their native storage
+addresses to confirmed import thunks, retaining C++ destructors and C callbacks
+as function references. Qualified names are replaced as complete identities.
+This correction uses cached native facts and does not require reanalysis.
+
 Native projects live under `<cache-dir>/ghidra/<identity>/`. The identity includes
-the binary digest, toolchain versions, import policy, and analysis settings.
+the binary digest, toolchain versions, import policy, analysis settings, and
+native signature-recovery implementation.
 An OS lock enforces one writer, including across different export directories. Completed native
 analysis survives a killed worker. Extractor changes can refresh C/facts without
 repeating native analysis. Export checkpoints live separately in the cache's
 SQLite store.
+
+Changes to native signature recovery or analyzer defaults require one fresh
+analysis, including with `--resume`. Completed naming decisions remain reusable
+when their full code/context inputs are unchanged.
 
 ELF shared objects and position-independent executables linked at address zero
 are imported at zero. Ghidra's ELF parser determines the preferred base before
@@ -88,6 +113,9 @@ without inventing fields. Callback types and dynamic string types omitted by
 Ghidra's type writer are exported from typed decompiler tokens, using native
 paths and checked source offsets to distinguish identical short names. Those
 bindings are retained in `EVIDENCE.json`; cached original C remains unchanged.
+Generic callback parameters and globals can use a recovered function-pointer
+type when all native calls through that variable agree. Conflicting signatures
+or an incomplete operation inventory leave its original type unresolved.
 Undefined byte references omitted by the native data iterator get incomplete
 array declarations and byte lvalues. Their containing array extent and initializer
 remain unknown instead of being guessed.
@@ -109,6 +137,11 @@ thunks, or split/merge functions differently. Ghidra byte coverage uses native
 address ranges; radare2 uses function extents. Compare addresses and code, not
 only counts or byte totals.
 
+ELF entry addresses come from Ghidra's ELF parser with the actual load bias.
+This works on ARM64 as well as x86, without relying on a `processEntry` convention
+or choosing an arbitrary exported function. The first native `__libc_start_main`
+argument can then identify the application `main` while preserving its body.
+
 ## Limits and configuration
 
 - `GHIDRA_ANALYSIS_TIMEOUT=300`: native analysis deadline, in seconds. The parent
@@ -116,7 +149,9 @@ only counts or byte totals.
 - `GHIDRA_DECOMPILE_TIMEOUT=60`: native deadline per function; the parent enforces
   a further 10-second transport allowance.
 - `GHIDRA_ANALYSIS_OPTIONS={}`: a JSON object of existing Ghidra analyzer options.
-  Unknown names fail visibly and settings participate in cache identity.
+  These override ClawMark's defaults. Use `{"Decompiler Parameter ID":false}`
+  to disable parameter recovery. Unknown names fail visibly and the effective
+  settings participate in cache identity.
 - `RECONSTRUCTION_DEEP_ANALYSIS` affects radare2 only. Changing it does not alter
   Ghidra's analysis or invalidate its native project and extracted facts.
 - The transport rejects responses larger than 128 MiB rather than truncating C.
@@ -192,7 +227,11 @@ project reuse, writer exclusion, crash recovery, and retained calls with ordinar
 cache paths, the default `.clawmark-cache` name, hidden parent directories, and
 Ghidra-restricted characters, a hidden `TMPDIR`, and C export of a C++ template
 method, two imported overloads in one caller, and an undefined byte table. A PIE
-with C++ exceptions checks function addresses against the linker's symbol table.
+with C++ exceptions checks function addresses against the linker's symbol table
+and resolves an imported exception destructor by its native address.
+An ARM64 fixture checks the ELF entry, recovered `main`, retained allocation
+return values, and native input stack-pointer bindings. Callback fixtures cover
+parameter, global, and inline cast types.
 The tests fail if
 the selected toolchain is unavailable. The corpus benchmark uses no model calls
 and never uploads source. See [BENCHMARK_RESULTS.md](../benchmarks/BENCHMARK_RESULTS.md).

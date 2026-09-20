@@ -1,0 +1,267 @@
+{
+  "measured_date": "2026-09-20",
+  "binary_sha256": "11da5f8754e0f564a0dbeda50c9a030bc7d09f383e4f8f6f8aba86c0adff5e83",
+  "toolchain": {
+    "ghidra": "12.1.3",
+    "pyghidra": "3.1.0",
+    "compiler": "Clang 21.1.8",
+    "filesystem": "WSL /mnt/f cache and output; final C draft in /tmp"
+  },
+  "before": {
+    "validation": {
+      "compiler": "clang",
+      "files_checked": 105,
+      "parse_errors": 0,
+      "type_errors": 36506,
+      "is_parseable": true,
+      "strict_success": false,
+      "target": "x86_64-unknown-linux-gnu",
+      "target_aware": true,
+      "cached_files": 0
+    },
+    "coverage": {
+      "discovered_functions": 10852,
+      "emitted_functions": 9916,
+      "parseable_functions": 9916,
+      "excluded_functions": 936,
+      "unresolved_functions": 0,
+      "discovered_bytes": 1477781,
+      "emitted_bytes": 1474559,
+      "parseable_bytes": 1474559,
+      "complete": true,
+      "input_limitations": [],
+      "byte_coverage_basis": "native_address_ranges"
+    },
+    "naming": {
+      "enabled": true,
+      "eligible_functions": 9751,
+      "cached_functions": 0,
+      "planned_batches": 351,
+      "submitted_batches": 1,
+      "submitted_functions": 41,
+      "reviewed_functions": 41,
+      "functions_renamed": 37,
+      "variables_renamed": 124,
+      "unprocessed_functions": 9710,
+      "oversized_functions": 1,
+      "batch_function_limit": 64,
+      "response_token_limit": 8000
+    }
+  },
+  "native_only": {
+    "validation": {
+      "compiler": "clang",
+      "files_checked": 109,
+      "parse_errors": 0,
+      "type_errors": 32008,
+      "is_parseable": true,
+      "strict_success": false,
+      "target": "x86_64-unknown-linux-gnu",
+      "target_aware": true,
+      "cached_files": 0
+    },
+    "coverage": {
+      "discovered_functions": 10852,
+      "emitted_functions": 9916,
+      "parseable_functions": 9916,
+      "excluded_functions": 936,
+      "unresolved_functions": 0,
+      "discovered_bytes": 1477781,
+      "emitted_bytes": 1474559,
+      "parseable_bytes": 1474559,
+      "complete": true,
+      "input_limitations": [],
+      "byte_coverage_basis": "native_address_ranges"
+    },
+    "native_recovery": {
+      "roles": [
+        {
+          "role": "main",
+          "origin": "native_startup_argument",
+          "certainty": "inferred",
+          "caller": "0x5be60",
+          "call_site": "0x5be7b",
+          "runtime": "__libc_start_main",
+          "address": "0x543a0"
+        }
+      ],
+      "indirect_call_casts": 2655,
+      "typed_global_references": 7332
+    },
+    "naming": {
+      "enabled": true,
+      "eligible_functions": 9751,
+      "cached_functions": 30,
+      "planned_batches": 353,
+      "submitted_batches": 0,
+      "submitted_functions": 0,
+      "reviewed_functions": 30,
+      "functions_renamed": 27,
+      "variables_renamed": 85,
+      "unprocessed_functions": 9721,
+      "oversized_functions": 1,
+      "batch_function_limit": 64,
+      "response_token_limit": 8000
+    }
+  },
+  "final": {
+    "validation": {
+      "compiler": "clang",
+      "files_checked": 109,
+      "parse_errors": 0,
+      "type_errors": 32006,
+      "is_parseable": true,
+      "strict_success": false,
+      "target": "x86_64-unknown-linux-gnu",
+      "target_aware": true,
+      "cached_files": 0
+    },
+    "coverage": {
+      "discovered_functions": 10852,
+      "emitted_functions": 9916,
+      "parseable_functions": 9916,
+      "excluded_functions": 936,
+      "unresolved_functions": 0,
+      "discovered_bytes": 1477781,
+      "emitted_bytes": 1474559,
+      "parseable_bytes": 1474559,
+      "complete": true,
+      "input_limitations": [],
+      "byte_coverage_basis": "native_address_ranges"
+    },
+    "naming": {
+      "enabled": true,
+      "eligible_functions": 9751,
+      "cached_functions": 63,
+      "planned_batches": 352,
+      "submitted_batches": 0,
+      "submitted_functions": 0,
+      "reviewed_functions": 63,
+      "functions_renamed": 57,
+      "variables_renamed": 207,
+      "unprocessed_functions": 9688,
+      "oversized_functions": 1,
+      "batch_function_limit": 64,
+      "response_token_limit": 8000
+    },
+    "native_recovery": {
+      "roles": [
+        {
+          "role": "main",
+          "origin": "native_startup_argument",
+          "certainty": "inferred",
+          "caller": "0x5be60",
+          "call_site": "0x5be7b",
+          "runtime": "__libc_start_main",
+          "address": "0x543a0"
+        }
+      ],
+      "indirect_call_casts": 2655,
+      "typed_global_references": 7332
+    },
+    "main": {
+      "emitted_name": "main",
+      "original_name": "FUN_000543a0",
+      "address": "0x543a0",
+      "size": 202,
+      "ranges": [
+        {
+          "start": "0x543a0",
+          "end": "0x5446a"
+        }
+      ],
+      "provenance": {
+        "symbol_source": "DEFAULT",
+        "namespace": "Global",
+        "bookmarks": [],
+        "signature_source": "DEFAULT",
+        "calling_convention": "unknown"
+      },
+      "function_id": "11da5f8754e0f564a0dbeda50c9a030bc7d09f383e4f8f6f8aba86c0adff5e83:0x543a0",
+      "image_offset": "0x543a0",
+      "source_file": "src/main.c",
+      "start_line": 2244,
+      "end_line": 2286,
+      "renamed_by_ai": false,
+      "variable_renames": {
+        "auStack_178": "app",
+        "cVar1": "init_ok",
+        "local_128": "app_run_mode",
+        "local_20": "stack_canary",
+        "param_1": "argc",
+        "param_2": "argv",
+        "uVar2": "parsed_options",
+        "uVar4": "exit_code"
+      },
+      "rewritten_by_ai": false,
+      "native_role": {
+        "role": "main",
+        "origin": "native_startup_argument",
+        "certainty": "inferred",
+        "caller": "0x5be60",
+        "call_site": "0x5be7b",
+        "runtime": "__libc_start_main",
+        "address": "0x543a0"
+      },
+      "disposition": "parseable"
+    },
+    "stages_seconds": {
+      "extraction": 1.500116943003377,
+      "normalization": 11.443382772995392,
+      "naming": 18.838269587999093,
+      "emission": 3.355905199001427,
+      "validation": 168.34797295999306,
+      "evidence": 6.488000508397818e-06,
+      "reporting": 4.217555010007345
+    },
+    "attempts": 0,
+    "quality": {
+      "pass": 2341,
+      "mismatch": 0,
+      "unknown": 15216
+    }
+  },
+  "live_requests": [
+    {
+      "attempts": 1,
+      "naming": {
+        "enabled": true,
+        "eligible_functions": 9751,
+        "cached_functions": 0,
+        "planned_batches": 351,
+        "submitted_batches": 1,
+        "submitted_functions": 41,
+        "reviewed_functions": 41,
+        "functions_renamed": 37,
+        "variables_renamed": 124,
+        "unprocessed_functions": 9710,
+        "oversized_functions": 1,
+        "batch_function_limit": 64,
+        "response_token_limit": 8000
+      },
+      "naming_seconds": 114.81257114501204,
+      "provider_reported_cost_usd": 0.39380375
+    },
+    {
+      "attempts": 1,
+      "naming": {
+        "enabled": true,
+        "eligible_functions": 9751,
+        "cached_functions": 30,
+        "planned_batches": 353,
+        "submitted_batches": 1,
+        "submitted_functions": 33,
+        "reviewed_functions": 63,
+        "functions_renamed": 57,
+        "variables_renamed": 207,
+        "unprocessed_functions": 9688,
+        "oversized_functions": 1,
+        "batch_function_limit": 64,
+        "response_token_limit": 8000
+      },
+      "naming_seconds": 109.67187338099757,
+      "provider_reported_cost_usd": 0.98816
+    }
+  ],
+  "scope": "Static extraction and compiler validation; no sample execution or ZeroPath upload. Diagnostic reductions do not prove semantic equivalence."
+}

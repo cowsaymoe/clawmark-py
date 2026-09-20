@@ -137,11 +137,42 @@ def elf_loader_args(source: str) -> Dict[str, str]:
         provider.close()
 
 
+def elf_entry_point(source: str, program) -> str | None:
+    """Read the ELF startup address, applying the actual native load bias.
+
+    AArch64 does not label startup with the x86 ``processEntry`` convention.
+    Exported functions and init/fini routines are also external entry points,
+    so neither their number nor their names identify the executable entry.
+    """
+    from ghidra.app.util.bin import RandomAccessByteProvider
+    from ghidra.app.util.bin.format.elf import ElfHeader
+    from java.io import File
+
+    provider = RandomAccessByteProvider(File(source))
+    try:
+        header = ElfHeader(provider, None)
+        entry = int(header.e_entry()) & ((1 << 64) - 1)
+        if not entry or not (header.isExecutable() or header.isSharedObject()):
+            return None
+        linked_base = int(header.findImageBase()) & ((1 << 64) - 1)
+        loaded_entry = address_offset(program.getImageBase()) + entry - linked_base
+        space = program.getAddressFactory().getDefaultAddressSpace()
+        address = space.getAddress(hex(loaded_entry))
+        block = program.getMemory().getBlock(address)
+        if block is None or not block.isExecute():
+            return None
+        return address_text(address)
+    finally:
+        provider.close()
+
+
 class GhidraSession:
     def __init__(self):
         self.resources = ExitStack()
         self.program = None
         self.decompiler = None
+        self.source = None
+        self.native_returns = {}
 
     def open(self, request: Dict) -> Dict:
         import pyghidra
@@ -177,6 +208,7 @@ class GhidraSession:
             pyghidra.program_context(project, "/binary")
         )
         self.program = program
+        self.source = request["source"]
         self.directory = directory
         marker = directory / "analysis-complete.json"
         if not marker.exists():
@@ -198,12 +230,28 @@ class GhidraSession:
             # monitor.isCancelled() alone cannot distinguish a timeout.
             if time.monotonic() - started >= seconds:
                 raise TimeoutError("Native analysis reached its deadline")
+            from clawmark.backends.ghidra_recovery import recover_tail_returns
+
+            with pyghidra.transaction(program, "ClawMark native tail return recovery"):
+                recovered = recover_tail_returns(
+                    program, pyghidra.task_monitor(seconds)
+                )
             program.save("ClawMark static analysis", pyghidra.task_monitor())
             (directory / "analysis.log").write_text(str(log), encoding="utf-8")
             atomic_json(
                 marker,
-                {"completed": True, "analysis_seconds": time.monotonic() - started},
+                {
+                    "completed": True,
+                    "analysis_seconds": time.monotonic() - started,
+                    "tail_returns": recovered,
+                },
             )
+        self.native_returns = {
+            item["address"]: item
+            for item in json.loads(marker.read_text(encoding="utf-8")).get(
+                "tail_returns", []
+            )
+        }
 
         from ghidra.app.decompiler import DecompInterface, DecompileOptions
 
@@ -280,6 +328,11 @@ class GhidraSession:
                     "bookmarks": bookmarks,
                     "signature_source": str(function.getSignatureSource()),
                     "calling_convention": str(function.getCallingConventionName()),
+                    **(
+                        {"native_return": self.native_returns[address]}
+                        if address in self.native_returns
+                        else {}
+                    ),
                 },
             }
             functions.append(record)
@@ -367,7 +420,29 @@ class GhidraSession:
                     }
                 )
         language = program.getLanguage()
-        entries = list(program.getSymbolTable().getExternalEntryPointIterator())
+        # Exported data and public APIs are also "external entry points" in
+        # Ghidra. Enumeration order does not identify the process startup.
+        entries = {
+            address_text(address)
+            for address in program.getSymbolTable().getExternalEntryPointIterator()
+            if address.getAddressSpace() == address_space
+            and program.getMemory().getBlock(address) is not None
+            and program.getMemory().getBlock(address).isExecute()
+        }
+        startup = {
+            item["address"]
+            for item in functions
+            if item["address"] in entries
+            and item["provenance"]["calling_convention"] == "processEntry"
+        }
+        entry_candidates = startup or entries
+        entry_point = (
+            next(iter(entry_candidates)) if len(entry_candidates) == 1 else None
+        )
+        entry_origin = "native_entrypoint" if entry_point else None
+        if self.source and "elf" in str(program.getExecutableFormat()).lower():
+            entry_point = elf_entry_point(self.source, program)
+            entry_origin = "elf_header" if entry_point else None
         return {
             "binary_info": {
                 "architecture": str(language.getProcessor()),
@@ -392,7 +467,8 @@ class GhidraSession:
                     ),
                 },
                 "image_base": address_text(program.getImageBase()),
-                "entry_point": address_text(entries[0]) if entries else None,
+                "entry_point": entry_point,
+                "entry_point_origin": entry_origin,
             },
             "functions": functions,
             "imports": imports,

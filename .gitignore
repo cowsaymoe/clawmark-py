@@ -190,6 +190,7 @@ cython_debug/
 
 *.db
 .clawmark-cache/
+/output/
 test_files/
 
 # LLM

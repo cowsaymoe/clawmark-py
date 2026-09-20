@@ -24,8 +24,40 @@ class PermanentProviderError(RuntimeError):
     """Authentication, model selection, or another non-retryable configuration error."""
 
 
+class ProviderAuthenticationError(PermanentProviderError):
+    """Rejected credentials with a safe recovery hint, without provider payloads."""
+
+    def __init__(self, login_hint: str):
+        # login_hint comes from the adapter's constant, never CLI output.
+        self.hint = (
+            f"Provider authentication failed or expired; {login_hint} in the same "
+            "environment as ClawMark, then retry with --resume."
+        )
+        super().__init__(self.hint)
+
+
+class ProviderModelError(PermanentProviderError):
+    """An invalid or inaccessible model needs configuration, not retries."""
+
+    def __init__(self):
+        self.hint = (
+            "The provider rejected AI_MODEL. Check the exact model ID or CLI alias "
+            "and your account's model access, update AI_MODEL in .env, then retry "
+            "with --resume."
+        )
+        super().__init__(self.hint)
+
+
 class ProviderRequestFailed(RuntimeError):
     """Provider attempts failed without producing a candidate; preserve the cause."""
+
+
+def provider_failure_hint(error: Exception) -> Optional[str]:
+    """Expose only explicitly safe diagnostics, never arbitrary exception text."""
+    cause = error.__cause__ if isinstance(error, ProviderRequestFailed) else error
+    if isinstance(cause, (ProviderAuthenticationError, ProviderModelError)):
+        return cause.hint
+    return None
 
 
 class Completion(str):
@@ -107,8 +139,19 @@ class RequestLedger:
         with self._lock:
             return self._stopped is None and self._attempts < self.limit
 
+    def stop_scheduling(self, reason: str) -> None:
+        """Stop new attempts/retries while already dispatched work finishes."""
+        with self._lock:
+            self._stopped = reason
+
     def record(
-        self, attempt: int, stage: str, elapsed: float, response=None, error=None
+        self,
+        attempt: int,
+        stage: str,
+        elapsed: float,
+        response=None,
+        error=None,
+        error_hint: Optional[str] = None,
     ):
         completion = response if isinstance(response, Completion) else Completion("")
         event = {
@@ -122,6 +165,7 @@ class RequestLedger:
             "cached_input_tokens": completion.cached_input_tokens,
             "reasoning_output_tokens": completion.reasoning_output_tokens,
             "error": error,
+            "error_hint": error_hint,
         }
         with self._lock:
             self._events.append(event)

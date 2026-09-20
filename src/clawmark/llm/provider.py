@@ -16,8 +16,8 @@ Local CLI backends (reuse the CLI's own logged-in session, no API key):
 The CLI backends exist so ClawMark can run against an existing Claude or
 ChatGPT subscription instead of separately-billed API credits.  They are
 markedly slower than the API backends -- each call pays process startup on top
-of inference. Reconstruction limits these calls to opt-in naming and diagnostic
-repairs after deterministic extraction and emission.
+of inference. Reconstruction batches naming after native extraction and limits
+repairs to diagnostics from emitted code.
 """
 
 import json
@@ -29,7 +29,11 @@ import subprocess
 import tempfile
 from typing import Dict, List, Optional
 
-from clawmark.llm.runtime import Completion, PermanentProviderError
+from clawmark.llm.runtime import (
+    Completion,
+    ProviderAuthenticationError,
+    ProviderModelError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -465,17 +469,19 @@ class LocalCliProvider(LLMProvider):
             ) from e
 
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()
-            if '"stop_reason":"refusal"' in detail.replace(" ", ""):
+            # Claude can put its actual error after a large usage object on
+            # stdout while stderr contains an unrelated startup warning.
+            detail = self._failure_detail(result.stdout, result.stderr)
+            if re.search(
+                r'"stop_reason"\s*:\s*"refusal"',
+                "\n".join([result.stdout or "", result.stderr or ""]),
+            ):
                 raise ProviderRefusal(
                     f"{os.path.basename(self.executable)} declined to answer. "
                     f"Reconstructing deliberately vulnerable code can trigger "
                     f"this; the function is left as raw decompiler output."
                 )
-            if self._configuration_failure(detail):
-                raise PermanentProviderError(
-                    f"{os.path.basename(self.executable)} authentication/model configuration failed: {detail[:300]}"
-                )
+            self._raise_configuration_error(detail)
             raise RuntimeError(
                 f"{os.path.basename(self.executable)} exited "
                 f"{result.returncode}: {detail[:500]}"
@@ -483,11 +489,47 @@ class LocalCliProvider(LLMProvider):
         return result
 
     @staticmethod
+    def _failure_detail(stdout: str, stderr: str = "") -> str:
+        """Extract structured error fields before truncating diagnostic text."""
+        try:
+            payload = json.loads(stdout)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            details = []
+            for key in ("result", "errors", "error"):
+                value = payload.get(key)
+                if isinstance(value, str):
+                    details.append(value)
+                elif isinstance(value, list):
+                    details.extend(item for item in value if isinstance(item, str))
+                elif isinstance(value, dict) and isinstance(value.get("message"), str):
+                    details.append(value["message"])
+            if details:
+                return "\n".join([*details, stderr or ""]).strip()
+        return "\n".join([stderr or "", stdout or ""]).strip()
+
+    def _raise_configuration_error(self, detail: str) -> None:
+        if re.search(
+            r"not (?:logged|signed) in|failed to authenticate"
+            r"|authentication (?:failed|required)|invalid[ _-]api[ _-]key"
+            r"|unauthorized|session (?:has )?expired"
+            r"|(?:oauth|refresh[ _-]token)[^\r\n]{0,100}(?:expired|refresh|invalid)",
+            detail,
+            re.IGNORECASE,
+        ):
+            raise ProviderAuthenticationError(self.LOGIN_HINT)
+        if self._configuration_failure(detail):
+            raise ProviderModelError()
+
+    @staticmethod
     def _configuration_failure(detail: str) -> bool:
         return bool(
             re.search(
-                r"not (?:logged|signed) in|authentication (?:failed|required)|invalid[ _-]api[ _-]key"
-                r"|unauthorized|unknown model|model[^\r\n]{0,100}(?:not found|does not exist|not available)",
+                r"unknown model|invalid model|issue with the selected model"
+                r"|model[^\r\n]{0,150}(?:not found|does not exist|not available"
+                r"|may not exist|not supported|not a recognized model"
+                r"|(?:do not|don't|may not) have access)",
                 detail,
                 re.IGNORECASE,
             )
@@ -503,7 +545,7 @@ class ClaudeCodeProvider(LocalCliProvider):
     """
 
     EXECUTABLE = "claude"
-    LOGIN_HINT = "run `claude` once and sign in"
+    LOGIN_HINT = "run `claude auth login`"
 
     # The CLI needs *something* on argv, and content piped to stdin is treated
     # as additional context -- so the real prompt goes on stdin and argv only
@@ -528,10 +570,12 @@ class ClaudeCodeProvider(LocalCliProvider):
             self.STDIN_DIRECTIVE,
             "--output-format",
             "json",
-            # Disable every tool: this is a text generator, and the CLI would
-            # otherwise be free to touch the working directory.
-            "--allowedTools",
+            # --allowedTools controls permission prompts, not tool availability.
+            # Remove built-in and MCP tools from this structured text request.
+            "--tools",
             "",
+            "--disallowedTools",
+            "mcp__*",
         ]
         if model:
             argv += ["--model", model]
@@ -555,14 +599,10 @@ class ClaudeCodeProvider(LocalCliProvider):
             message = (
                 f"Claude Code reported an error "
                 f"({payload.get('subtype', 'unknown')}): "
-                f"{str(payload.get('result', ''))[:300]}"
+                f"{self._failure_detail(result.stdout)}"
             )
-            error_class = (
-                PermanentProviderError
-                if self._configuration_failure(message)
-                else RuntimeError
-            )
-            raise error_class(message)
+            self._raise_configuration_error(message)
+            raise RuntimeError(message[:500])
 
         self.total_cost_usd += payload.get("total_cost_usd") or 0.0
 

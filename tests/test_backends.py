@@ -17,6 +17,7 @@ from clawmark.backends.base import BinaryBackend, select_backend
 from clawmark.backends.ghidra import GhidraBackend
 from clawmark.backends.ghidra_worker import (
     GhidraSession,
+    elf_entry_point,
     elf_loader_args,
     split_type_definitions,
 )
@@ -24,6 +25,48 @@ from clawmark.backends.radare2 import RadareAnalyzer
 
 
 class BackendTests(unittest.TestCase):
+    def test_parameter_recovery_default_allows_an_explicit_override(self):
+        with patch.dict(os.environ, {"GHIDRA_ANALYSIS_OPTIONS": "{}"}):
+            self.assertTrue(GhidraBackend().options["Decompiler Parameter ID"])
+        with patch.dict(
+            os.environ,
+            {"GHIDRA_ANALYSIS_OPTIONS": '{"Decompiler Parameter ID": false}'},
+        ):
+            self.assertFalse(GhidraBackend().options["Decompiler Parameter ID"])
+
+    def test_elf_startup_uses_header_address_and_actual_load_bias(self):
+        for entry, linked, loaded, executable, expected in (
+            (0x402D50, 0x400000, 0x400000, True, "0x402d50"),
+            (0x2D50, 0, 0x100000, True, "0x102d50"),
+            (0, 0, 0x100000, True, None),
+            (0x402D50, 0x400000, 0x400000, False, None),
+        ):
+            with self.subTest(entry=entry, loaded=loaded, executable=executable):
+                provider, header, program = Mock(), Mock(), Mock()
+                header.e_entry.return_value = entry
+                header.findImageBase.return_value = linked
+                header.isExecutable.return_value = True
+                program.getImageBase.return_value.getOffset.return_value = loaded
+                space = program.getAddressFactory.return_value.getDefaultAddressSpace.return_value
+                space.getAddress.side_effect = lambda value: Mock(
+                    getOffset=Mock(return_value=int(value, 16))
+                )
+                program.getMemory.return_value.getBlock.return_value.isExecute.return_value = executable
+                with patch.dict(
+                    sys.modules,
+                    {
+                        "ghidra.app.util.bin": SimpleNamespace(
+                            RandomAccessByteProvider=Mock(return_value=provider)
+                        ),
+                        "ghidra.app.util.bin.format.elf": SimpleNamespace(
+                            ElfHeader=Mock(return_value=header)
+                        ),
+                        "java.io": SimpleNamespace(File=lambda path: path),
+                    },
+                ):
+                    self.assertEqual(elf_entry_point("input", program), expected)
+                provider.close.assert_called_once()
+
     def test_native_call_binding_requires_a_direct_target_and_keeps_receivers(self):
         from clawmark.backends.ghidra_evidence import source_call_tokens
 
@@ -164,6 +207,8 @@ class BackendTests(unittest.TestCase):
 
         caller, callee = function("caller", 0x1000), function("callee", 0x2000)
         caller.getCalledFunctions.return_value = [callee]
+        caller.getCallingConventionName.return_value = "processEntry"
+        callee.getCallingConventionName.return_value = "unknown"
         program = Mock()
         program.getAddressFactory.return_value.getDefaultAddressSpace.return_value = (
             space
@@ -181,14 +226,29 @@ class BackendTests(unittest.TestCase):
                 isExternalEntryPoint=Mock(return_value=True),
             )
         ]
-        symbols.getExternalEntryPointIterator.return_value = [address(0x1000)]
+        # A data export precedes two code exports; only one has startup
+        # provenance. The entry must not depend on symbol iteration order.
+        symbols.getExternalEntryPointIterator.return_value = [
+            address(0x4000),
+            address(0x2000),
+            address(0x1000),
+        ]
         block = Mock()
-        block.getStart.return_value = address(0)
-        block.getSize.return_value = 0x10000
+        block.getStart.return_value = address(0x3000)
+        block.getSize.return_value = 0xD000
         block.isExecute.return_value = False
         block.isInitialized.return_value = True
-        program.getMemory.return_value.getBlocks.return_value = [block]
-        program.getMemory.return_value.getBlock.return_value = block
+        code_block = Mock()
+        code_block.getStart.return_value = address(0)
+        code_block.getSize.return_value = 0x3000
+        code_block.isExecute.return_value = True
+        code_block.isInitialized.return_value = True
+        program.getMemory.return_value.getBlocks.return_value = [code_block, block]
+        program.getMemory.return_value.getBlock.side_effect = lambda location: (
+            code_block
+            if (location.getOffset() & ((1 << 64) - 1)) < base + 0x3000
+            else block
+        )
         data = []
         for offset, is_string in ((0x3000, True), (0x4000, False)):
             value = Mock(is_string=is_string)
@@ -366,6 +426,244 @@ class BackendTests(unittest.TestCase):
     "Optional native integration; set CLAWMARK_TEST_GHIDRA=1",
 )
 class NativeGhidraTests(unittest.TestCase):
+    def test_arm64_entry_and_tail_return_keep_native_application_body(self):
+        from clawmark.reconstruction.recovery import startup_roles
+        from clawmark.validation.target import find_clang
+
+        compiler = find_clang()
+        self.assertIsNotNone(compiler, "Clang is required for the ARM64 fixture")
+        self.assertIsNotNone(
+            shutil.which("ld.lld"), "LLD is required for the ARM64 fixture"
+        )
+        with tempfile.TemporaryDirectory(prefix="clawmark-native-arm64-") as directory:
+            root = Path(directory)
+            (root / "runtime.c").write_text(
+                "void *calloc(unsigned long a, unsigned long b) { return (void *)0; }\n"
+                "int __libc_start_main(void *p, ...) { return 0; }\n"
+                "void abort(void) { for (;;) {} }\n"
+                "int vprintf(const char *fmt, __builtin_va_list args) { return 0; }\n"
+            )
+            (root / "fixture.c").write_text(
+                "extern void *calloc(unsigned long, unsigned long);\n"
+                "extern int __libc_start_main(int (*)(int, char **), int, char **, void *, void *, void *);\n"
+                "extern void abort(void);\n"
+                "extern int vprintf(const char *, __builtin_va_list);\n"
+                "__attribute__((noinline)) void *allocate(unsigned long size) { return calloc(1, size); }\n"
+                "int application(int argc, char **argv) { return allocate(argc) != (void *)0; }\n"
+                "int public_api(void) { return 7; }\n"
+                "void entry(void) { __libc_start_main(application, 0, 0, 0, 0, 0); abort(); }\n"
+                "int log_output(const char *fmt, ...) { __builtin_va_list args; "
+                "__builtin_va_start(args, fmt); int result = vprintf(fmt, args); "
+                "__builtin_va_end(args); return result; }\n"
+            )
+            flags = [
+                compiler,
+                "--target=aarch64-linux-gnu",
+                "-fuse-ld=lld",
+                "-nostdlib",
+                "-O2",
+            ]
+            for command in (
+                [
+                    *flags,
+                    "-shared",
+                    "-fPIC",
+                    str(root / "runtime.c"),
+                    "-o",
+                    str(root / "libruntime.so"),
+                ],
+                [
+                    *flags,
+                    str(root / "fixture.c"),
+                    "-L" + directory,
+                    "-lruntime",
+                    "-Wl,-e,entry",
+                    "-Wl,--export-dynamic",
+                    "-o",
+                    str(root / "fixture"),
+                ],
+            ):
+                subprocess.run(command, check=True, capture_output=True, text=True)
+            backend = GhidraBackend(cache_dir=str(root / "cache"))
+            try:
+                backend.open_binary(str(root / "fixture"))
+                facts = backend.facts
+                functions = {item["original_name"]: item for item in facts["functions"]}
+                entry = functions["entry"]
+                self.assertEqual(facts["binary_info"]["entry_point"], entry["address"])
+                self.assertEqual(
+                    facts["binary_info"]["entry_point_origin"], "elf_header"
+                )
+                self.assertNotEqual(
+                    entry["provenance"]["calling_convention"], "processEntry"
+                )
+                allocation = functions["allocate"]
+                code = backend.decompile_function(allocation["address"])
+                self.assertIn("calloc(1,", code)
+                self.assertRegex(code, r"void\s*\*\s*allocate\(")
+                self.assertNotIn("return;", code)
+                self.assertEqual(
+                    allocation["provenance"]["native_return"]["origin"],
+                    "native_tail_return",
+                )
+                from clawmark.reconstruction.symbols import apply_native_source_tokens
+
+                logging = functions["log_output"]
+                logging_code = backend.decompile_function(logging["address"])
+                evidence = backend.get_function_evidence(logging["address"])
+                self.assertTrue(evidence["source_registers"], logging_code)
+                self.assertEqual(evidence["source_registers"][0]["register"], "sp")
+                normalized = apply_native_source_tokens(logging_code, evidence)
+                self.assertIn("__frame_base", normalized)
+                self.assertNotIn("register0x00000008", normalized)
+                bodies = {}
+                for function in (entry, functions["application"]):
+                    bodies[function["name"]] = {
+                        "address": function["address"],
+                        "info": function,
+                        "code": backend.decompile_function(function["address"]),
+                        "evidence": backend.get_function_evidence(function["address"]),
+                    }
+                roles = startup_roles({**facts, "bodies": bodies})
+                self.assertEqual(roles["application"]["role"], "main")
+            finally:
+                backend.close()
+
+    @unittest.skipUnless(shutil.which("g++"), "C++ fixture compiler is required")
+    def test_native_callback_and_qualified_global_keep_types_and_compile(self):
+        from clawmark.reconstruction.recovery import global_view_declarations
+        from clawmark.reconstruction.symbols import apply_native_source_tokens
+        from clawmark.reconstruction.writer import (
+            ProjectWriter,
+            canonicalize_function_definition,
+            clean_decompiler_output,
+            generate_intrinsics_header,
+        )
+        from clawmark.validation.target import (
+            compiler_flags,
+            find_clang,
+            type_namespace,
+        )
+
+        if not find_clang():
+            self.skipTest("Clang is required for target C validation")
+        with tempfile.TemporaryDirectory(prefix="clawmark-native-types-") as directory:
+            root = Path(directory)
+            source, binary = root / "fixture.cpp", root / "fixture.so"
+            source.write_text(
+                'extern "C" long invoke(long **object) {\n'
+                "  return ((long (*)(long **))(*object)[1])(object);\n}\n"
+                "namespace sample { long stored = 7; }\n"
+                'extern "C" long read_global(void) { return sample::stored; }\n'
+                'extern "C" long invoke_parameter(long (*callback)(long), long value) { return callback(value); }\n'
+                "namespace sample { long (*callback)(long); }\n"
+                'extern "C" long invoke_global(long value) { return sample::callback(value); }\n'
+            )
+            subprocess.run(
+                ["g++", "-shared", "-fPIC", "-O0", str(source), "-o", str(binary)],
+                check=True,
+                capture_output=True,
+            )
+            backend = GhidraBackend(cache_dir=str(root / "cache"))
+            bodies = {}
+            try:
+                backend.open_binary(str(binary))
+                info = backend.get_binary_info(str(binary))
+                for function in backend.get_functions_list():
+                    if function["original_name"] not in (
+                        "invoke",
+                        "read_global",
+                        "invoke_parameter",
+                        "invoke_global",
+                    ):
+                        continue
+                    code = backend.decompile_function(function["address"])
+                    evidence = backend.get_function_evidence(function["address"])
+                    bodies[function["original_name"]] = {
+                        "code": code,
+                        "evidence": evidence,
+                    }
+                callbacks = [
+                    record
+                    for record in bodies["invoke"]["evidence"]["source_types"]
+                    if record.get("kind") == "indirect_call"
+                ]
+                self.assertTrue(callbacks, bodies["invoke"]["code"])
+                self.assertTrue(
+                    all(record["origin"] == "ghidra_call_types" for record in callbacks)
+                )
+                self.assertTrue(
+                    any(
+                        record.get("kind") == "indirect_call_declaration"
+                        for record in bodies["invoke_parameter"]["evidence"][
+                            "source_types"
+                        ]
+                    ),
+                    bodies["invoke_parameter"]["code"],
+                )
+                self.assertTrue(
+                    any(
+                        record.get("call_site")
+                        for record in bodies["invoke_global"]["evidence"][
+                            "source_globals"
+                        ]
+                    ),
+                    bodies["invoke_global"]["code"],
+                )
+                globals_ = bodies["read_global"]["evidence"]["source_globals"]
+                self.assertEqual(len(globals_), 1, bodies["read_global"]["code"])
+                self.assertEqual(globals_[0]["source"], "sample::stored")
+                self.assertEqual(globals_[0]["size"], 8)
+                raw = backend.read_bytes_at(globals_[0]["address"], 8)
+                self.assertEqual(raw, "0700000000000000")
+            finally:
+                backend.close()
+            objects = [
+                {
+                    "name": "stored",
+                    "c_name": "stored",
+                    "address": globals_[0]["address"],
+                    "size": 8,
+                    "hex_bytes": raw,
+                }
+            ]
+            declarations, mapping = type_namespace(
+                [
+                    record["declaration"]
+                    for body in bodies.values()
+                    for kind in ("source_types", "source_globals")
+                    for record in body["evidence"][kind]
+                ],
+                [],
+            )
+            self.assertEqual(mapping, {})
+            declarations.extend(global_view_declarations(bodies, objects, []))
+            writer = ProjectWriter(str(root), info)
+            (root / "decompiler_intrinsics.h").write_text(generate_intrinsics_header())
+            (root / "types.h").write_text(
+                writer._generate_types_header([], declarations)
+            )
+            source = root / "check.c"
+            source.write_text(
+                '#include "types.h"\nunsigned char stored[8] = {7};\n'
+                + "\n".join(
+                    canonicalize_function_definition(
+                        clean_decompiler_output(
+                            apply_native_source_tokens(body["code"], body["evidence"])
+                        ),
+                        name,
+                    )
+                    for name, body in bodies.items()
+                )
+            )
+            checked = subprocess.run(
+                [find_clang(), *compiler_flags(info, clang=True), str(source)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
     def test_undefined_native_byte_table_exports_with_unknown_extent(self):
         from clawmark.reconstruction.symbols import apply_native_source_tokens
         from clawmark.reconstruction.writer import (
@@ -446,15 +744,24 @@ class NativeGhidraTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("g++"), "C++ fixture compiler is required")
     def test_pie_exception_functions_keep_linked_addresses(self):
+        from clawmark.reconstruction.recovery import recover_native_references
+        from clawmark.reconstruction.symbols import (
+            apply_native_source_tokens,
+            prepare_import_symbols,
+        )
+
         with tempfile.TemporaryDirectory(prefix="clawmark-native-pie-") as directory:
             root = Path(directory)
             source, binary = root / "fixture.cpp", root / "fixture"
             source.write_text(
+                "#include <stdexcept>\n"
                 'extern "C" __attribute__((noinline)) int checked(int value) {\n'
                 "  if (value < 0) throw value; return value + 1;\n}\n"
                 'extern "C" __attribute__((noinline)) int guarded(int value) {\n'
                 "  try { return checked(value); } catch (int error) { return error; }\n}\n"
                 "int main(int argc, char **) { return guarded(argc); }\n"
+                'extern "C" __attribute__((noinline)) void throw_range_error(void) {\n'
+                '  throw std::range_error("range");\n}\n'
             )
             subprocess.run(
                 ["g++", "-O2", "-fPIE", "-pie", str(source), "-o", str(binary)],
@@ -481,6 +788,16 @@ class NativeGhidraTests(unittest.TestCase):
                 self.assertEqual(
                     backend.get_binary_info(str(binary))["image_base"], "0x0"
                 )
+                entry_point = backend.get_binary_info(str(binary))["entry_point"]
+                self.assertIsNotNone(entry_point)
+                entry = next(
+                    item
+                    for item in backend.get_functions_list()
+                    if item["address"] == entry_point
+                )
+                self.assertEqual(
+                    entry["provenance"]["calling_convention"], "processEntry"
+                )
                 functions = {
                     item["original_name"]: item for item in backend.get_functions_list()
                 }
@@ -489,6 +806,24 @@ class NativeGhidraTests(unittest.TestCase):
                     code = backend.decompile_function(address)
                     self.assertIn("return", code)
                     self.assertNotIn("BADSPACEBASE", code)
+                address = functions["throw_range_error"]["address"]
+                code = backend.decompile_function(address)
+                evidence = backend.get_function_evidence(address)
+                _, prepared_functions = prepare_import_symbols(
+                    backend.get_imports(), backend.get_functions_list()
+                )
+                extracted = {
+                    "functions": prepared_functions,
+                    "bodies": {"throw": {"code": code, "evidence": evidence}},
+                }
+                recover_native_references(extracted)
+                resolved = extracted["bodies"]["throw"]["evidence"]
+                references = resolved["source_functions"]
+                self.assertTrue(references, code)
+                self.assertIn("~range_error", references[0]["source"])
+                normalized = apply_native_source_tokens(code, resolved)
+                self.assertIn(references[0]["alias"], normalized)
+                self.assertNotIn("::~range_error", normalized)
             finally:
                 backend.close()
 
