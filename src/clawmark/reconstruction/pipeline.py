@@ -16,6 +16,7 @@ from typing import Dict, List, Optional
 
 from clawmark.validation import compiler as validator
 from clawmark.backends.base import BackendHealth, EvidenceBackend
+from clawmark.backends.packing import is_upx_packed_pe
 from clawmark.reconstruction.context import (
     dependency_order,
     index_extraction,
@@ -44,7 +45,7 @@ from clawmark.reconstruction.store import (
 from clawmark.reconstruction.repair_guard import preserves_operations
 
 
-PIPELINE_VERSION = 3
+PIPELINE_VERSION = 4
 EXTRACTION_SCHEMA = 2
 
 
@@ -57,6 +58,7 @@ class ReconstructionPipeline:
         self.ai = reconstructor.ai
         self.header_overrides: Dict[str, str] = {}
         self.repair_notes: List[Dict] = []
+        self.input_limitations: List[Dict] = []
         self.run_id = uuid.uuid4().hex
         self.extraction_stats = {
             "binary_cache_hits": 0,
@@ -143,6 +145,24 @@ class ReconstructionPipeline:
             cache = Path(cache_dir).resolve()
             if not source.is_file():
                 raise ValueError("Input must be a binary file")
+            if is_upx_packed_pe(str(source)):
+                self.input_limitations = [
+                    {
+                        "kind": "packed_input",
+                        "packer": "UPX",
+                        "reason": "Only the unpacking stub is available; the compressed application is not analyzed",
+                    }
+                ]
+                if not allow_partial:
+                    raise ValueError(
+                        "UPX-packed PE detected. Statically unpack a copy with UPX, then "
+                        "scan that copy; see docs/guides/GHIDRA.md. --allow-partial "
+                        "only accepts analysis of the packed stub, not the application."
+                    )
+                print(
+                    "Partial reconstruction explicitly enabled: UPX compressed "
+                    "application is not analyzed."
+                )
             reason = _unsafe_force_output_reason(str(source), str(output))
             if reason:
                 raise ValueError(f"Unsafe output directory: {reason}")
@@ -218,9 +238,23 @@ class ReconstructionPipeline:
                     type_namespace,
                     rewrite_type_names,
                 )
+                from clawmark.reconstruction.symbols import prepare_import_symbols
 
+                extracted["imports"], extracted["functions"] = prepare_import_symbols(
+                    extracted["imports"], extracted["functions"]
+                )
+
+                native_declarations = sorted(
+                    {
+                        record["declaration"]
+                        for body in extracted["bodies"].values()
+                        for record in body.get("evidence", {}).get("source_types", [])
+                    }
+                )
                 extracted["types"], extracted["type_renames"] = type_namespace(
-                    extracted["types"], extracted["imports"]
+                    [*extracted["types"], *native_declarations],
+                    extracted["imports"],
+                    extracted.get("layouts", {}),
                 )
                 extracted["imports"] = [
                     {
@@ -317,6 +351,7 @@ class ReconstructionPipeline:
                     f"provider attempts: {self.ledger.snapshot()['attempts']}/{max_llm_calls}"
                 )
                 if not complete:
+                    self._show_incomplete_reasons(report)
                     print(
                         f"Reconstruction incomplete; artifacts retained at {destination}"
                     )
@@ -406,7 +441,18 @@ class ReconstructionPipeline:
             # the deadline context has verified the session is still healthy.
             self.store.put("metadata", self.extraction_key, metadata)
         bodies, skipped = {}, []
-        for function in metadata["functions"]:
+        last_progress = time.monotonic()
+        total = len(metadata["functions"])
+        print(f"Exporting native C for {total} discovered functions")
+        for index, function in enumerate(metadata["functions"]):
+            if time.monotonic() - last_progress >= 30:
+                print(
+                    f"Native extraction: {index}/{total} functions checked; "
+                    f"{self.extraction_stats['function_cache_hits']} reused; "
+                    f"{self.extraction_stats['failures']} failed",
+                    flush=True,
+                )
+                last_progress = time.monotonic()
             name, address = function["name"], function["address"]
             original = function.get("original_name", name)
             if original.startswith(("sym.imp.", "imp.", "reloc.")) or function.get(
@@ -485,6 +531,33 @@ class ReconstructionPipeline:
             self.store.put("extraction", self.extraction_key, extracted)
         return extracted
 
+    def _show_incomplete_reasons(
+        self, report: Optional[validator.ValidationReport]
+    ) -> None:
+        """Surface actionable blockers instead of only a zero parseable count."""
+        gaps = sum(bool(item["substantive"]) for item in self.skipped)
+        if gaps:
+            print(f"Functions not reconstructed: {gaps}; see the coverage report.")
+        if report is not None and report.parse_errors:
+            if any(not item.file.endswith(".c") for item in report.parse_errors):
+                print("Shared header errors prevent source validation.")
+            else:
+                print(
+                    f"Source files with syntax errors: {len(report.files_with_parse_errors)}."
+                )
+            for diagnostic in report.parse_errors[:3]:
+                print(f"  {diagnostic.file}:{diagnostic.line}: {diagnostic.message}")
+        oversized = [
+            item
+            for item in self.repair_notes
+            if item.get("status") == "unavailable"
+            and str(item.get("reason", "")).startswith("Complete request is ")
+        ]
+        if oversized:
+            print(
+                "Some repair requests exceeded MAX_PROMPT_BYTES; see REPAIR_PLAN.json."
+            )
+
     def _normalize(self, extracted: Dict, minimum: int):
         from clawmark.reconstruction.writer import (
             BUILTIN_TYPE_NAMES,
@@ -512,12 +585,18 @@ class ReconstructionPipeline:
             decompiled = cached["bodies"]
         else:
             from clawmark.validation.target import rewrite_type_names
+            from clawmark.reconstruction.native_types import apply_native_type_tokens
 
             decompiled = {
                 name: {
                     **data,
                     "code": rewrite_type_names(
-                        clean_decompiler_output(data["code"], extracted["str_map"]),
+                        clean_decompiler_output(
+                            apply_native_type_tokens(
+                                data["code"], data.get("evidence", {})
+                            ),
+                            extracted["str_map"],
+                        ),
                         extracted.get("type_renames", {}),
                     ),
                 }
@@ -538,7 +617,14 @@ class ReconstructionPipeline:
             if name not in decompiled
         )
         rename_map = RenameMap()
-        rename_map.set_imports([item.get("name", "") for item in extracted["imports"]])
+        rename_map.set_imports(
+            [
+                name
+                for item in extracted["imports"]
+                for name in (item.get("name", ""), item.get("c_name", ""))
+                if name
+            ]
+        )
         rename_map.reserve_identifiers(BUILTIN_TYPE_NAMES)
         rename_map.reserve_function_names(decompiled, extracted["functions"])
         strings, objects = (
@@ -587,6 +673,7 @@ class ReconstructionPipeline:
             "binary": self.extracted["binary_info"],
             "functions": self.extracted["functions"],
             "layouts": self.extracted.get("layouts", {}),
+            "type_renames": self.extracted.get("type_renames", {}),
             "packets": {
                 body["address"]: body.get("evidence", {})
                 for body in self.decompiled.values()
@@ -791,6 +878,7 @@ class ReconstructionPipeline:
                 "dependency_groups": self.dependency_groups,
                 "cache": self.extraction_stats,
                 "extraction_gaps": self.skipped,
+                "input_limitations": self.input_limitations,
                 "quality": self.quality["summary"],
                 "evidence_gaps": self.quality["gaps"],
             },
@@ -1300,7 +1388,9 @@ class ReconstructionPipeline:
             and report is not None
             and report.is_parseable
             and not substantive
+            and not self.input_limitations
             and len(parseable) == len(records),
+            "input_limitations": self.input_limitations,
             "byte_coverage_basis": "native_address_ranges"
             if backend["backend"] == "ghidra"
             else "function_address_extents",

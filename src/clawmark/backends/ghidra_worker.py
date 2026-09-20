@@ -1,14 +1,15 @@
 """Headless PyGhidra worker. Only this subprocess imports Java/Ghidra modules."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import traceback
-from typing import Dict, List
+from typing import Dict, Iterator, List
 
 from clawmark.reconstruction.store import atomic_json
 from clawmark.reconstruction.writer import (
@@ -23,6 +24,51 @@ from clawmark.backends.ghidra_evidence import (
     function_evidence,
     type_layouts,
 )
+
+
+@contextmanager
+def project_location(directory: Path) -> Iterator[Path]:
+    """Expose a cache through a path accepted by Ghidra's project locator.
+
+    Ghidra rejects hidden path components and some otherwise valid filesystem
+    characters. A temporary symlink keeps project data and locks in the real
+    cache, including when the cache's parent directory is itself hidden.
+    """
+    from ghidra.framework.model import ProjectLocator
+    from java.lang import IllegalArgumentException
+
+    try:
+        ProjectLocator(str(directory), "program")
+    except IllegalArgumentException:
+        pass
+    else:
+        yield directory
+        return
+
+    # TMPDIR can have the same naming problem as the cache. Validate it with
+    # Ghidra's own rules, then try the standard POSIX temporary directories.
+    for parent in dict.fromkeys((tempfile.gettempdir(), "/tmp", "/var/tmp")):
+        try:
+            ProjectLocator(parent, "program")
+        except IllegalArgumentException:
+            continue
+        try:
+            temporary = tempfile.TemporaryDirectory(
+                prefix="clawmark-ghidra-", dir=parent
+            )
+        except OSError:
+            continue
+        with temporary as root:
+            location = Path(root) / "project"
+            location.symlink_to(directory, target_is_directory=True)
+            # Do not resolve the symlink: Ghidra must see the valid alias path.
+            yield location
+            return
+
+    raise RuntimeError(
+        "Cannot create a Ghidra project alias; set TMPDIR to a writable directory "
+        "whose path has no hidden components or Ghidra-restricted characters"
+    )
 
 
 def split_type_definitions(text: str) -> List[str]:
@@ -84,8 +130,10 @@ class GhidraSession:
             ) from error
 
         pyghidra.start(install_dir=Path(request["install_dir"]))
+        # ExitStack closes the program/project before removing the path alias.
+        location = self.resources.enter_context(project_location(directory))
         project = self.resources.enter_context(
-            pyghidra.open_project(str(directory), "program", create=True)
+            pyghidra.open_project(str(location), "program", create=True)
         )
         if project.getProjectData().getFile("/binary") is None:
             loader = (
@@ -368,14 +416,15 @@ class GhidraSession:
         output = result.getDecompiledFunction()
         if output is None and not normalized:
             raise RuntimeError("Decompiler returned no C")
+        code = str(output.getC()) if output is not None else ""
         return {
-            "code": str(output.getC()) if output is not None else "",
+            "code": code,
             "signature": str(output.getSignature())
             if output is not None
             else str(function.getPrototypeString(True, False)),
             "warnings": str(result.getErrorMessage()),
             "evidence": function_evidence(
-                self.program, function, result, normalized=normalized
+                self.program, function, result, normalized=normalized, source=code
             ),
         }
 

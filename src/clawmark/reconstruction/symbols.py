@@ -1,7 +1,188 @@
 """Bounded lexical symbol replacement before imperfect C can be parsed."""
 
+from collections import Counter
+import hashlib
 import re
-from typing import Callable, Iterable, Set
+from typing import Callable, Iterable, Optional, Set, Tuple
+
+
+def native_name_before(text: str) -> Optional[Tuple[int, int]]:
+    """Locate a complete native name, including balanced templates and scopes.
+
+    Used only in declarations, never to interpret comparison expressions as
+    template arguments. The returned span excludes the preceding return type.
+    """
+    end = len(text.rstrip())
+    cursor = end
+    start = None
+    while cursor:
+        if text[cursor - 1] == ">":
+            depth = 1
+            cursor -= 1
+            while cursor and depth:
+                cursor -= 1
+                depth += (text[cursor] == ">") - (text[cursor] == "<")
+            if depth:
+                return None
+            cursor = len(text[:cursor].rstrip())
+        match = re.search(r"~?[A-Za-z_][\w.]*$", text[:cursor])
+        if match is None:
+            return None
+        start = match.start()
+        cursor = len(text[:start].rstrip())
+        if not text[:cursor].endswith("::"):
+            break
+        cursor = len(text[: cursor - 2].rstrip())
+    return (start, end) if start is not None else None
+
+
+def native_tag_names(text: str) -> Iterable[Tuple[str, str]]:
+    """Yield C/C++ tag spellings without collapsing template specializations."""
+    for match in re.finditer(r"\b(struct|union|enum)\s+", text):
+        start = end = match.end()
+        depth = 0
+        while end < len(text):
+            char = text[end]
+            if char == "<":
+                depth += 1
+            elif char == ">" and depth:
+                depth -= 1
+            elif not depth and not (char.isalnum() or char in "_:.~"):
+                break
+            end += 1
+        if end > start:
+            yield match[1], text[start:end]
+
+
+def native_namespace(namespace: str) -> str:
+    """Strip Ghidra's container annotations from a source namespace."""
+    namespace = re.sub(r" \(Ghidra(?:Class|Namespace)\)$", "", namespace)
+    namespace = namespace.removeprefix("<EXTERNAL>::")
+    return "" if namespace in ("Global", "<EXTERNAL>") else namespace
+
+
+def native_function_aliases(function: dict) -> Set[str]:
+    """Include Ghidra's qualified spelling as well as its short symbol name."""
+    name = function.get("name", "")
+    original = function.get("original_name", name)
+    aliases = {name, original, *function.get("aliases", [])} - {""}
+    # Ghidra's C printer replaces punctuation in native symbols. Radare2's
+    # synthetic sym./fcn. prefixes follow a separate normalization rule.
+    printed = (
+        re.sub(r"[^A-Za-z0-9_]", "_", original)
+        if "namespace" in function.get("provenance", {})
+        else original
+    )
+    if printed:
+        aliases.add(printed)
+    namespace = native_namespace(function.get("provenance", {}).get("namespace", ""))
+    if namespace and original:
+        aliases.add(f"{namespace}::{original}")
+        aliases.add(f"{namespace}::{printed}")
+    return aliases
+
+
+def prepare_import_symbols(imports: list, functions: list) -> Tuple[list, list]:
+    """Give uniquely identified C++ imports their own C names.
+
+    Two namespaces' 'read' methods must not collapse into one extern. An
+    Overloaded spellings require native addresses and consistent recovered
+    prototypes. Callers resolve them separately using native call edges.
+    """
+    from clawmark.reconstruction.writer import sanitize_c_identifier
+
+    def key(item: dict) -> Tuple[str, str]:
+        library = item.get("library", "")
+        namespace = native_namespace(library) if "::" in library else ""
+        return namespace, item.get("name", "")
+
+    counts = Counter(key(item) for item in imports)
+    prepared, targets = [], {}
+    for item in imports:
+        namespace, original = identity = key(item)
+        if not original or (not namespace and re.fullmatch(r"[A-Za-z_]\w*", original)):
+            prepared.append(item)
+            continue
+        if counts[identity] != 1:
+            prepared.append({**item, "unresolved_overload": True})
+            targets[identity] = None
+            continue
+        qualified = f"{namespace}::{original}" if namespace else original
+        digest = hashlib.sha256(qualified.encode()).hexdigest()[:12]
+        canonical = f"ghidra_import_{sanitize_c_identifier(qualified)}_{digest}"
+        prepared.append({**item, "c_name": canonical})
+        targets[identity] = canonical
+
+    overloads = _native_import_overloads(
+        functions, {identity for identity, name in targets.items() if name is None}
+    )
+    prepared.extend(overloads.values())
+    annotated = []
+    for function in functions:
+        target = function.get("thunk_target")
+        if function.get("is_import") and target and target.get("external"):
+            namespace = native_namespace(
+                function.get("provenance", {}).get("namespace", "")
+            )
+            identity = namespace, target["name"]
+            if identity in targets:
+                overload = overloads.get((*identity, target.get("address")), {})
+                canonical = targets[identity] or overload.get("c_name")
+                function = {
+                    **function,
+                    "thunk_target": {
+                        **target,
+                        "c_name": canonical,
+                        "unresolved_overload": canonical is None,
+                    },
+                }
+        annotated.append(function)
+    return prepared, annotated
+
+
+def _native_import_overloads(functions: list, identities: set) -> dict:
+    """Keep address-specific thunk prototypes only when all records agree."""
+    from clawmark.reconstruction.writer import sanitize_c_identifier
+
+    candidates = {}
+    for function in functions:
+        target = function.get("thunk_target") or {}
+        if not function.get("is_import") or not target.get("external"):
+            continue
+        provenance = function.get("provenance", {})
+        namespace = native_namespace(provenance.get("namespace", ""))
+        identity = namespace, target["name"]
+        if identity not in identities or not target.get("address"):
+            continue
+        original = function.get("original_name", function["name"])
+        signature = function.get("signature", "")
+        if not signature or provenance.get("signature_source", "DEFAULT") == "DEFAULT":
+            continue
+        pattern = re.compile(r"(?<![\w.])" + re.escape(original) + r"(?=\s*\()")
+        if len(pattern.findall(signature)) != 1:
+            continue
+        qualified = f"{namespace}::{target['name']}" if namespace else target["name"]
+        digest = hashlib.sha256(qualified.encode()).hexdigest()[:12]
+        canonical = (
+            f"ghidra_import_{sanitize_c_identifier(qualified)}_{digest}"
+            f"_at_{int(str(target['address']), 0):x}"
+        )
+        record = {
+            "name": canonical,
+            "c_name": canonical,
+            "original_name": target["name"],
+            "library": "<EXTERNAL>::" + namespace if namespace else "<EXTERNAL>",
+            "address": target["address"],
+            "signature": pattern.sub(canonical, signature),
+            "signature_source": provenance["signature_source"],
+            "prototype_source": "import_thunk",
+        }
+        candidates.setdefault((*identity, target["address"]), []).append(record)
+    return {
+        identity: records[0]
+        for identity, records in candidates.items()
+        if len({record["signature"] for record in records}) == 1
+    }
 
 
 class ReferenceMatcher:

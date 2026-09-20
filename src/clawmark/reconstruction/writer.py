@@ -61,8 +61,8 @@ C_KEYWORDS = {
     "__typeof__",
 }
 
-# These typedefs are emitted unconditionally by ``_generate_types_header`` and
-# therefore occupy C's ordinary identifier namespace in every reconstruction.
+# These typedefs are supplied by ``_generate_types_header`` and therefore
+# reserve C's ordinary identifier namespace in every reconstruction.
 # Reserve them before allocating recovered functions or global objects so a
 # binary symbol named ``uint32`` cannot create a conflicting declaration.
 BUILTIN_TYPE_NAMES = frozenset(
@@ -80,6 +80,8 @@ BUILTIN_TYPE_NAMES = frozenset(
         "ulong",
         "bool_t",
         "pointer",
+        "pointer32",
+        "pointer64",
         "code",
         "byte",
         "undefined",
@@ -540,6 +542,11 @@ DEFAULT_MIN_FUNCTION_SIZE = 0
 
 def _typedef_aliases(text: str) -> Set[str]:
     """Names introduced by a typedef, including pointer/function aliases."""
+    from clawmark.reconstruction.symbols import native_name_before
+
+    text = _masked_c_syntax(text)
+    # Pointer-relative annotations are Ghidra metadata, not function typedefs.
+    text = re.sub(r"\s+__\s*\(\(offset\([^()]*\)\)\)", "", text)
     if not text.lstrip().startswith("typedef"):
         return set()
     tail = text.rsplit("}", 1)[-1] if "}" in text else text
@@ -551,10 +558,20 @@ def _typedef_aliases(text: str) -> Set[str]:
             if match:
                 return {match.group(1)}
     aliases = set()
-    for declarator in tail.strip().rstrip(";").split(","):
-        match = re.search(r"\b([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$", declarator)
-        if match:
-            aliases.add(match.group(1))
+    # Commas inside templates and callback parameters do not separate aliases.
+    depth, start = 0, 0
+    tail = tail.strip().rstrip(";") + ","
+    for index, char in enumerate(tail):
+        if char in "(<[":
+            depth += 1
+        elif char in ")>]":
+            depth -= 1
+        elif char == "," and depth == 0:
+            declarator = re.sub(r"(?:\s*\[[^\]]*\])+$", "", tail[start:index])
+            span = native_name_before(declarator)
+            if span:
+                aliases.add(declarator[slice(*span)])
+            start = index + 1
     return aliases
 
 
@@ -578,9 +595,11 @@ def type_definition_key(definition: str) -> str:
     if aliases:
         return "typedef " + ",".join(sorted(aliases))
 
-    m = re.search(r"\b(struct|union|enum)\s+([A-Za-z_]\w*)", text)
-    if m:
-        return f"{m.group(1)} {m.group(2)}"
+    from clawmark.reconstruction.symbols import native_tag_names
+
+    tag = next(iter(native_tag_names(text)), None)
+    if tag:
+        return " ".join(tag)
 
     return " ".join(text.split())
 
@@ -597,9 +616,11 @@ def type_definition_names(definition: str) -> Set[str]:
     text = re.sub(r"//[^\n]*", " ", text)
     names: Set[str] = set()
 
-    tag = re.search(r"\b(struct|union|enum)\s+([A-Za-z_]\w*)", text)
+    from clawmark.reconstruction.symbols import native_tag_names
+
+    tag = next(iter(native_tag_names(text)), None)
     if tag and ("{" in text or not text.lstrip().startswith("typedef")):
-        names.add(f"{tag.group(1)} {tag.group(2)}")
+        names.add(" ".join(tag))
 
     body = re.search(r"\benum\b[^{]*\{(.*?)\}", text, re.DOTALL)
     if body:
@@ -781,16 +802,20 @@ class RenameMap:
                 original = item.get("original_name", name)
                 if isinstance(name, str) and isinstance(original, str):
                     identity_records.append((name, original, item.get("address")))
-                    self._native_aliases[name] = {
-                        name,
-                        original,
-                        *item.get("aliases", []),
-                    }
+                    from clawmark.reconstruction.symbols import native_function_aliases
+
+                    self._native_aliases[name] = native_function_aliases(item)
                     target = item.get("thunk_target")
-                    if item.get("is_import") and target and target.get("external"):
+                    if (
+                        item.get("is_import")
+                        and target
+                        and target.get("external")
+                        and not target.get("unresolved_overload")
+                    ):
                         for alias in self._native_aliases[name]:
                             self._thunk_aliases.setdefault(alias, set()).add(
-                                sanitize_c_identifier(target["name"])
+                                target.get("c_name")
+                                or sanitize_c_identifier(target["name"])
                             )
         else:
             for name in names:
@@ -979,7 +1004,7 @@ class RenameMap:
 
     def apply_function_renames(self, code: str) -> str:
         """Apply a lookup compiled once for each stable rename mapping."""
-        if not self.function_renames:
+        if not self.function_renames and not self._thunk_aliases:
             return code
         if self._function_cache is None:
             self._function_cache = self._compile_function_renames()
@@ -1225,8 +1250,21 @@ def _declarator_name_span(header: str, offset: int) -> Optional[Tuple[int, int]]
     dropping groups that follow a parenthesized declarator, and descending into
     that declarator — until an identifier sits directly in front of a group.
     """
+    from clawmark.reconstruction.symbols import native_name_before
+
     start, end = 0, len(header.rstrip())
     while start < end:
+        if header[end - 1] == "]":
+            # A returned pointer to an array ends after its extent, rather
+            # than after the function's parameter list: T (*f(args))[N].
+            depth, cursor = 1, end - 1
+            while cursor > start and depth:
+                cursor -= 1
+                depth += (header[cursor] == "]") - (header[cursor] == "[")
+            if depth:
+                return None
+            end = len(header[:cursor].rstrip())
+            continue
         if header[end - 1] != ")":
             return None
         open_paren = _matching_open_paren(header, end - 1)
@@ -1243,13 +1281,13 @@ def _declarator_name_span(header: str, offset: int) -> Optional[Tuple[int, int]]
         preceding = header[start:open_paren]
         # Decompilers can leave dotted symbols such as section..plt. Replace
         # the complete definition name, never only its last identifier.
-        match = re.search(r"([A-Za-z_][\w.]*)\s*$", preceding)
-        if match is not None and match.group(1) not in _DECLARATOR_SUFFIXES:
-            return offset + start + match.start(1), offset + start + match.end(1)
+        span = native_name_before(preceding)
+        if span is not None and preceding[slice(*span)] not in _DECLARATOR_SUFFIXES:
+            return offset + start + span[0], offset + start + span[1]
 
-        if match is not None:
+        if span is not None:
             # A trailing attribute or asm label rather than the declarator.
-            end = start + match.start(1)
+            end = start + span[0]
         else:
             # A parameter or result group trailing a parenthesized declarator.
             end = open_paren
@@ -1290,6 +1328,32 @@ def canonicalize_function_definition(code: str, canonical_name: str) -> str:
     span = _function_definition_name_span(code)
     if span is None:
         return code
+    # Ghidra can print an abstract pointer-to-array return type before the
+    # name: T (*)[N] f(args). Relocate that declarator without losing the
+    # pointed-to extent or changing the return type to a scalar pointer.
+    masked = _masked_c_syntax(code)
+    abstract = re.search(
+        r"\(\s*(\*+\s*)\)\s*((?:\[[^\[\]]+\]\s*)+)$", masked[: span[0]]
+    )
+    if abstract:
+        opening = span[1] + len(masked[span[1] :]) - len(masked[span[1] :].lstrip())
+        depth = 0
+        for cursor in range(opening, len(masked)):
+            if masked[cursor] == "(":
+                depth += 1
+            elif masked[cursor] == ")":
+                depth -= 1
+                if depth == 0:
+                    return (
+                        code[: abstract.start()]
+                        + "("
+                        + code[abstract.start(1) : abstract.end(1)]
+                        + canonical_name
+                        + code[span[1] : cursor + 1]
+                        + ")"
+                        + code[abstract.start(2) : abstract.end(2)]
+                        + code[cursor + 1 :]
+                    )
     return code[: span[0]] + canonical_name + code[span[1] :]
 
 
@@ -2161,6 +2225,16 @@ class ProjectWriter:
                 "typedef unsigned long      ulong;",
                 "typedef int                bool_t;",
                 "typedef void*              pointer;",
+                "/* Explicit-width pointers preserve address semantics and layout. */",
+                "#if defined(__clang__) || defined(_MSC_VER)",
+                "typedef void * __ptr32     pointer32;",
+                "typedef void * __ptr64     pointer64;",
+                "#elif UINTPTR_MAX == UINT32_MAX",
+                "typedef void *             pointer32;",
+                "#elif UINTPTR_MAX == UINT64_MAX",
+                "typedef void *             pointer64;",
+                "#endif",
+                "/* Other compilers leave unsupported pointer widths undeclared. */",
                 "typedef void               code;       /* Ghidra function-pointer target */",
                 "typedef unsigned char      byte;",
                 "typedef unsigned char      undefined;",
@@ -2376,10 +2450,10 @@ class ProjectWriter:
         # function signature never contains a semicolon, so the tail is it.
         head = head.rsplit(";", 1)[-1]
 
-        m = re.match(r"^(.*?)\b[A-Za-z_]\w*\s*(\(.*\))$", head)
-        if m and m.group(1).strip():
-            return_type = _ARRAY_RETURN_RE.sub(r"\1 *", m.group(1)).strip()
-            return f"{return_type} {display_name}{m.group(2)}"
+        head = _ARRAY_RETURN_RE.sub(r"\1 *", head).strip()
+        span = _declarator_name_span(head, 0)
+        if span and head[: span[0]].strip():
+            return head[: span[0]] + display_name + head[span[1] :]
         return f"void {display_name}(void)"
 
     @staticmethod
@@ -2708,7 +2782,13 @@ class Reconstructor:
         than one, leave the text unresolved rather than binding it to whichever
         duplicate happened to be emitted first.
         """
+        from clawmark.reconstruction.symbols import (
+            local_identifiers,
+            native_function_aliases,
+        )
+
         alias_owners: Dict[str, Set[str]] = {}
+        external_names = {}
         for item in functions:
             if not isinstance(item, dict):
                 continue
@@ -2716,10 +2796,18 @@ class Reconstructor:
             original = item.get("original_name", name)
             if not isinstance(name, str) or not isinstance(original, str):
                 continue
+            target = item.get("thunk_target") or {}
+            if (
+                item.get("is_import")
+                and target.get("external")
+                and target.get("c_name")
+            ):
+                external_names[name] = target["c_name"]
             for alias in (
                 original,
                 strip_r2_prefix(original),
                 sanitize_c_identifier(original),
+                *native_function_aliases(item),
             ):
                 if alias:
                     alias_owners.setdefault(alias, set()).add(name)
@@ -2732,14 +2820,20 @@ class Reconstructor:
 
         for caller, data in decompiled.items():
             called = set(call_graph.get(caller, []))
+            shadowed = local_identifiers(_masked_c_syntax(data["code"]))
             replacements: Dict[str, str] = {}
             for alias, owners in ambiguous.items():
-                targets = called & owners
-                if len(targets) != 1:
+                if alias in shadowed:
                     continue
-                target = next(iter(targets))
-                if target in decompiled:
-                    replacements[alias] = rename_map.default_function_name(target)
+                targets = called & owners
+                emitted = {
+                    rename_map.default_function_name(target)
+                    if target in decompiled
+                    else external_names.get(target)
+                    for target in targets
+                }
+                if len(emitted) == 1 and None not in emitted:
+                    replacements[alias] = next(iter(emitted))
             if not replacements:
                 continue
 

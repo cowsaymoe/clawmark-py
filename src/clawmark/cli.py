@@ -600,6 +600,11 @@ class ClawMarkAnalyzer:
             evidence=evidence,
             max_evidence_functions=max_evidence_functions,
         ):
+            if not no_upload:
+                print("ZeroPath scan skipped: reconstruction did not complete.")
+                report = os.path.join(output_dir, "RECONSTRUCTION_REPORT.md")
+                if os.path.isfile(report):
+                    print(f"See {report} for validation errors and coverage gaps.")
             return False
         if no_upload:
             print(f"Reconstruction retained at {output_dir}; upload disabled")

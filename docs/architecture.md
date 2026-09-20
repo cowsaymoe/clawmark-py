@@ -45,6 +45,7 @@ commands can use a project's `.env` outside this checkout.
 | File | Responsibility |
 |---|---|
 | [backends/base.py](../src/clawmark/backends/base.py) | Backend protocols and selection rules; Ghidra is the default. |
+| [backends/packing.py](../src/clawmark/backends/packing.py) | Bounded static detection of UPX-packed PE inputs before analysis or model work. |
 | [backends/radare2.py](../src/clawmark/backends/radare2.py) | All radare2 commands, boundary normalization, and deadlines. |
 | [backends/ghidra.py](../src/clawmark/backends/ghidra.py) | Worker lifecycle, RPC, version checks, and persistent native project identity. |
 | [backends/ghidra_worker.py](../src/clawmark/backends/ghidra_worker.py) | The isolated `python -m clawmark.backends.ghidra_worker` process that owns the JVM and native project. |
@@ -57,7 +58,8 @@ commands can use a project's `.env` outside this checkout.
 | [reconstruction/pipeline.py](../src/clawmark/reconstruction/pipeline.py) | Stage orchestration, opt-in naming, validation, bounded repairs, and publication. |
 | [reconstruction/writer.py](../src/clawmark/reconstruction/writer.py) | `Reconstructor`, `ProjectWriter`, `RenameMap`, C normalization, and source/header/build-file emission. |
 | [reconstruction/store.py](../src/clawmark/reconstruction/store.py) | Job SQLite store, content-addressed artifacts, locks, and atomic publication. Separate from the findings database. |
-| [reconstruction/symbols.py](../src/clawmark/reconstruction/symbols.py) | Native alias matching and C identifier references. |
+| [reconstruction/symbols.py](../src/clawmark/reconstruction/symbols.py) | Native alias matching, C++ namespaces/templates, and distinct imported function identities. |
+| [reconstruction/native_types.py](../src/clawmark/reconstruction/native_types.py) | Native type spelling, recorded opaque storage extents, and source-token type replacements. |
 | [reconstruction/context.py](../src/clawmark/reconstruction/context.py) | Reference indexing, bounded repair context, and dependency scheduling. |
 | [reconstruction/repair_guard.py](../src/clawmark/reconstruction/repair_guard.py) | Anchored edits and conservative operation-preservation checks. |
 | [reconstruction/manifest.py](../src/clawmark/reconstruction/manifest.py) | Mapping emitted functions and skipped coverage back to binary addresses. |

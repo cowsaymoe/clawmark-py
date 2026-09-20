@@ -1,9 +1,11 @@
 """Static Ghidra evidence export; imported only inside the isolated JVM worker."""
 
-from typing import Dict
+import hashlib
+import re
+from typing import Dict, Iterable, List
 
 
-EVIDENCE_SCHEMA = 1
+EVIDENCE_SCHEMA = 2
 MAX_OPERATIONS = 20000
 MAX_REFERENCES = 10000
 
@@ -149,6 +151,82 @@ def c_declaration(datatype, name: str = "", depth: int = 0) -> str:
     return f"{prefix}{datatype.getName()} {name}".strip()
 
 
+def source_type_tokens(tokens: Iterable, code: str) -> List[Dict]:
+    """Locate omitted native types using the decompiler's typed source tokens.
+
+    DataTypeWriter deliberately skips function definitions and dynamic strings.
+    Export only types actually printed in this function, with identities based
+    on both their native paths and declarations. Token positions distinguish two
+    types with the same spelling in one function.
+    """
+    from ghidra.app.decompiler import (
+        ClangFieldToken,
+        ClangFuncNameToken,
+        ClangLabelToken,
+        ClangToken,
+        ClangTypeToken,
+        ClangVariableToken,
+    )
+    from ghidra.program.model.data import AbstractStringDataType, FunctionDefinition
+    from ghidra.program.model.symbol import IllegalCharCppTransformer
+
+    transformer = IllegalCharCppTransformer()
+    cleaned_tokens = (
+        ClangFieldToken,
+        ClangFuncNameToken,
+        ClangLabelToken,
+        ClangTypeToken,
+        ClangVariableToken,
+    )
+    cursor, records = 0, {}
+    for token in tokens:
+        spelling = str(token.getText())
+        # Match DecompileResults' PrettyPrinter, including native names with
+        # spaces or punctuation (for example 'operator delete').
+        if (
+            isinstance(token, cleaned_tokens)
+            and token.getSyntaxType() != ClangToken.CONST_COLOR
+        ):
+            spelling = str(transformer.simplify(spelling))
+        if not spelling:
+            continue
+        position = code.find(spelling, cursor)
+        if position < 0 or code[cursor:position].strip():
+            raise ValueError("Decompiler type tokens do not match the printed source")
+        cursor = position + len(spelling)
+        if not isinstance(token, ClangTypeToken):
+            continue
+        datatype = token.getDataType()
+        if not isinstance(datatype, (AbstractStringDataType, FunctionDefinition)):
+            continue
+        native_path = str(datatype.getPathName())
+        base = (
+            datatype.getReplacementBaseType()
+            if isinstance(datatype, AbstractStringDataType)
+            else datatype
+        )
+        declaration = c_declaration(base, "native_type")
+        digest = hashlib.sha256(f"{native_path}\n{declaration}".encode()).hexdigest()[
+            :12
+        ]
+        alias = "ghidra_type_" + re.sub(r"\W", "_", spelling) + "_" + digest
+        key = (spelling, alias)
+        if key not in records:
+            records[key] = {
+                "source": spelling,
+                "path": native_path,
+                "alias": alias,
+                "declaration": f"typedef {c_declaration(base, alias)};",
+                "origin": "ghidra_type_token",
+                "certainty": "inferred",
+                "spans": [],
+            }
+        records[key]["spans"].append([position, cursor])
+    if code[cursor:].strip():
+        raise ValueError("Decompiler type tokens do not cover the printed source")
+    return list(records.values())
+
+
 def varnode_record(node) -> Dict:
     return {
         "kind": "constant"
@@ -185,7 +263,9 @@ def type_layouts(program) -> Dict:
     return result
 
 
-def function_evidence(program, function, result, *, normalized: bool = False) -> Dict:
+def function_evidence(
+    program, function, result, *, normalized: bool = False, source: str = ""
+) -> Dict:
     """Retain native sites and typed P-code operands without another decompile."""
     from ghidra.program.model.pcode import PcodeOp
 
@@ -339,6 +419,14 @@ def function_evidence(program, function, result, *, normalized: bool = False) ->
                         )
                         if call is not None:
                             call["source_token"] = str(token.getText())
+            if source:
+                try:
+                    packet["source_types"] = source_type_tokens(tokens, source)
+                    packet["source_sha256"] = hashlib.sha256(
+                        source.encode()
+                    ).hexdigest()
+                except (ValueError, AttributeError) as error:
+                    packet["gaps"].append({"kind": "type_export", "reason": str(error)})
     if normalized:
         blocks = list(high.getBasicBlocks())
         packet["cfg"] = [

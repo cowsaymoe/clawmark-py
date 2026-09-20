@@ -1,9 +1,11 @@
 """Backend and worker-boundary tests; opt into native tests with CLAWMARK_TEST_GHIDRA=1."""
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 import unittest
@@ -261,6 +263,93 @@ class BackendTests(unittest.TestCase):
     "Optional native integration; set CLAWMARK_TEST_GHIDRA=1",
 )
 class NativeGhidraTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("g++"), "C++ fixture compiler is required")
+    def test_cpp_template_method_exports_as_parseable_c(self):
+        from clawmark.reconstruction.writer import (
+            ProjectWriter,
+            canonicalize_function_definition,
+            clean_decompiler_output,
+            generate_intrinsics_header,
+        )
+        from clawmark.validation.target import (
+            compiler_flags,
+            find_clang,
+            rewrite_type_names,
+            type_namespace,
+        )
+
+        if not find_clang():
+            self.skipTest("Clang is required for target C validation")
+        with tempfile.TemporaryDirectory(prefix="clawmark-native-cpp-") as directory:
+            root = Path(directory)
+            source, binary = root / "fixture.cpp", root / "fixture.so"
+            source.write_text(
+                "namespace sample { template<class T> struct box { T value; "
+                "__attribute__((noinline)) T read(T delta) { return value + delta; } }; "
+                "box<int> stored{7}; }\n"
+                'extern "C" int exported(int value) { return sample::stored.read(value); }\n'
+            )
+            subprocess.run(
+                [
+                    "g++",
+                    "-shared",
+                    "-fPIC",
+                    "-g",
+                    "-O0",
+                    str(source),
+                    "-o",
+                    str(binary),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            backend = GhidraBackend(cache_dir=str(root / "cache"))
+            try:
+                backend.open_binary(str(binary))
+                function = next(
+                    item
+                    for item in backend.get_functions_list()
+                    if item["original_name"] == "read"
+                    and "box<int>" in item["provenance"]["namespace"]
+                )
+                code = backend.decompile_function(function["address"])
+                evidence = backend.get_function_evidence(function["address"])
+                self.assertEqual(
+                    evidence["source_sha256"], hashlib.sha256(code.encode()).hexdigest()
+                )
+                definitions, mapping = type_namespace(
+                    backend.get_detected_types(), [], backend.get_type_layouts()
+                )
+                info = backend.get_binary_info(str(binary))
+            finally:
+                backend.close()
+            normalized = canonicalize_function_definition(
+                rewrite_type_names(clean_decompiler_output(code), mapping),
+                "fixture_read",
+            )
+            writer = ProjectWriter(str(root), info)
+            (root / "types.h").write_text(
+                writer._generate_types_header([], definitions)
+            )
+            (root / "decompiler_intrinsics.h").write_text(generate_intrinsics_header())
+            (root / "check.c").write_text(
+                '#include "types.h"\n'
+                + writer._extract_prototype(normalized, "fixture_read")
+                + ";\n"
+                + normalized
+            )
+            checked = subprocess.run(
+                [
+                    find_clang(),
+                    *compiler_flags(info, clang=True),
+                    str(root / "check.c"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
     def test_static_extraction_project_reuse_locking_and_crash_recovery(self):
         with tempfile.TemporaryDirectory(
             prefix="clawmark-native-contract-"
@@ -285,51 +374,66 @@ class NativeGhidraTests(unittest.TestCase):
                 ],
                 check=True,
             )
-            first = GhidraBackend(cache_dir=str(root / "cache"))
-            second = GhidraBackend(cache_dir=str(root / "cache"))
-            try:
-                self.assertTrue(first.open_binary(str(binary)))
-                functions = first.get_functions_list()
-                target = next(
-                    item for item in functions if item["original_name"] == "copy_input"
-                )
-                self.assertEqual(target["address"], hex(target["offset"]))
-                self.assertTrue(target["ranges"])
-                code = first.decompile_function(target["address"])
-                self.assertIn("strcpy", code)
-                self.assertIn("return", code)
-                self.assertTrue(first.get_function_signature(target["address"]))
-                evidence = first.get_function_evidence(target["address"])
-                self.assertTrue(
-                    any(
-                        call.get("source_token") == "strcpy"
-                        for call in evidence["calls"]
-                    )
-                )
-                normalized = first.get_function_evidence(
-                    target["address"], normalized=True
-                )
-                self.assertTrue(normalized["cfg"])
-                self.assertTrue(normalized["operations"])
-                self.assertEqual(first.decompile_function(target["address"]), code)
-                self.assertEqual(first.get_binary_info(str(binary))["bits"], 64)
-                self.assertIn(target["name"], first.get_call_graph(functions))
-                marker = first.project_dir / "analysis-complete.json"
-                before = marker.stat().st_mtime_ns
-                self.assertTrue(json.loads(marker.read_text())["completed"])
-                with self.assertRaisesRegex(RuntimeError, "already has a writer"):
-                    second.open_binary(str(binary))
-                second.close()
-                first._terminate()  # Simulate a hard interruption after native analysis.
-                first.close()
-                self.assertTrue(second.open_binary(str(binary), deep=True))
-                self.assertEqual(second.project_dir, first.project_dir)
-                self.assertEqual(marker.stat().st_mtime_ns, before)
-                self.assertEqual(second.decompile_function(target["address"]), code)
-                self.assertTrue((second.project_dir / "recovered-types.h").is_file())
-            finally:
-                first.close()
-                second.close()
+            for cache_name, temporary_name in (
+                ("cache", "tmp"),
+                (".clawmark-cache", "tmp"),
+                (".workspace/cache", ".tmp"),
+                ("cache+data", "tmp"),
+            ):
+                temporary = root / temporary_name
+                temporary.mkdir(exist_ok=True)
+                with (
+                    self.subTest(cache=cache_name, tmpdir=temporary_name),
+                    patch.dict(os.environ, {"TMPDIR": str(temporary)}),
+                ):
+                    self.check_static_project(binary, root / cache_name)
+
+    def check_static_project(self, binary: Path, cache: Path):
+        first = GhidraBackend(cache_dir=str(cache))
+        second = GhidraBackend(cache_dir=str(cache))
+        try:
+            self.assertTrue(first.open_binary(str(binary)))
+            functions = first.get_functions_list()
+            target = next(
+                item for item in functions if item["original_name"] == "copy_input"
+            )
+            self.assertEqual(target["address"], hex(target["offset"]))
+            self.assertTrue(target["ranges"])
+            code = first.decompile_function(target["address"])
+            self.assertIn("strcpy", code)
+            self.assertIn("return", code)
+            self.assertTrue(first.get_function_signature(target["address"]))
+            evidence = first.get_function_evidence(target["address"])
+            self.assertTrue(
+                any(call.get("source_token") == "strcpy" for call in evidence["calls"])
+            )
+            normalized = first.get_function_evidence(target["address"], normalized=True)
+            self.assertTrue(normalized["cfg"])
+            self.assertTrue(normalized["operations"])
+            self.assertEqual(first.decompile_function(target["address"]), code)
+            self.assertEqual(first.get_binary_info(str(binary))["bits"], 64)
+            self.assertIn(target["name"], first.get_call_graph(functions))
+            marker = first.project_dir / "analysis-complete.json"
+            before = marker.stat().st_mtime_ns
+            self.assertTrue(json.loads(marker.read_text())["completed"])
+            self.assertTrue((first.project_dir / "program.gpr").is_file())
+            self.assertTrue((first.project_dir / "program.rep").is_dir())
+            with self.assertRaisesRegex(RuntimeError, "already has a writer"):
+                second.open_binary(str(binary))
+            second.close()
+            first._terminate()  # Simulate a hard interruption after native analysis.
+            first.close()
+            self.assertTrue(second.open_binary(str(binary), deep=True))
+            self.assertEqual(second.project_dir, first.project_dir)
+            self.assertEqual(marker.stat().st_mtime_ns, before)
+            self.assertEqual(second.decompile_function(target["address"]), code)
+            self.assertTrue((second.project_dir / "recovered-types.h").is_file())
+            second.close()
+            self.assertTrue((second.project_dir / "program.gpr").is_file())
+            self.assertTrue((second.project_dir / "program.rep").is_dir())
+        finally:
+            first.close()
+            second.close()
 
 
 if __name__ == "__main__":
