@@ -97,6 +97,118 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("include/functions.h:", output)
         self.assertIn("unknown type name", output)
 
+    def test_header_preflight_skips_naming_and_keeps_bounded_repairs(self):
+        backend = FakeBackend(
+            {"0x2000": "missing_t FUN_2000(int param_1) { return 0; }"}
+        )
+        provider = RecordingProvider()
+        result, _ = self.run_pipeline(
+            backend, AIAnalyzer(model_name="fixture", provider=provider)
+        )
+        self.assertFalse(result)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertTrue(
+            all("#ifndef" in call["messages"][0]["content"] for call in provider.calls)
+        )
+        record = self.manifest()
+        self.assertEqual(
+            record["naming"]["skip_reason"], "shared header preflight failed"
+        )
+        self.assertEqual(record["validation"]["files_checked"], 0)
+        self.assertEqual(record["coverage"]["parseable_functions"], 0)
+
+    def test_header_preflight_passes_before_naming_and_source_validation(self):
+        backend = FakeBackend(
+            {"0x2000": "int FUN_2000(int param_1) { return param_1; }"}
+        )
+        provider = RecordingProvider(
+            {
+                "functions": [
+                    {"id": "fcn.00002000", "function_name": "identity", "variables": []}
+                ]
+            }
+        )
+        events = []
+        original_validate = validator.validate_project
+
+        def checked(*args, **kwargs):
+            events.append("headers" if kwargs.get("headers_only") else "sources")
+            return original_validate(*args, **kwargs)
+
+        original_chat = provider.chat
+
+        def chat(**kwargs):
+            events.append("naming")
+            return original_chat(**kwargs)
+
+        with (
+            patch(
+                "clawmark.reconstruction.pipeline.validator.validate_project",
+                side_effect=checked,
+            ),
+            patch.object(provider, "chat", side_effect=chat),
+        ):
+            result, _ = self.run_pipeline(
+                backend,
+                AIAnalyzer(model_name="fixture", provider=provider),
+                no_rewrite=True,
+            )
+        self.assertTrue(result)
+        self.assertEqual(events, ["headers", "naming", "sources"])
+        self.assertEqual(self.manifest()["naming"]["functions_renamed"], 1)
+        self.assertEqual(self.manifest()["validation"]["files_checked"], 1)
+        self.assertIn("identity(", (self.output / "include/functions.h").read_text())
+
+    def test_typedef_and_enum_names_are_reserved_before_functions_and_suggestions(self):
+        class TypedBackend(FakeBackend):
+            def get_detected_types(self):
+                return [
+                    "typedef struct exception exception;",
+                    "struct exception { int value; };",
+                    "enum Status { status_value = 1 };",
+                ]
+
+            def get_functions_list(self):
+                return [
+                    {"name": name, "address": address, "size": len(self.codes[address])}
+                    for address, name in [
+                        ("0x1000", "exception"),
+                        ("0x2000", "fcn.00002000"),
+                    ]
+                ]
+
+        backend = TypedBackend(
+            {
+                "0x1000": "exception *exception(exception *this) { return this; }",
+                "0x2000": "exception *FUN_2000(exception *param_1) { return exception(param_1); }",
+            }
+        )
+        provider = RecordingProvider(
+            {
+                "functions": [
+                    {
+                        "id": "fcn.00002000",
+                        "function_name": "status_value",
+                        "variables": [],
+                    }
+                ]
+            }
+        )
+        result, _ = self.run_pipeline(
+            backend,
+            AIAnalyzer(model_name="fixture", provider=provider),
+            no_rewrite=True,
+        )
+        self.assertTrue(result, (self.output / "RECONSTRUCTION_REPORT.md").read_text())
+        self.assertEqual(self.manifest()["validation"]["type_errors"], 0)
+        declarations = (self.output / "include/functions.h").read_text()
+        self.assertRegex(declarations, r"exception\s*\*\s*exception_2\(")
+        self.assertNotIn("status_value(", declarations)
+        sources = "\n".join(
+            path.read_text() for path in (self.output / "src").glob("*.c")
+        )
+        self.assertIn("return exception_2(", sources)
+
     def test_packed_input_stops_before_native_analysis_or_model_work(self):
         self.binary.write_bytes(upx_pe_header())
         with self.assertLogs("clawmark.reconstruction.pipeline", level="ERROR") as logs:
@@ -154,7 +266,13 @@ class PipelineTests(unittest.TestCase):
             wraps=validator.validate_project,
         ) as validate:
             result, backend = self.run_pipeline(ai_factory=forbidden)
-        self.assertEqual(validate.call_count, 1)
+        self.assertEqual(
+            [
+                call.kwargs.get("headers_only", False)
+                for call in validate.call_args_list
+            ],
+            [True, False],
+        )
         self.assertTrue(result)
         self.assertEqual(backend.opens, 1)
         self.assertTrue(self.manifest()["coverage"]["complete"])
@@ -297,7 +415,13 @@ class PipelineTests(unittest.TestCase):
             wraps=validator.validate_project,
         ) as validate:
             result, _ = self.run_pipeline(backend, ai)
-        self.assertEqual(validate.call_count, 2)
+        self.assertEqual(
+            [
+                call.kwargs.get("headers_only", False)
+                for call in validate.call_args_list
+            ],
+            [True, False, False],
+        )
         self.assertTrue(result)
         self.assertEqual(len(provider.calls), 1)
         record = self.manifest()["functions"][0]
@@ -310,7 +434,13 @@ class PipelineTests(unittest.TestCase):
             wraps=validator.validate_project,
         ) as validate:
             result, _ = self.run_pipeline(backend, ai, resume=True)
-        self.assertEqual(validate.call_count, 2)
+        self.assertEqual(
+            [
+                call.kwargs.get("headers_only", False)
+                for call in validate.call_args_list
+            ],
+            [True, False, False],
+        )
         self.assertTrue(result)
         self.assertEqual(len(provider.calls), 1)
 

@@ -183,6 +183,29 @@ Inspect `REPAIR_PLAN.json` and the manifest's `repair_outcomes`: a request
 larger than `MAX_PROMPT_BYTES` is rejected before contacting a provider. Shared
 header failures should be fixed in deterministic export before increasing any
 model budget. Repairs cannot fill functions Ghidra failed to decompile.
+
+ClawMark preflights shared headers before spending requests on naming. A failed
+preflight skips naming for that invocation; bounded header repairs remain
+available when enabled. The naming report records `skip_reason`. On resume,
+compatible cached header repairs are checked before naming is allowed to start.
+Ghidra image-relative RTTI values retain their recorded integer widths, and
+array dimensions embedded in native field names are removed from C field names
+only when native array metadata establishes duplication. The original names
+remain in `EVIDENCE.json`, with `emitted_name` identifying corrected C fields.
+
+Odd integer values such as `undefined7` and `int7` use bit-precise `_BitInt`
+declarations on supporting compilers, preserving truncation and sign extension.
+These describe value widths; C object storage can include padding, so exported
+native byte storage keeps its separate recorded extent. Unknown `BADSPACEBASE`
+pointees remain incomplete, and unresolved register references remain visible.
+Plain Ghidra C retains hexadecimal operands on continuation lines; instruction
+address stripping is enabled only for radare2's `pdc` output.
+
+For a native decompilation timeout, a larger `GHIDRA_DECOMPILE_TIMEOUT` can be
+set for one invocation. This changes the function-extraction cache identity but
+can reuse the existing native analysis project. Retry locally with a zero model
+budget, then inspect coverage; a longer timeout does not guarantee recovery.
+
 When provider calls fail, the terminal and report show failed-attempt counts and
 the reason scheduling stopped. `RECONSTRUCTION_METRICS.json` retains individual
 attempts and exception types. Unknown usage remains unknown; a failed request

@@ -1,6 +1,7 @@
 """C++ spelling and native type identity regressions, with no model calls."""
 
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -21,8 +22,11 @@ from clawmark.reconstruction.writer import (
     Reconstructor,
     RenameMap,
     canonicalize_function_definition,
+    clean_decompiler_output,
     dedupe_type_definitions,
+    generate_intrinsics_header,
 )
+from clawmark.validation.source_evidence import source_layouts
 from clawmark.validation.target import (
     compiler_flags,
     find_clang,
@@ -52,6 +56,212 @@ def token_evidence(code: str, source: str, alias: str, declaration: str) -> dict
 
 
 class NativeTypeTests(unittest.TestCase):
+    def compile_types(self, declarations, assertions):
+        compiler = find_clang()
+        self.assertIsNotNone(
+            compiler, "Clang is required for native layout regressions"
+        )
+        checked = subprocess.run(
+            [
+                compiler,
+                *compiler_flags(
+                    {"architecture": "x86", "bits": 64, "format": "PE"}, clang=True
+                ),
+                "-x",
+                "c",
+                "-",
+            ],
+            input="#include <stdint.h>\n#include <stddef.h>\n"
+            + "\n".join(declarations)
+            + "\n"
+            + assertions,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_image_relative_aliases_keep_encoded_width_and_complete_identity(self):
+        first = "Base *32 __((image-base-relative))"
+        second = first + " *32 __((image-base-relative))"
+        wide = "Base *64 __((image-base-relative))"
+        definitions = [
+            "typedef struct Base Base;",
+            f"typedef Base *{first};",
+            f"typedef {first} *{second};",
+            f"typedef Base *{wide};",
+            f"struct Hierarchy {{ uint32_t prefix[3]; {second} bases; }};",
+            f"/* {first} */ typedef {wide} WideOffset;",
+        ]
+        layouts = {
+            "/Hierarchy": {
+                "name": "Hierarchy",
+                "size": 16,
+                "alignment": 4,
+                "fields": [{"name": "bases", "type": "/" + second, "size": 4}],
+            }
+        }
+        types, mapping = type_namespace(definitions, [], layouts)
+        self.assertEqual(len({mapping[first], mapping[second], mapping[wide]}), 3)
+        self.assertIn(f"/* {first} */", "\n".join(types))
+        self.compile_types(
+            types,
+            f'_Static_assert(sizeof({mapping[first]}) == 4, "inner offset");\n'
+            f'_Static_assert(sizeof({mapping[second]}) == 4, "outer offset");\n'
+            '_Static_assert(sizeof(WideOffset) == 8, "wide offset");\n'
+            '_Static_assert(sizeof(struct Hierarchy) == 16, "RTTI extent");\n'
+            '_Static_assert(offsetof(struct Hierarchy, bases) == 12, "RTTI field");\n'
+            '_Static_assert(_Alignof(struct Hierarchy) == 4, "RTTI alignment");',
+        )
+        # Older DataTypeWriter dedupe can discard the inner alias. Native
+        # fields and the surviving outer alias still establish both identities.
+        recovered, aliases = type_namespace(
+            definitions[:1] + definitions[2:], [], layouts
+        )
+        self.compile_types(
+            recovered, f'_Static_assert(sizeof({aliases[first]}) == 4, "inner");'
+        )
+        self.assertEqual(type_namespace(definitions, [], layouts), (types, mapping))
+
+    def test_image_relative_width_conflicting_with_native_storage_stays_unresolved(
+        self,
+    ):
+        name = "Base *32 __((image-base-relative))"
+        definitions = [f"typedef Base *{name};", f"struct Box {{ {name} value; }};"]
+        types, mapping = type_namespace(
+            definitions,
+            [],
+            {
+                "/Box": {
+                    "name": "Box",
+                    "fields": [{"name": "value", "type": "/" + name, "size": 8}],
+                }
+            },
+        )
+        self.assertNotIn(name, mapping)
+        self.assertIn(name, "\n".join(types))
+
+    def test_array_field_names_preserve_dos_layout_and_real_dimensions(self):
+        definitions = [
+            "struct Dos { unsigned char prefix[28]; uint16_t e_res[4][4]; "
+            "uint16_t oem[2]; uint16_t e_res2[10][10]; uint32_t e_lfanew; "
+            "unsigned char e_program[64]; };",
+            "struct Matrix { uint16_t matrix[4][4]; };",
+            "struct Natural { char prefix; uint32_t value; };",
+        ]
+        layouts = {
+            "/DOS/Dos": {
+                "name": "Dos",
+                "size": 128,
+                "alignment": 1,
+                "fields": [
+                    {"name": "e_res[4]", "type": "/word[4]", "size": 8, "offset": 28},
+                    {
+                        "name": "e_res2[10]",
+                        "type": "/word[10]",
+                        "size": 20,
+                        "offset": 40,
+                    },
+                ],
+            },
+            "/Matrix": {
+                "name": "Matrix",
+                "size": 32,
+                "alignment": 2,
+                "fields": [
+                    {"name": "matrix", "type": "/word[4][4]", "size": 32, "offset": 0}
+                ],
+            },
+        }
+        native = copy.deepcopy(layouts)
+        types, _ = type_namespace(definitions, [], layouts)
+        self.assertEqual(layouts["/DOS/Dos"]["fields"][0]["name"], "e_res[4]")
+        self.assertEqual(layouts["/DOS/Dos"]["fields"][0]["emitted_name"], "e_res")
+        self.assertEqual(layouts["/Matrix"], native["/Matrix"])
+        self.compile_types(
+            types,
+            '_Static_assert(sizeof(struct Dos) == 128, "native global storage extent");\n'
+            '_Static_assert(_Alignof(struct Dos) == 1, "native alignment");\n'
+            '_Static_assert(offsetof(struct Dos, e_res) == 28, "reserved");\n'
+            '_Static_assert(offsetof(struct Dos, e_res2) == 40, "reserved2");\n'
+            '_Static_assert(offsetof(struct Dos, e_lfanew) == 60, "PE offset");\n'
+            '_Static_assert(sizeof(struct Matrix) == 32, "real matrix");\n'
+            '_Static_assert(_Alignof(struct Natural) == 4, "packing is scoped");',
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "include").mkdir()
+            (root / "include/types.h").write_text(
+                "#include <stdint.h>\n" + "\n".join(types)
+            )
+            actual = source_layouts(
+                root,
+                {"architecture": "x86", "bits": 64, "format": "PE"},
+                find_clang(),
+                {},
+            )
+        report = quality_report(
+            {}, RenameMap(), {"layouts": actual}, {}, {"layouts": layouts}
+        )
+        self.assertEqual(report["layout_checks"][0]["status"], "pass")
+        # A matching-looking spelling alone cannot establish the native shape.
+        native["/DOS/Dos"]["fields"][0]["type"] = "/word[4][4]"
+        uncertain, _ = type_namespace(definitions, [], native)
+        self.assertIn("e_res[4][4]", "\n".join(uncertain))
+
+    def test_odd_native_integer_values_keep_truncation_sign_and_intrinsics(self):
+        writer = ProjectWriter(
+            "/unused",
+            {
+                "architecture": "x86",
+                "bits": 64,
+                "format": "PE",
+                "abi": {"pointer_size": 8},
+            },
+        )
+        header = writer._generate_types_header([]).replace(
+            '#include "decompiler_intrinsics.h"', generate_intrinsics_header()
+        )
+        assertions = []
+        for width in (3, 5, 6, 7):
+            mask = (1 << (8 * width)) - 1
+            assertions.extend(
+                [
+                    f'_Static_assert((uint{width})UINT64_MAX == {mask}ULL, "unsigned truncation");',
+                    f'_Static_assert((undefined{width})UINT64_MAX == {mask}ULL, "undefined truncation");',
+                    f'_Static_assert((int{width}){mask}ULL == -1, "native sign bit");',
+                ]
+            )
+        assertions.extend(
+            [
+                '_Static_assert(CONCAT71(0x11223344556677ULL, 0x88) == 0x1122334455667788ULL, "concat high");',
+                '_Static_assert(CONCAT17(0x11, 0x22334455667788ULL) == 0x1122334455667788ULL, "concat low");',
+                '_Static_assert(CONCAT12(0xff, 0xffff) == 0xffffff, "24-bit concat");',
+                '_Static_assert(SUB87(0x1122334455667788ULL, 1) == 0x11223344556677ULL, "56-bit slice");',
+                '_Static_assert(ZEXT78((int7)-1) == 0xffffffffffffffULL, "zero extend");',
+                '_Static_assert(SEXT78((uint7)0xffffffffffffffULL) == -1, "sign extend");',
+                "BADSPACEBASE *unknown_base(void *address) { return (BADSPACEBASE *)address; }",
+            ]
+        )
+        self.compile_types([header], "\n".join(assertions))
+
+    def test_hexadecimal_continuation_operands_are_not_address_annotations(self):
+        code = (
+            "unsigned calculate(unsigned value) {\n"
+            "  return (value *\n"
+            "          0x137f ^ value) +\n"
+            "          0x605e;\n"
+            "}\n"
+        )
+        self.assertEqual(clean_decompiler_output(code), code)
+        self.compile_types([], clean_decompiler_output(code))
+        self.assertEqual(
+            clean_decompiler_output(
+                "0x00401000  return 0; 0x00401004", address_annotations=True
+            ),
+            "return 0;",
+        )
+
     def test_template_specializations_and_pointer_aliases_are_distinct(self):
         definitions = [
             "typedef struct pair<char, box<int>> pair<char, box<int>>, *Ppair<char, box<int>>;",

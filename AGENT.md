@@ -60,10 +60,24 @@ directory. Historical JSON reports retain their measured paths and hashes.
 
 `Reconstructor.run()` delegates to `ReconstructionPipeline.run()`. Its numbered
 stages are: extract/cache immutable facts -> normalize identities/declarations ->
-batched naming (unless disabled) -> emit C and reuse accepted repairs -> validate
-headers then sources and evidence -> optional bounded native evidence -> bounded
+emit C and preflight shared headers -> batched naming when headers pass -> reuse
+accepted body repairs and validate sources/evidence -> optional native evidence -> bounded
 diagnostic repairs -> publish provenance, coverage, quality, plan, status, and
 usage. Keep these stage comments accurate when changing the flow.
+
+Shared-header preflight precedes naming requests. Failed or unavailable preflight
+skips naming for that invocation while retaining bounded header repairs and honest
+coverage reporting. Native image-relative type aliases preserve their encoded
+integer widths. Array field names containing dimensions are normalized only when
+native type evidence establishes duplication; original field names remain in the
+evidence alongside optional `emitted_name` metadata for layout checks.
+
+Keep hexadecimal operands in plain C, including at the start of continuation
+lines. Address annotation removal is specific to `pdc`. Odd Ghidra integer
+aliases and slicing/concatenation helpers preserve value bits with `_BitInt`;
+do not substitute those padded C value types for recorded native byte storage.
+An opaque `BADSPACEBASE` declaration does not resolve the associated register
+or establish a stack-frame binding.
 
 `--plan-only` skips provider creation, naming, and repairs while emitting and
 validating deterministic C. `--evidence selective` requests bounded additional

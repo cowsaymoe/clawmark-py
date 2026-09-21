@@ -268,6 +268,12 @@ native function names are preserved. Claude Code and Codex handle a whole batch
 in one CLI invocation; API providers receive the same structured request.
 `--no-rename` disables naming. See [naming and batch limits](docs/guides/NAMING.md).
 
+Shared headers are validated before naming requests. If this preflight fails or
+no compiler is available, naming is skipped for that invocation and the reason
+is recorded in the reports. Configured header repairs can still run within the
+shared request budget. A header-only check never establishes source coverage;
+the final export must pass source validation and the coverage gate as well.
+
 Repairs default to `auto`, one worker, and at most 100 shared provider attempts
 per invocation, including naming and retries. A function/dependency revision
 gets at most two repair rounds across resumes. Complete requests are capped at

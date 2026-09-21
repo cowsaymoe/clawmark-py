@@ -259,8 +259,11 @@ def quality_report(
                 actual["size"] == expected["size"]
                 and actual["alignment"] == expected["alignment"]
                 and all(
-                    field["name"] in actual["fields"]
-                    and actual["fields"][field["name"]]["offset"] == field["offset"]
+                    field.get("emitted_name", field["name"]) in actual["fields"]
+                    and actual["fields"][field.get("emitted_name", field["name"])][
+                        "offset"
+                    ]
+                    == field["offset"]
                     for field in expected["fields"]
                 )
             )

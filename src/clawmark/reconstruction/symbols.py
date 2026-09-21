@@ -39,7 +39,17 @@ def native_name_before(text: str) -> Optional[Tuple[int, int]]:
 def native_tag_names(text: str) -> Iterable[Tuple[str, str]]:
     """Yield C/C++ tag spellings without collapsing template specializations."""
     for match in re.finditer(r"\b(struct|union|enum)\s+", text):
-        start = end = match.end()
+        start = match.end()
+        # GNU attributes can precede a tag. Do not mistake the annotation for
+        # the identity when normalized native records carry explicit packing.
+        while attribute := re.match(r"(?:__attribute__|__declspec)\s*\(", text[start:]):
+            cursor = start + attribute.end()
+            depth = 1
+            while cursor < len(text) and depth:
+                depth += (text[cursor] == "(") - (text[cursor] == ")")
+                cursor += 1
+            start = cursor + len(text[cursor:]) - len(text[cursor:].lstrip())
+        end = start
         depth = 0
         while end < len(text):
             char = text[end]

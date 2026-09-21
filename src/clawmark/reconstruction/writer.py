@@ -65,6 +65,8 @@ C_KEYWORDS = {
 # reserve C's ordinary identifier namespace in every reconstruction.
 # Reserve them before allocating recovered functions or global objects so a
 # binary symbol named ``uint32`` cannot create a conflicting declaration.
+_ODD_INT_WIDTHS = (3, 5, 6, 7)
+
 BUILTIN_TYPE_NAMES = frozenset(
     {
         "uint8",
@@ -93,6 +95,12 @@ BUILTIN_TYPE_NAMES = frozenset(
         "float4",
         "float8",
         "float10",
+        "BADSPACEBASE",
+    }
+    | {
+        f"{prefix}{width}"
+        for prefix in ("int", "uint", "undefined")
+        for width in _ODD_INT_WIDTHS
     }
 )
 
@@ -1401,7 +1409,9 @@ def filter_variable_renames(code: str, proposed: Dict[str, str]) -> Dict[str, st
     return safe
 
 
-def clean_decompiler_output(code: str, str_map: Dict[str, str] = None) -> str:
+def clean_decompiler_output(
+    code: str, str_map: Dict[str, str] = None, *, address_annotations: bool = False
+) -> str:
     """Clean up radare2 / Ghidra decompiler artifacts to produce cleaner C code.
 
     The goal is output that reads as close to hand-written C as possible so
@@ -1411,6 +1421,8 @@ def clean_decompiler_output(code: str, str_map: Dict[str, str] = None) -> str:
         code: Raw decompiler output.
         str_map: Optional ``{flag_name: literal}`` mapping used to resolve
             ``str.XXX`` references back to their true contents.
+        address_annotations: Explicitly enable pdc's instruction-address format.
+            Plain C may start continuation lines with hexadecimal operands.
     """
     lines = code.split("\n")
     cleaned: List[str] = []
@@ -1435,9 +1447,10 @@ def clean_decompiler_output(code: str, str_map: Dict[str, str] = None) -> str:
 
         # ── Address / hex annotations ──────────────────────────────────
         # Leading address annotations "0x00401234  code…"
-        line = re.sub(r"^\s*0x[0-9a-fA-F]+\s+", "", line)
-        # Trailing r2 address comments  ";  0x401234"
-        line = re.sub(r"\s*;\s*0x[0-9a-fA-F]+\s*$", "", line)
+        if address_annotations:
+            line = re.sub(r"^\s*0x[0-9a-fA-F]+\s+", "", line)
+            # Keep the statement terminator before a trailing pdc address.
+            line = re.sub(r";\s*0x[0-9a-fA-F]+\s*$", ";", line)
 
         # ── Minor cosmetic fixes ───────────────────────────────────────
         cleaned.append(line)
@@ -1501,6 +1514,13 @@ _INT_WIDTHS = (1, 2, 4, 8)
 INTRINSICS_HEADER_NAME = "decompiler_intrinsics.h"
 
 
+def _intrinsic_integer_type(width: int, *, signed: bool = False) -> str:
+    """Match the value width of P-code slices without widening odd integers."""
+    if width in _INT_WIDTHS:
+        return f"{'' if signed else 'u'}int{width * 8}_t"
+    return f"{'signed' if signed else 'unsigned'} _BitInt({width * 8})"
+
+
 def generate_intrinsics_header() -> str:
     """Emit declarations for the helper intrinsics Ghidra's decompiler uses.
 
@@ -1558,40 +1578,40 @@ def generate_intrinsics_header() -> str:
     lines.append("")
 
     lines.append("/* Concatenate a high and low part into a wider value */")
-    for hi in _INT_WIDTHS:
-        for lo in _INT_WIDTHS:
+    for hi in range(1, 9):
+        for lo in range(1, 9):
             total = hi + lo
-            if total not in _INT_WIDTHS:
+            if total > 8:
                 continue
-            wide = f"uint{total * 8}_t"
+            wide = _intrinsic_integer_type(total)
             lines.append(
                 f"#define CONCAT{hi}{lo}(hi, lo) "
-                f"((({wide})(uint{hi * 8}_t)(hi) << {lo * 8}) | "
-                f"({wide})(uint{lo * 8}_t)(lo))"
+                f"((({wide})({_intrinsic_integer_type(hi)})(hi) << {lo * 8}) | "
+                f"({wide})({_intrinsic_integer_type(lo)})(lo))"
             )
     lines.append("")
 
     lines.append("/* Extract 'n' bytes from a wider value at a byte offset */")
-    for src in _INT_WIDTHS:
-        for dst in _INT_WIDTHS:
+    for src in range(1, 9):
+        for dst in range(1, 9):
             if dst >= src:
                 continue
             lines.append(
                 f"#define SUB{src}{dst}(v, off) "
-                f"((uint{dst * 8}_t)((uint{src * 8}_t)(v) >> ((off) * 8)))"
+                f"(({_intrinsic_integer_type(dst)})(({_intrinsic_integer_type(src)})(v) >> ((off) * 8)))"
             )
     lines.append("")
 
     lines.append("/* Zero- and sign-extension */")
-    for src in _INT_WIDTHS:
-        for dst in _INT_WIDTHS:
+    for src in range(1, 9):
+        for dst in range(1, 9):
             if dst <= src:
                 continue
             lines.append(
-                f"#define ZEXT{src}{dst}(v) ((uint{dst * 8}_t)(uint{src * 8}_t)(v))"
+                f"#define ZEXT{src}{dst}(v) (({_intrinsic_integer_type(dst)})({_intrinsic_integer_type(src)})(v))"
             )
             lines.append(
-                f"#define SEXT{src}{dst}(v) ((int{dst * 8}_t)(int{src * 8}_t)(v))"
+                f"#define SEXT{src}{dst}(v) (({_intrinsic_integer_type(dst, signed=True)})({_intrinsic_integer_type(src, signed=True)})(v))"
             )
     lines.append("")
 
@@ -2258,6 +2278,8 @@ class ProjectWriter:
                 "typedef unsigned short     undefined2;",
                 "typedef unsigned int       undefined4;",
                 "typedef unsigned long long undefined8;",
+                "/* Unknown native address-space base; no pointee layout is inferred. */",
+                "typedef struct BADSPACEBASE BADSPACEBASE;",
                 "typedef unsigned short     ushort;",
                 # Deliberately no uint1/uint4/int1/int4 here: the aliases above
                 # already use the 8/16/32/64 bit-width spelling, and adding a
@@ -2271,7 +2293,24 @@ class ProjectWriter:
             ]
         )
 
-        # ── #define macros inferred by AI ──────────────────────────────
+        # Bit-precise aliases describe values, not native storage allocations.
+        lines.extend(
+            [
+                "/* Odd native integer value widths. Object storage can include padding;",
+                "   native byte-storage declarations retain their separate extents. */",
+                "#if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 56",
+            ]
+        )
+        for width in _ODD_INT_WIDTHS:
+            lines.extend(
+                [
+                    f"typedef unsigned _BitInt({width * 8}) uint{width}, undefined{width};",
+                    f"typedef signed _BitInt({width * 8}) int{width};",
+                ]
+            )
+        lines.extend(["#endif", ""])
+
+        # Model-supplied macros follow the deterministic type declarations.
         defined_names: Set[str] = set()
         if ai_defines:
             lines.append("/* Constants inferred during reconstruction */")

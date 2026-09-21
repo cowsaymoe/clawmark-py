@@ -46,7 +46,7 @@ from clawmark.reconstruction.repair_guard import preserves_operations
 from clawmark.reconstruction.naming import NamingLimits, NamingPass
 
 
-PIPELINE_VERSION = 8
+PIPELINE_VERSION = 10
 EXTRACTION_SCHEMA = 2
 
 
@@ -338,21 +338,58 @@ class ReconstructionPipeline:
                     for name in group
                 }
                 self.naming_summary = {"enabled": rename and not plan_only}
-                if rename and decompiled and not plan_only:
-                    with self.ledger.stage("naming"):
-                        self._rename(decompiled, rename_map, extracted, llm_workers)
 
-                # Step 3: emit deterministic C and reuse accepted body repairs.
+                # Step 3: emit native declarations and preflight shared headers.
                 with self.ledger.stage("emission"):
                     self._emit(output)
                     self._restore_header_repairs(output)
+                with self.ledger.stage("preflight"):
+                    preflight = self._validate(output, headers_only=True)
+                    if self.header_overrides:
+                        self.quality = self._quality(output, preflight)
+                        preflight = self._recheck_restored_repairs(
+                            output, preflight, headers_only=True
+                        )
+
+                # Step 4: spend naming requests only after shared headers pass.
+                if rename and decompiled and not plan_only:
+                    if preflight is not None and preflight.is_parseable:
+                        before_naming = {
+                            name: body["renamed_code"]
+                            for name, body in decompiled.items()
+                        }
+                        with self.ledger.stage("naming"):
+                            self._rename(decompiled, rename_map, extracted, llm_workers)
+                        if any(
+                            body["renamed_code"] != before_naming[name]
+                            for name, body in decompiled.items()
+                        ):
+                            # A repaired prototype belongs to its original header
+                            # revision. Reload repairs against the renamed export.
+                            self.header_overrides = {}
+                            with self.ledger.stage("emission"):
+                                self._emit(output)
+                                self._restore_header_repairs(output)
+                    else:
+                        reason = (
+                            "shared header preflight failed"
+                            if preflight is not None
+                            else "shared header preflight unavailable: no C compiler"
+                        )
+                        self.naming_summary["skip_reason"] = reason
+                        self.repair_notes.append(
+                            {"status": "naming_skipped", "reason": reason}
+                        )
+                        print(f"Naming skipped: {reason}.")
+
+                # Step 5: restore body repairs and validate sources and evidence.
+                with self.ledger.stage("emission"):
                     self._restore_body_repairs()
                     # Header repairs are already written by their restore
                     # method. Regenerate sources only if a body actually changed.
                     if any(data.get("was_rewritten") for data in decompiled.values()):
                         self._emit(output)
 
-                # Step 4: validate shared headers first, then translation units.
                 with self.ledger.stage("validation"):
                     report = self._validate(output)
                     self.quality = self._quality(output, report)
@@ -362,7 +399,7 @@ class ReconstructionPipeline:
                 with self.ledger.stage("evidence"):
                     self._selective_evidence(str(source))
 
-                # Step 5: bounded repairs, with candidate validation before commit.
+                # Step 6: bounded repairs, with candidate validation before commit.
                 if (
                     repair
                     and not plan_only
@@ -373,7 +410,7 @@ class ReconstructionPipeline:
                     with self.ledger.stage("repair"):
                         report = self._repair(output, report, llm_workers)
 
-                # Step 6: publish provenance, coverage, diagnostics, and usage.
+                # Step 7: publish provenance, coverage, diagnostics, and usage.
                 with self.ledger.stage("reporting"):
                     self.quality = self._quality(output, report)
                     atomic_json(output / "QUALITY_REPORT.json", self.quality)
@@ -658,6 +695,7 @@ class ReconstructionPipeline:
             RenameMap,
             canonicalize_function_definition,
             clean_decompiler_output,
+            type_definition_names,
         )
 
         key = fingerprint(
@@ -694,6 +732,7 @@ class ReconstructionPipeline:
                                 data["code"], data.get("evidence", {}), call_targets
                             ),
                             extracted["str_map"],
+                            address_annotations=extracted["decompiler"] == "pdc",
                         ),
                         extracted.get("type_renames", {}),
                     ),
@@ -724,6 +763,12 @@ class ReconstructionPipeline:
             ]
         )
         rename_map.reserve_identifiers(BUILTIN_TYPE_NAMES)
+        rename_map.reserve_identifiers(
+            name
+            for definition in extracted["types"]
+            for name in type_definition_names(definition)
+            if re.fullmatch(r"[A-Za-z_]\w*", name)
+        )
         rename_map.reserve_identifiers(
             record["alias"]
             for body in extracted["bodies"].values()
@@ -835,7 +880,11 @@ class ReconstructionPipeline:
         )
 
     def _recheck_restored_repairs(
-        self, output: Path, candidate_report: Optional[validator.ValidationReport]
+        self,
+        output: Path,
+        candidate_report: Optional[validator.ValidationReport],
+        *,
+        headers_only: bool = False,
     ) -> Optional[validator.ValidationReport]:
         repaired = {
             name: body["renamed_code"]
@@ -850,7 +899,7 @@ class ReconstructionPipeline:
             self.decompiled[name]["renamed_code"] = self.original_bodies[name]
         self.header_overrides = {}
         self._emit(output)
-        baseline_report = self._validate(output)
+        baseline_report = self._validate(output, headers_only=headers_only)
         baseline = self._quality(output, baseline_report)
         compatible = mismatch_keys(candidate_quality) <= mismatch_keys(baseline)
         if candidate_report is None or baseline_report is None:
@@ -874,7 +923,8 @@ class ReconstructionPipeline:
             )
         self._emit(output)
         self.quality = candidate_quality if compatible else baseline
-        self._refresh_dependencies()
+        if not headers_only:
+            self._refresh_dependencies()
         return candidate_report if compatible else baseline_report
 
     def _selective_evidence(self, source: str) -> None:
@@ -1155,9 +1205,13 @@ class ReconstructionPipeline:
                 self.header_overrides[relative] = candidate
                 path.write_text(candidate, encoding="utf-8")
 
-    def _validate(self, output: Path) -> Optional[validator.ValidationReport]:
+    def _validate(
+        self, output: Path, *, headers_only: bool = False
+    ) -> Optional[validator.ValidationReport]:
         try:
-            return validator.validate_project(str(output), store=self.store)
+            return validator.validate_project(
+                str(output), store=self.store, headers_only=headers_only
+            )
         except validator.CompilerNotFound:
             return None
 

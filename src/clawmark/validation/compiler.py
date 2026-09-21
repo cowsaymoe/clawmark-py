@@ -169,8 +169,13 @@ def _blocking_diagnostic(file: str, project_dir: str, message: str) -> Diagnosti
     )
 
 
-def validate_project(project_dir: str, *, store=None) -> ValidationReport:
-    """Syntax-check every source file in a reconstructed project.
+def validate_project(
+    project_dir: str, *, store=None, headers_only: bool = False
+) -> ValidationReport:
+    """Syntax-check shared headers, optionally continuing through source files.
+
+    Header preflight shares the ordinary per-file cache, but never counts
+    function bodies as checked or promotes a project to complete coverage.
 
     Raises:
         CompilerNotFound: when no C compiler is installed. Callers that treat
@@ -191,7 +196,7 @@ def validate_project(project_dir: str, *, store=None) -> ValidationReport:
     sources, include_dir = _collect_sources(project_dir)
     diagnostics: List[Diagnostic] = []
 
-    if not sources:
+    if not sources and not headers_only:
         diagnostics.append(
             _blocking_diagnostic(
                 "<project>", project_dir, "no C source files found to validate"
@@ -210,7 +215,7 @@ def validate_project(project_dir: str, *, store=None) -> ValidationReport:
         str(Path(path).relative_to(project_dir)): file_hash(path) for path in headers
     }
     identity = compiler_identity(compiler) if store else None
-    for source in [*headers, *sources]:
+    for source in [*headers, *([] if headers_only else sources)]:
         key = fingerprint(
             [
                 3,
