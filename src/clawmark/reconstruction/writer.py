@@ -548,6 +548,29 @@ READ_ONLY_SECTIONS = (".rodata", ".rdata", ".text", ".init", ".fini")
 DEFAULT_MIN_FUNCTION_SIZE = 0
 
 
+def _masked_template_arguments(text: str) -> str:
+    """Blank balanced template argument lists, preserving offsets.
+
+    A C++ specialization carries parentheses and commas inside its arguments,
+    as in ``CAutoPtr<char*,&void __cdecl Free(char*)>``. Those must not be read
+    as a function declarator or as a declarator separator. Unbalanced ``<`` is
+    left alone so an array bound or comparison is never masked.
+    """
+    masked = list(text)
+    depth, start = 0, 0
+    for index, char in enumerate(text):
+        if char == "<":
+            if not depth:
+                start = index
+            depth += 1
+        elif char == ">" and depth:
+            depth -= 1
+            if not depth:
+                for position in range(start + 1, index):
+                    masked[position] = "_"
+    return "".join(masked) if not depth else text
+
+
 def _typedef_aliases(text: str) -> Set[str]:
     """Names introduced by a typedef, including pointer/function aliases."""
     from clawmark.reconstruction.symbols import native_name_before
@@ -559,9 +582,12 @@ def _typedef_aliases(text: str) -> Set[str]:
         return set()
     tail = text.rsplit("}", 1)[-1] if "}" in text else text
     if "}" not in text:
-        pointer = re.search(r"^[^(]*\(\s*\*\s*([A-Za-z_]\w*)\s*\)", text)
-        parenthesized = re.search(r"^[^(]*\(\s*([A-Za-z_]\w*)\s*\)\s*\(", text)
-        direct = re.search(r"^\s*typedef\s+.+?\b([A-Za-z_]\w*)\s*\(", text)
+        # Match the function-typedef shapes against template-free text, so a
+        # specialization's own parentheses cannot be mistaken for one.
+        shapes = _masked_template_arguments(text)
+        pointer = re.search(r"^[^(]*\(\s*\*\s*([A-Za-z_]\w*)\s*\)", shapes)
+        parenthesized = re.search(r"^[^(]*\(\s*([A-Za-z_]\w*)\s*\)\s*\(", shapes)
+        direct = re.search(r"^\s*typedef\s+.+?\b([A-Za-z_]\w*)\s*\(", shapes)
         for match in (pointer, parenthesized, direct):
             if match:
                 return {match.group(1)}

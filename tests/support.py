@@ -24,6 +24,72 @@ def upx_pe_header() -> bytes:
     return bytes(header)
 
 
+def codeview_pe(
+    guid: bytes = bytes(range(16)),
+    age: int = 1,
+    name: bytes = b"sample.pdb",
+    signature: bytes = b"RSDS",
+    magic: int = 0x20B,
+    directory_entries: int = 1,
+) -> bytes:
+    """Synthetic PE headers carrying a CodeView debug record and no code."""
+    image = bytearray(0x800)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 60, 128)
+    image[128:132] = b"PE\0\0"
+    struct.pack_into("<H", image, 134, 1)  # one section
+    optional_size = 240 if magic == 0x20B else 224
+    struct.pack_into("<H", image, 148, optional_size)
+    optional = 152
+    struct.pack_into("<H", image, optional, magic)
+    counts, directory = (
+        (optional + 108, optional + 112)
+        if magic == 0x20B
+        else (optional + 92, optional + 96)
+    )
+    struct.pack_into("<I", image, counts, 16)
+    record_bytes = 24 + len(name) + 1
+    debug_size = 28 * max(directory_entries, 1)
+    struct.pack_into("<II", image, directory + 6 * 8, 0x1000, debug_size)
+
+    sections = 128 + 24 + optional_size
+    image[sections : sections + 6] = b".rdata"
+    struct.pack_into("<I", image, sections + 8, 0x200)  # VirtualSize
+    struct.pack_into("<I", image, sections + 12, 0x1000)  # VirtualAddress
+    struct.pack_into("<I", image, sections + 16, 0x200)  # SizeOfRawData
+    struct.pack_into("<I", image, sections + 20, 0x400)  # PointerToRawData
+
+    for index in range(max(directory_entries, 1)):
+        entry = 0x400 + index * 28
+        payload = 0x500 + index * 0x40
+        struct.pack_into("<I", image, entry + 12, 2)  # IMAGE_DEBUG_TYPE_CODEVIEW
+        struct.pack_into("<I", image, entry + 16, record_bytes)
+        struct.pack_into("<I", image, entry + 20, 0x1100 + index * 0x40)
+        struct.pack_into("<I", image, entry + 24, payload)
+        image[payload : payload + 4] = signature
+        # Later records get a different GUID so disagreement is detectable.
+        image[payload + 4 : payload + 20] = bytes((byte + index) % 256 for byte in guid)
+        struct.pack_into("<I", image, payload + 20, age)
+        image[payload + 24 : payload + 24 + len(name)] = name
+    return bytes(image)
+
+
+def pdb7_file(guid: bytes = bytes(range(16)), age: int = 1) -> bytes:
+    """A minimal MSF 7.00 container whose stream 1 carries GUID and age."""
+    block = 512
+    image = bytearray(block * 5)
+    image[:32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00"
+    directory_bytes = 16
+    struct.pack_into("<IIIIII", image, 32, block, 1, 5, directory_bytes, 0, 2)
+    # Stream directory: two streams, the second holding the PDB info stream.
+    struct.pack_into("<IIII", image, block * 1, 2, 0, 28, 3)
+    struct.pack_into("<I", image, block * 2, 1)  # block map -> directory block
+    struct.pack_into("<II", image, block * 3, 20000404, 0)  # version, signature
+    struct.pack_into("<I", image, block * 3 + 8, age)
+    image[block * 3 + 12 : block * 3 + 28] = guid
+    return bytes(image)
+
+
 class FakeBackend:
     def __init__(self, codes=None):
         self.codes = codes or {"0x1000": "int main(void) { return 0; }"}

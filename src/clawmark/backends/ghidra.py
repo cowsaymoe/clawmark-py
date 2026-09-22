@@ -12,6 +12,11 @@ import sys
 import time
 from typing import Dict, List, Optional
 
+from clawmark.backends.symbol_files import (
+    SymbolResolution,
+    identity_fields,
+    symbol_provenance,
+)
 from clawmark.reconstruction.store import file_hash, fingerprint
 
 
@@ -19,12 +24,27 @@ GHIDRA_VERSION = "12.1.3"
 PYGHIDRA_VERSION = "3.1.0"
 WORKER_SCHEMA = 1
 
+# Keys excluded here affect only fact export, so changing one reuses the
+# analyzed native project. Anything that affects native analysis must stay out
+# of this tuple, which is why new keys invalidate by default.
+PROJECT_IDENTITY_EXCLUSIONS = (
+    "worker_sha256",
+    "decompile_timeout",
+    "evidence_schema",
+    "evidence_sha256",
+    "type_export_schema",
+)
+
 
 class GhidraBackend:
     """Persistent native project per binary/settings; one worker owns its JVM."""
 
     def __init__(
-        self, cache_dir: str = ".clawmark-cache", install_dir: Optional[str] = None
+        self,
+        cache_dir: str = ".clawmark-cache",
+        install_dir: Optional[str] = None,
+        *,
+        symbols: Optional[SymbolResolution] = None,
     ):
         self.cache_dir = Path(cache_dir).resolve()
         configured = install_dir or os.getenv("GHIDRA_INSTALL_DIR")
@@ -45,6 +65,10 @@ class GhidraBackend:
         # Otherwise each independent decompile can omit arguments that the
         # callee's own body needs. Explicit user settings still take priority.
         self.options = {"Decompiler Parameter ID": True, **configured}
+        # The applied symbol file is an analysis input, but its absolute path is
+        # machine-specific, so it travels in the open request while identity
+        # carries the file's content hash instead.
+        self.symbols = symbols
         self.process: Optional[subprocess.Popen] = None
         self.log = None
         self.facts: Dict = {}
@@ -106,7 +130,16 @@ class GhidraBackend:
             "analysis_options": self.options,
             "analysis_timeout": self.timeout,
             "decompile_timeout": self.decompile_timeout,
+            # Recovered names change every exported fact, so an applied symbol
+            # file invalidates the native project as well as the export. The
+            # key is absent when none is applied, keeping the identity of runs
+            # that predate this feature unchanged.
+            **identity_fields(self.symbols),
         }
+
+    def get_symbol_provenance(self) -> Dict:
+        """Report the symbol-file policy and what it resolved to."""
+        return symbol_provenance(self.symbols)
 
     @contextmanager
     def deadline(self, seconds: int = 60):
@@ -117,20 +150,18 @@ class GhidraBackend:
     def open_binary(self, file_path: str, deep: bool = False) -> bool:
         """Open with configured Ghidra options; deep only applies to radare2."""
         self.close()
+        if self.symbols is not None and self.symbols.source != str(
+            Path(file_path).resolve()
+        ):
+            raise ValueError("Symbol resolution belongs to a different binary")
+        applied = self.symbols.symbol_file if self.symbols else None
         identity = self.identity()
         # Exporter changes invalidate extracted facts without repeating native
         # analysis of an unchanged program and analysis configuration.
         project_identity = {
             key: value
             for key, value in identity.items()
-            if key
-            not in (
-                "worker_sha256",
-                "decompile_timeout",
-                "evidence_schema",
-                "evidence_sha256",
-                "type_export_schema",
-            )
+            if key not in PROJECT_IDENTITY_EXCLUSIONS
         }
         # Retain the historical default key so existing native projects remain
         # reusable. The shared interface's radare2-only flag cannot change it.
@@ -156,6 +187,7 @@ class GhidraBackend:
             project_dir=str(self.project_dir),
             analysis_timeout=self.timeout,
             options=self.options,
+            symbol_file=str(applied.path) if applied is not None else None,
         )
         if not isinstance(self.facts, dict) or not self.facts.get("functions"):
             raise RuntimeError("Ghidra returned no usable functions")

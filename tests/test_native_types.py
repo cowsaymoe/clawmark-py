@@ -278,6 +278,24 @@ class NativeTypeTests(unittest.TestCase):
         self.assertIn("*" + mapping["Ppair<char, box<int>>"], types[0])
         self.assertIn("long first", types[3])
 
+    def test_a_specialization_over_a_function_type_still_yields_valid_c(self):
+        # PDB symbols name C++ types whose template arguments carry their own
+        # parentheses, as in CAutoPtr<char*,&void __cdecl Free(char*)>. Those
+        # must not be read as a function typedef: doing so dropped the real
+        # declarators and emitted an unsanitized alias that could not parse.
+        name = "CAutoPtr<char*,&void___cdecl_Free(char*)>"
+        definitions = [
+            f"typedef struct {name} {name}, *P{name};",
+            f"struct {name} {{ char *held; }};",
+        ]
+        types, mapping = type_namespace(definitions, [])
+        self.assertIn(name, mapping)
+        self.assertIn(f"P{name}", mapping)
+        for emitted in types:
+            self.assertNotIn("<", emitted)
+            self.assertNotIn("&", emitted)
+        self.assertIn("*" + mapping[f"P{name}"], types[0])
+
     def test_pointer_annotations_are_not_function_typedefs(self):
         definitions, _ = type_namespace(
             [

@@ -137,6 +137,39 @@ def elf_loader_args(source: str) -> Dict[str, str]:
         provider.close()
 
 
+# Ghidra's own PDB search consults the executable's directory and a configured
+# symbol server. ClawMark resolves, downloads, caches, and identity-verifies the
+# file itself, so the worker pins exactly that one file.
+PDB_ANALYZER = "PDB Universal"
+PDB_ENABLED = PDB_ANALYZER
+
+
+def apply_symbol_file(options, program, symbol_file: str) -> None:
+    """Pin one already-verified PDB to this program's analysis.
+
+    A release Ghidra registers no force-load analysis option; the supported way
+    to bind a specific file is the analyzer's static setter, which the class
+    documents for exactly this use. Only the analyzer's enablement is a real
+    option, and it is set through the options object rather than merged into the
+    configured analysis options, because the PDB analyzer registers nothing for
+    non-PE programs and every ELF run would then fail the unknown-option check.
+
+    A missing analyzer is fatal: caching an unsymbolized project under an
+    identity that claims a symbol file was applied is worse than applying none.
+    """
+    from ghidra.app.plugin.core.analysis import PdbUniversalAnalyzer
+    from java.io import File
+
+    if not options.contains(PDB_ENABLED):
+        raise RuntimeError(f"This program has no PDB analyzer option {PDB_ENABLED}")
+    options.setBoolean(PDB_ENABLED, True)
+    # The cache is not one of Ghidra's configured symbol stores, so a file taken
+    # from it counts as untrusted. Its GUID was matched against the binary
+    # before the worker received the path, which is the check that matters.
+    PdbUniversalAnalyzer.setAllowUntrustedOption(program, True)
+    PdbUniversalAnalyzer.setPdbFileOption(program, File(symbol_file))
+
+
 def elf_entry_point(source: str, program) -> str | None:
     """Read the ELF startup address, applying the actual native load bias.
 
@@ -225,6 +258,8 @@ class GhidraSession:
                         options.setInt(key, value)
                     else:
                         options.setString(key, value)
+                if request.get("symbol_file"):
+                    apply_symbol_file(options, program, request["symbol_file"])
             started = time.monotonic()
             seconds = request["analysis_timeout"]
             log = pyghidra.analyze(program, pyghidra.task_monitor(seconds))

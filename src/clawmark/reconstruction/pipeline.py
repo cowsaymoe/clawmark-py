@@ -15,7 +15,16 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from clawmark.validation import compiler as validator
-from clawmark.backends.base import BackendHealth, BackendMetrics, EvidenceBackend
+from clawmark.backends.base import (
+    BackendHealth,
+    BackendMetrics,
+    EvidenceBackend,
+    SymbolBackend,
+)
+from clawmark.backends.symbol_files import (
+    symbol_provenance,
+    symbol_source_histogram,
+)
 from clawmark.backends.packing import is_upx_packed_pe
 from clawmark.reconstruction.context import (
     dependency_order,
@@ -61,6 +70,9 @@ class ReconstructionPipeline:
         self.repair_notes: List[Dict] = []
         self.naming_summary: Dict = {"enabled": False}
         self.native_recovery: Dict = {}
+        # Always a complete record, so a backend that cannot consume a
+        # symbol file reports that rather than leaving the key missing.
+        self.symbols: Dict = symbol_provenance(None)
         self.input_limitations: List[Dict] = []
         self.run_id = uuid.uuid4().hex
         self.extraction_stats = {
@@ -533,6 +545,9 @@ class ReconstructionPipeline:
                 raise RuntimeError("Binary analysis did not complete")
         if isinstance(self.backend, BackendMetrics):
             self.extraction_stats["native"] = self.backend.get_backend_metrics()
+        if isinstance(self.backend, SymbolBackend):
+            # Snapshot here: the backend is closed before the manifest.
+            self.symbols = self.backend.get_symbol_provenance()
         metadata = self.store.get("metadata", self.extraction_key)
         if metadata is None:
             with self.backend.deadline(timeout):
@@ -1572,7 +1587,8 @@ class ReconstructionPipeline:
             if p.is_file() and p.suffix in (".c", ".h")
         }
         return {
-            "schema_version": 3,
+            # 4 adds the symbols block; validation/upload.py gates on >= 3.
+            "schema_version": 4,
             "extraction_key": self.extraction_key,
             "binary": {
                 "file_name": source.name,
@@ -1588,6 +1604,14 @@ class ReconstructionPipeline:
                 "compiler_spec": info.get("compiler_spec"),
             },
             "backend": backend,
+            "symbols": {
+                **self.symbols,
+                # Recovered-name provenance, so the effect of applying a symbol
+                # file is measurable rather than asserted.
+                "symbol_sources": symbol_source_histogram(
+                    [item["info"] for item in self.decompiled.values()]
+                ),
+            },
             "decompiler": extracted["decompiler"],
             "ai_model": self.model_identity["model"]
             if self.ledger.snapshot()["attempts"]

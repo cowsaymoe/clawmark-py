@@ -24,8 +24,9 @@ need GCC or Clang; target-aware evidence tests use Clang.
 | `test_binaryninja.py` | Authenticated GUI bridge, ownership/cancellation, pagination, settings, native C/token export, and optional Binary Ninja database reuse. |
 | `test_fidelity.py` | Native aliases, target ABI, evidence checks, repair planning, and compiler caches. |
 | `test_comparison.py` | Known-source benchmark scoring. |
+| `test_symbols.py` | PE CodeView and PDB identity reads, symbol-file policy, download failure handling, and cache-identity contribution. |
 | `test_entrypoints.py` | Installed commands, compatibility launcher, setup bootstrap, and configuration outside the checkout. |
-| `support.py` | Static backend shared by tests and the synthetic benchmark. |
+| `support.py` | Static backend and synthetic PE/PDB fixtures shared by tests and the synthetic benchmark. |
 
 After configuring the native tools from the [Ghidra guide](../docs/guides/GHIDRA.md),
 enable the native integration test explicitly:

@@ -132,6 +132,17 @@ compatible known functions. Preserve explicit void, imported, and user signature
 and ambiguous exits. Native signature recovery belongs in the analyzed project
 identity, and its evidence stays in function provenance.
 
+A PE's debug directory names the PDB it was built with. ClawMark resolves,
+caches, and verifies that file itself, then binds exactly it through the PDB
+analyzer's force-load option, because force-load skips Ghidra's own identity
+check. Acceptance is on GUID alone: a public PDB legitimately reports a
+different age than the PE's CodeView record. Downloading stays opt-in; a
+requested download that fails, a supplied file that is missing, and a file from
+another build are all fatal, while a non-PE input or a PE with no reference is
+an ordinary outcome. An applied symbol file joins the analyzed project identity
+so it invalidates cached decompilations, and its key is absent when none is
+applied so symbol-less runs keep their previous identity.
+
 The default request budget is 100 provider attempts per invocation, including
 retries, with one model worker. Backend access is serialized. Repairs use full
 source and uniquely anchored edits, preserve operands/operations, and must improve
@@ -191,6 +202,8 @@ Configuration is environment-based, loaded via `python-dotenv` at CLI startup.
 `MAX_LLM_CALLS`, `LLM_WORKERS`, `NAMING_BATCH_FUNCTIONS`,
 `NAMING_MAX_OUTPUT_TOKENS`, and the three prompt/context byte limits. Optional
 Ghidra settings and the paired toolchain are documented in `docs/guides/GHIDRA.md`.
+`SYMBOL_FILES`, `SYMBOL_SERVER_URL`, and `SYMBOL_DOWNLOAD_TIMEOUT` control debug
+symbol files for PE inputs on the Ghidra backend.
 Binary Ninja Personal uses the owned GUI bridge documented in
 `docs/guides/BINARYNINJA.md`. Keep its runtime self-contained: it is copied into
 the GUI plugin and must not import the ClawMark application. Never import the

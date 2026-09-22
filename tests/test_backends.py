@@ -13,10 +13,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from clawmark.backends.base import BinaryBackend, select_backend
-from clawmark.backends.ghidra import GhidraBackend
+from clawmark.backends.base import BinaryBackend, SymbolBackend, select_backend
+from clawmark.backends.ghidra import PROJECT_IDENTITY_EXCLUSIONS, GhidraBackend
 from clawmark.backends.ghidra_worker import (
     GhidraSession,
+    PDB_ENABLED,
+    apply_symbol_file,
     elf_entry_point,
     elf_loader_args,
     split_type_definitions,
@@ -304,6 +306,43 @@ class BackendTests(unittest.TestCase):
     def test_adapters_implement_the_same_contract(self):
         self.assertIsInstance(RadareAnalyzer(), BinaryBackend)
         self.assertIsInstance(GhidraBackend(), BinaryBackend)
+
+    def test_a_symbol_file_invalidates_the_native_project_not_only_the_export(self):
+        # The export-only exclusions let an exporter change reuse an analyzed
+        # project. Recovered names are produced by analysis, so a symbol file
+        # must never join that list or a symbolized run would silently reuse
+        # the unsymbolized project and every decompilation cached from it.
+        self.assertNotIn("symbol_file", PROJECT_IDENTITY_EXCLUSIONS)
+
+    def test_ghidra_reports_symbol_provenance(self):
+        self.assertIsInstance(GhidraBackend(), SymbolBackend)
+        record = GhidraBackend().get_symbol_provenance()
+        self.assertEqual(record["status"], "unsupported_backend")
+
+    def test_a_symbol_file_is_pinned_and_a_missing_analyzer_is_fatal(self):
+        # A release Ghidra registers no force-load option, so the file is bound
+        # through the analyzer's static setter rather than an analysis option.
+        analyzer = Mock()
+        program = Mock()
+        modules = {
+            "ghidra.app.plugin.core.analysis": SimpleNamespace(
+                PdbUniversalAnalyzer=analyzer
+            ),
+            "java.io": SimpleNamespace(File=str),
+        }
+        options = Mock()
+        options.contains.return_value = True
+        with patch.dict(sys.modules, modules):
+            apply_symbol_file(options, program, "/tmp/sample.pdb")
+        options.setBoolean.assert_called_once_with(PDB_ENABLED, True)
+        analyzer.setPdbFileOption.assert_called_once_with(program, "/tmp/sample.pdb")
+        analyzer.setAllowUntrustedOption.assert_called_once_with(program, True)
+
+        options = Mock()
+        options.contains.return_value = False
+        with patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(RuntimeError, "PDB analyzer option"):
+                apply_symbol_file(options, program, "/tmp/sample.pdb")
 
     def test_explicit_decompiler_conflicts_with_ghidra(self):
         for decompiler in ("auto", "pdg", "pdc", "pdd"):

@@ -142,6 +142,57 @@ This works on ARM64 as well as x86, without relying on a `processEntry` conventi
 or choosing an arbitrary exported function. The first native `__libc_start_main`
 argument can then identify the application `main` while preserving its body.
 
+## Symbol files
+
+A PE's debug directory records the name, GUID, and age of the PDB it was built
+with. ClawMark reads that record, looks for the file as `--symbol-file`, then
+under `<cache>/symbols/<guid><age>/`, then beside the binary, and with
+`--symbols download` fetches it from the symbol server. The file is accepted
+only when the GUID in its own info stream matches the binary's.
+
+Acceptance deliberately ignores age. Microsoft's public PDBs report a different
+age than the PE asks for while carrying the same GUID, so requiring both would
+reject the correct file; both values are recorded in `MANIFEST.json` instead.
+
+The verified file is bound with the PDB analyzer's force-load option rather than
+Ghidra's own symbol search, so ClawMark owns caching and provenance. Force-load
+skips Ghidra's identity check, which is why the GUID is verified first.
+
+A public PDB supplies names, not types: recovered signatures remain native
+inferences. Applying one moves most functions from a synthesized `fcn.<address>`
+placeholder to their real names, which also removes them from AI naming, since
+naming requests are only spent on address placeholders.
+
+Downloading is opt-in because the request discloses the binary's exact build
+identity to a third party. A download that was requested and failed is fatal,
+as is a supplied file that is missing or belongs to another build; a non-PE
+input or a PE without a reference is reported and reconstruction continues.
+
+An applied symbol file participates in the analyzed project identity, so it
+invalidates the native project and every cached decompilation. When none is
+applied the key is absent, leaving existing caches reusable.
+
+### Current limitation
+
+Symbol files default to `off` because the emitted shared headers are not yet
+robust to the type information a PDB brings. Measured on `winlogon.exe`
+10.0.26100.9444, applying its public PDB moves every function from a
+synthesized placeholder to a real name and cuts type diagnostics sharply:
+
+| | without symbols | with symbols |
+|---|---|---|
+| functions with no recovered name | 2357 of 2536 | 0 of 2554 |
+| names from the symbol file | 158 | 901 |
+| `validation.type_errors` | 8368 | 65 |
+| shared-header parse errors | 0 | 7 |
+| coverage complete | yes | no |
+
+The remaining parse errors are header emission gaps, not symbol handling: a
+global whose native extent disagrees with its declared type, a renamed type the
+header does not define, and a synthesized function type that is referenced but
+not emitted. Until those are closed, enabling symbols trades a validated
+project for a much better named one, which is a choice to make deliberately.
+
 ## Limits and configuration
 
 - `GHIDRA_ANALYSIS_TIMEOUT=300`: native analysis deadline, in seconds. The parent
@@ -152,6 +203,11 @@ argument can then identify the application `main` while preserving its body.
   These override ClawMark's defaults. Use `{"Decompiler Parameter ID":false}`
   to disable parameter recovery. Unknown names fail visibly and the effective
   settings participate in cache identity.
+- `SYMBOL_FILES=off`: `off`, `local`, or `download`. Selects whether a PE's
+  PDB is applied, and whether it may be fetched. `--symbols`/`--no-symbols` and
+  `--symbol-file` override it per invocation.
+- `SYMBOL_SERVER_URL`: an `https://` symbol server; a plaintext URL or a
+  redirect to one is refused. `SYMBOL_DOWNLOAD_TIMEOUT=60` bounds the fetch.
 - `RECONSTRUCTION_DEEP_ANALYSIS` affects radare2 only. Changing it does not alter
   Ghidra's analysis or invalidate its native project and extracted facts.
 - The transport rejects responses larger than 128 MiB rather than truncating C.

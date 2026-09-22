@@ -53,6 +53,7 @@ commands can use a project's `.env` outside this checkout.
 |---|---|
 | [backends/base.py](../src/clawmark/backends/base.py) | Backend protocols and selection rules; Ghidra is the default. |
 | [backends/packing.py](../src/clawmark/backends/packing.py) | Bounded static detection of UPX-packed PE inputs before analysis or model work. |
+| [backends/symbol_files.py](../src/clawmark/backends/symbol_files.py) | PE debug-directory and PDB identity reads, symbol-server fetch, and the verified symbol policy. |
 | [backends/radare2.py](../src/clawmark/backends/radare2.py) | All radare2 commands, boundary normalization, and deadlines. |
 | [backends/ghidra.py](../src/clawmark/backends/ghidra.py) | Worker lifecycle, RPC, version checks, and persistent native project identity. |
 | [backends/ghidra_worker.py](../src/clawmark/backends/ghidra_worker.py) | The isolated `python -m clawmark.backends.ghidra_worker` process that owns the JVM and native project. |

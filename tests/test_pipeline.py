@@ -369,6 +369,62 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(backend.opens, 1)
 
+    def test_manifest_records_symbol_provenance_for_every_backend(self):
+        result, backend = self.run_pipeline(no_rewrite=True)
+        self.assertTrue(result)
+        record = self.manifest()
+        self.assertEqual(record["schema_version"], 4)
+        symbols = record["symbols"]
+        # A backend that cannot consume a symbol file still reports a complete
+        # record, so "no symbols" is never indistinguishable from "not asked".
+        self.assertEqual(symbols["status"], "unsupported_backend")
+        self.assertIsNone(symbols["applied"])
+        self.assertIn("symbol_sources", symbols)
+
+    def test_an_applied_symbol_file_reextracts_and_is_reported(self):
+        class SymbolFixture(FakeBackend):
+            """A backend whose identity carries an applied symbol file."""
+
+            def __init__(self):
+                super().__init__()
+                self.symbol_sha = None
+
+            def identity(self):
+                base = super().identity()
+                if self.symbol_sha is None:
+                    return base
+                return {**base, "symbol_file": {"sha256": self.symbol_sha}}
+
+            def get_symbol_provenance(self):
+                return {
+                    "schema_version": 1,
+                    "mode": "local",
+                    "status": "applied" if self.symbol_sha else "not_found",
+                    "detail": "",
+                    "requested": {
+                        "kind": "pdb",
+                        "name": "s.pdb",
+                        "guid": "A",
+                        "age": 1,
+                    },
+                    "applied": {"sha256": self.symbol_sha} if self.symbol_sha else None,
+                }
+
+        backend = SymbolFixture()
+        result, _ = self.run_pipeline(backend, no_rewrite=True)
+        self.assertTrue(result)
+        self.assertEqual(self.manifest()["symbols"]["status"], "not_found")
+
+        # Applying a symbol file changes identity, so extraction must repeat
+        # rather than reuse decompilations produced without recovered names.
+        backend.symbol_sha = "b" * 64
+        result, _ = self.run_pipeline(backend, no_rewrite=True, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(backend.opens, 2)
+        applied = self.manifest()["symbols"]
+        self.assertEqual(applied["status"], "applied")
+        self.assertEqual(applied["applied"]["sha256"], "b" * 64)
+
     def test_backend_version_change_invalidates_extraction(self):
         _, backend = self.run_pipeline(no_rewrite=True)
         backend.version = "fixture-2"

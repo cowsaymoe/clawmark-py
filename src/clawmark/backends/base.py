@@ -34,6 +34,13 @@ class BackendMetrics(Protocol):
 
 
 @runtime_checkable
+class SymbolBackend(Protocol):
+    """Backends that can consume a debug symbol file report what they applied."""
+
+    def get_symbol_provenance(self) -> Dict: ...
+
+
+@runtime_checkable
 class BinaryBackend(Protocol):
     def identity(self) -> Dict: ...
     def deadline(self, seconds: int = 60) -> AbstractContextManager: ...

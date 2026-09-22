@@ -17,6 +17,12 @@ from clawmark.llm.analyzer import AIAnalyzer
 from clawmark.llm.provider import create_provider
 from clawmark.reconstruction.writer import DEFAULT_MIN_FUNCTION_SIZE, Reconstructor
 from clawmark.backends.base import BACKENDS, DEFAULT_BACKEND, select_backend
+from clawmark.backends.symbol_files import (
+    SYMBOL_MODES,
+    describe_symbols,
+    resolve_symbols,
+)
+from pathlib import Path
 from dotenv import find_dotenv, load_dotenv
 
 
@@ -513,6 +519,8 @@ class ClawMarkAnalyzer:
         plan_only: bool = False,
         evidence: str = "basic",
         max_evidence_functions: int = 100,
+        symbols: Optional[str] = None,
+        symbol_file: Optional[str] = None,
     ) -> bool:
         """Emit and validate C before lazily constructing an AI repair provider."""
         if repair not in ("auto", "off"):
@@ -520,10 +528,38 @@ class ClawMarkAnalyzer:
         if output_dir is None:
             output_dir = default_reconstruction_dir(file_path)
         selected = select_backend(backend, decompiler)
+        # Default off: applying a PDB currently recovers every name and cuts
+        # type errors sharply, but the richer type information also trips
+        # shared-header emission gaps that leave a project unvalidated. Until
+        # those are closed, enabling symbols stays an explicit choice.
+        mode = symbols or os.getenv("SYMBOL_FILES", "off")
+        if mode not in SYMBOL_MODES:
+            raise ValueError(f"--symbols must be one of {', '.join(SYMBOL_MODES)}")
+        if symbol_file and mode == "off":
+            raise ValueError("--symbol-file conflicts with --symbols off")
         if selected == "ghidra":
             from clawmark.backends.ghidra import GhidraBackend
 
-            adapter = GhidraBackend(cache_dir=cache_dir)
+            # Resolution happens before the backend exists because the pipeline
+            # reads identity() to build the extraction key well before the
+            # binary is opened; resolving later would leave every cached
+            # decompilation in place across a symbol change. A missing input is
+            # left to the pipeline, which reports it against the input itself
+            # rather than against a symbol lookup that never had a chance.
+            resolution = None
+            if os.path.isfile(file_path):
+                resolution = resolve_symbols(
+                    file_path,
+                    cache_dir=Path(cache_dir),
+                    mode=mode,
+                    symbol_file=symbol_file,
+                    server=os.getenv("SYMBOL_SERVER_URL"),
+                    timeout=self._integer_setting("SYMBOL_DOWNLOAD_TIMEOUT", 60),
+                )
+                print(describe_symbols(resolution))
+            adapter = GhidraBackend(cache_dir=cache_dir, symbols=resolution)
+        elif symbol_file or mode == "download":
+            raise ValueError("Symbol files require --backend ghidra")
         elif selected == "binaryninja":
             from clawmark.backends.binaryninja import BinaryNinjaBackend
 
@@ -576,6 +612,8 @@ class ClawMarkAnalyzer:
         backend: str = DEFAULT_BACKEND,
         evidence: str = "basic",
         max_evidence_functions: int = 100,
+        symbols: Optional[str] = None,
+        symbol_file: Optional[str] = None,
     ) -> bool:
         """Reconstruct, then require verified coverage before a ZeroPath upload."""
         if strict and allow_partial:
@@ -607,6 +645,8 @@ class ClawMarkAnalyzer:
             backend=backend,
             evidence=evidence,
             max_evidence_functions=max_evidence_functions,
+            symbols=symbols,
+            symbol_file=symbol_file,
         ):
             if not no_upload:
                 print("ZeroPath scan skipped: reconstruction did not complete.")
@@ -949,6 +989,28 @@ Examples:
         repairs.add_argument(
             "--no-rewrite", action="store_true", help="Alias for --repair off"
         )
+        symbol_files = reconstruction_parser.add_mutually_exclusive_group()
+        symbol_files.add_argument(
+            "--symbols",
+            choices=SYMBOL_MODES,
+            default=os.getenv("SYMBOL_FILES", "off"),
+            help=(
+                "off (default): ignore symbol files. local: use an explicit, "
+                "cached, or adjacent PDB whose GUID matches the binary, never "
+                "the network. download: also fetch it from the symbol server."
+            ),
+        )
+        symbol_files.add_argument(
+            "--no-symbols",
+            dest="symbols",
+            action="store_const",
+            const="off",
+            help="Alias for --symbols off",
+        )
+        reconstruction_parser.add_argument(
+            "--symbol-file",
+            help="Use this PDB; its GUID must match the binary",
+        )
         reconstruction_parser.add_argument(
             "--resume", action="store_true", help="Resume an owned output directory"
         )
@@ -1037,6 +1099,8 @@ Examples:
                 plan_only=args.plan_only,
                 evidence=args.evidence,
                 max_evidence_functions=args.max_evidence_functions,
+                symbols=args.symbols,
+                symbol_file=args.symbol_file,
             )
             sys.exit(0 if success else 1)
 
@@ -1062,6 +1126,8 @@ Examples:
                 backend=args.backend,
                 evidence=args.evidence,
                 max_evidence_functions=args.max_evidence_functions,
+                symbols=args.symbols,
+                symbol_file=args.symbol_file,
             )
             sys.exit(0 if success else 1)
 
