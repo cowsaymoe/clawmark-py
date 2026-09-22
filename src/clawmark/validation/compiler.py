@@ -49,7 +49,8 @@ _CANDIDATE_COMPILERS = ("gcc", "clang", "cc")
 _PARSE_ERROR_PATTERNS = re.compile(
     r"expected ['‘]"
     r"|expected (?:expression|identifier|declaration|statement|specifier)"
-    r"|stray |unterminated |invalid preprocessing"
+    r"|expected function body"
+    r"|stray |unexpected character|unterminated |invalid preprocessing"
     r"|unknown type name|missing binary operator"
     r"|declaration specifiers|invalid suffix .*constant|^#error\b"
     r"|conflicting types for|conflicting type qualifiers|static assertion failed",
@@ -218,7 +219,7 @@ def validate_project(
     for source in [*headers, *([] if headers_only else sources)]:
         key = fingerprint(
             [
-                3,
+                4,
                 str(Path(source).relative_to(project_dir)),
                 file_hash(source),
                 header_hashes,

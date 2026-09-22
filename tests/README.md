@@ -21,6 +21,7 @@ need GCC or Clang; target-aware evidence tests use Clang.
 | `test_cli_providers.py` | Structured CLI authentication/model failures, safe recovery hints, retry classification, and refusal handling. |
 | `test_recovery.py` | Native startup roles, typed global storage, safe tail/callback signatures, imported function references, input stack-register identity, unchanged ABI expressions, and diagnostic-path lookup costs. |
 | `test_backends.py` | Backend contracts, worker deadlines, and optional native Ghidra reuse/locking/recovery, including ARM64 entry and tail-return fixtures. |
+| `test_binaryninja.py` | Authenticated GUI bridge, ownership/cancellation, pagination, settings, native C/token export, and optional Binary Ninja database reuse. |
 | `test_fidelity.py` | Native aliases, target ABI, evidence checks, repair planning, and compiler caches. |
 | `test_comparison.py` | Known-source benchmark scoring. |
 | `test_entrypoints.py` | Installed commands, compatibility launcher, setup bootstrap, and configuration outside the checkout. |
@@ -31,7 +32,11 @@ enable the native integration test explicitly:
 
 ```bash
 CLAWMARK_TEST_GHIDRA=1 python -m unittest tests.test_backends
+CLAWMARK_TEST_BINARYNINJA=1 python -m unittest tests.test_binaryninja
 ```
+
+The Binary Ninja test requires its licensed GUI and the installed
+[ClawMark bridge](../docs/guides/BINARYNINJA.md).
 
 To run a subset, use its package name, for example
 `python -m unittest tests.test_pipeline tests.test_fidelity`.

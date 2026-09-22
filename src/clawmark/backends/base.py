@@ -1,4 +1,4 @@
-"""Static extraction contract shared by radare2 and the isolated Ghidra worker.
+"""Static extraction contract shared by the native analysis backends.
 
 Addresses are canonical hexadecimal strings; function names are unique keys,
 with native symbols retained in original_name. Backends never execute samples.
@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Protocol, runtime_checkable
 
 
 DEFAULT_BACKEND = "ghidra"
+BACKENDS = ("radare2", "ghidra", "binaryninja")
 
 
 @runtime_checkable
@@ -25,6 +26,11 @@ class EvidenceBackend(Protocol):
 @runtime_checkable
 class BackendHealth(Protocol):
     def is_alive(self) -> bool: ...
+
+
+@runtime_checkable
+class BackendMetrics(Protocol):
+    def get_backend_metrics(self) -> Dict: ...
 
 
 @runtime_checkable
@@ -54,10 +60,15 @@ class BinaryBackend(Protocol):
 
 def select_backend(name: str, decompiler: Optional[str]) -> str:
     """Require explicit radare2 selection for radare decompiler flags."""
-    if name not in ("radare2", "ghidra"):
-        raise ValueError("Backend must be radare2 or ghidra")
-    if name == "ghidra" and decompiler is not None:
+    if name not in BACKENDS:
+        raise ValueError("Backend must be radare2, ghidra, or binaryninja")
+    if name != "radare2" and decompiler is not None:
         raise ValueError(
             "--decompiler requires --backend radare2; Ghidra is the default backend"
         )
     return name
+
+
+def high_il_present(call: Dict) -> bool:
+    """Read the common evidence field, including historical Ghidra packets."""
+    return bool(call.get("high_il_present", call.get("high_pcode_present", False)))

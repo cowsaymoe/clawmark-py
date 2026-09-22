@@ -16,7 +16,7 @@ from clawmark.backends.radare2 import RadareAnalyzer
 from clawmark.llm.analyzer import AIAnalyzer
 from clawmark.llm.provider import create_provider
 from clawmark.reconstruction.writer import DEFAULT_MIN_FUNCTION_SIZE, Reconstructor
-from clawmark.backends.base import DEFAULT_BACKEND, select_backend
+from clawmark.backends.base import BACKENDS, DEFAULT_BACKEND, select_backend
 from dotenv import find_dotenv, load_dotenv
 
 
@@ -524,6 +524,10 @@ class ClawMarkAnalyzer:
             from clawmark.backends.ghidra import GhidraBackend
 
             adapter = GhidraBackend(cache_dir=cache_dir)
+        elif selected == "binaryninja":
+            from clawmark.backends.binaryninja import BinaryNinjaBackend
+
+            adapter = BinaryNinjaBackend(cache_dir=cache_dir)
         else:
             adapter = self.radare
         reconstructor = Reconstructor(adapter, None)
@@ -917,7 +921,7 @@ Examples:
     for reconstruction_parser in (recon_parser, scan_parser):
         reconstruction_parser.add_argument(
             "--backend",
-            choices=["radare2", "ghidra"],
+            choices=BACKENDS,
             default=DEFAULT_BACKEND,
             help=f"Static analysis backend (default: {DEFAULT_BACKEND}, via PyGhidra)",
         )
@@ -962,7 +966,7 @@ Examples:
             "--evidence",
             choices=("basic", "selective"),
             default="basic",
-            help="Reuse basic evidence or request bounded additional CFG/P-code evidence",
+            help="Reuse basic evidence or request bounded additional native IL evidence",
         )
         reconstruction_parser.add_argument(
             "--max-evidence-functions",

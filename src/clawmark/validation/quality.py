@@ -3,6 +3,7 @@
 from collections import Counter
 from typing import Dict, List
 
+from clawmark.backends.base import high_il_present
 from clawmark.reconstruction.store import fingerprint
 
 
@@ -48,7 +49,7 @@ def compare_function(source: Dict, packet: Dict, symbols: Dict[str, str]) -> Lis
         site = call.get("site")
         mapped = (
             call.get("source_token")
-            and call.get("high_pcode_present")
+            and high_il_present(call)
             and call.get("certainty") == "confirmed"
         )
         if (
@@ -135,7 +136,7 @@ def compare_function(source: Dict, packet: Dict, symbols: Dict[str, str]) -> Lis
             record(
                 "call_arguments",
                 "unknown",
-                "P-code arguments are inferred, not independently corroborated",
+                "native IL arguments are inferred, not independently corroborated",
                 site,
             )
     returned = packet.get("confirmed_return")
@@ -206,7 +207,7 @@ def compare_function(source: Dict, packet: Dict, symbols: Dict[str, str]) -> Lis
         record(
             "memory_layout",
             "unknown",
-            "recovered layouts and P-code accesses require independent corroboration",
+            "recovered layouts and native IL accesses require independent corroboration",
         )
     for gap in packet.get("gaps", []):
         record(gap.get("kind", "evidence"), "unknown", gap["reason"], gap.get("site"))

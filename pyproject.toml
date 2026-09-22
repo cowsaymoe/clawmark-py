@@ -28,6 +28,7 @@ dev = ["ruff>=0.15.10"]
 clawmark = "clawmark.cli:main"
 clawmark-db = "clawmark.db_cli:main"
 clawmark-quality = "clawmark.validation.quality:main"
+clawmark-binaryninja = "clawmark.backends.binaryninja:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

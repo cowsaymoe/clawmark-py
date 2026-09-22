@@ -13,7 +13,7 @@ from clawmark.reconstruction.store import file_hash, fingerprint
 from clawmark.validation.target import compiler_flags, find_clang, target_triple
 
 
-SOURCE_SCHEMA = 3
+SOURCE_SCHEMA = 5
 AST_LIMIT = 128 * 1024 * 1024
 
 
@@ -135,12 +135,13 @@ def pointer_location(node: Dict, info: Dict):
     return None, None
 
 
-def function_facts(node: Dict, info: Dict) -> Dict:
+def function_facts(node: Dict, info: Dict, layouts: Optional[Dict] = None) -> Dict:
     facts = {
         "name": node["name"],
         "calls": [],
         "returns": [],
         "memory": [],
+        "comparisons": [],
         "parameters": [],
         "gaps": [],
     }
@@ -172,6 +173,57 @@ def function_facts(node: Dict, info: Dict) -> Dict:
                     "constant": constant(children[0]) if children else None,
                 }
             )
+        elif kind == "BinaryOperator" and item.get("opcode") in (
+            "<",
+            "<=",
+            ">",
+            ">=",
+            "==",
+            "!=",
+        ):
+            operands = []
+            for child in children:
+                datatype = child.get("type", {})
+                name = datatype.get("desugaredQualType", datatype.get("qualType", ""))
+                unwrapped = unwrap(child)
+                operands.append(
+                    {
+                        "variable": unwrapped.get("referencedDecl", {}).get("name")
+                        if unwrapped.get("kind") == "DeclRefExpr"
+                        else None,
+                        "constant": constant(child),
+                        "type": name,
+                        "size": type_size(name, info),
+                    }
+                )
+            facts["comparisons"].append(
+                {"operator": item["opcode"], "operands": operands}
+            )
+        elif kind == "MemberExpr" and children and item.get("isArrow"):
+            base, offset = pointer_location(children[0], info)
+            datatype = children[0].get("type", {})
+            typename = datatype.get("desugaredQualType", datatype.get("qualType", ""))
+            tag = re.fullmatch(
+                r"(?:(?:const|volatile)\s+)*(?:struct|union)\s+(\w+)\s*\*", typename
+            )
+            field = (
+                (layouts or {}).get(tag[1], {}).get("fields", {}).get(item.get("name"))
+                if tag
+                else None
+            )
+            datatype = item.get("type", {})
+            size = type_size(
+                datatype.get("desugaredQualType", datatype.get("qualType", "")), info
+            )
+            if (
+                base is not None
+                and offset is not None
+                and field is not None
+                and size is not None
+            ):
+                facts["memory"].append(
+                    {"base": base, "offset": offset + field["offset"], "size": size}
+                )
         elif kind in ("ArraySubscriptExpr", "UnaryOperator"):
             if kind == "UnaryOperator" and item.get("opcode") != "*":
                 continue
@@ -208,6 +260,7 @@ def source_facts(root: Path, info: Dict, store=None) -> Dict:
         for path in sorted(root.rglob("*.h"))
     }
     flags = compiler_flags(info, clang=True)
+    layouts = source_layouts(root, info, clang, headers, store)
     functions, gaps = {}, []
     if not info.get("abi"):
         gaps.append(
@@ -273,7 +326,7 @@ def source_facts(root: Path, info: Dict, store=None) -> Dict:
                                 "file", relative
                             ) not in (relative, str(source)):
                                 continue
-                            facts = function_facts(node, info)
+                            facts = function_facts(node, info, layouts)
                             facts["source_file"] = relative
                             facts["translation_unit_valid"] = result.returncode == 0
                             recovered[node["name"]] = facts
@@ -317,7 +370,6 @@ def source_facts(root: Path, info: Dict, store=None) -> Dict:
                     "reason": cached["gap"],
                 }
             )
-    layouts = source_layouts(root, info, clang, headers, store)
     return {
         "functions": functions,
         "gaps": gaps,
@@ -337,8 +389,12 @@ def mark_function_validity(
         starts.append(offset)
     spans = {}
     for name, facts in functions.items():
-        begin = facts["range"].get("begin", {}).get("offset")
-        end = facts["range"].get("end", {}).get("offset")
+        begin_location = facts["range"].get("begin", {})
+        end_location = facts["range"].get("end", {})
+        # A return type such as stdbool.h's `bool` is a macro. Clang records
+        # its spelling in the header and its expansion in this source file.
+        begin = begin_location.get("expansionLoc", begin_location).get("offset")
+        end = end_location.get("expansionLoc", end_location).get("offset")
         if begin is not None and end is not None:
             spans[name] = (bisect_right(starts, begin), bisect_right(starts, end))
     errors = re.findall(

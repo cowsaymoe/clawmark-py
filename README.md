@@ -3,8 +3,10 @@
 **AI-Powered Binary Reverse Engineering Tool**
 
 ClawMark reconstructs C from binaries using headless Ghidra/PyGhidra by default,
-with selective AI assistance for naming and repairs. radare2 remains available
-through `--backend radare2`; the separate `analyze` command uses radare2 and an LLM
+with selective AI assistance for naming and repairs. Binary Ninja Personal is
+available through `--backend binaryninja` with its GUI open; see the
+[setup guide](docs/guides/BINARYNINJA.md). radare2 remains available through
+`--backend radare2`; the separate `analyze` command uses radare2 and an LLM
 to identify function purposes and potential vulnerabilities.
 
 It has two ways of finding bugs. **`analyze`** asks an LLM to review each function's
@@ -17,7 +19,7 @@ findings back as SARIF.
 
 ```text
 src/clawmark/          Application package
-  backends/           radare2 and headless Ghidra extraction
+  backends/           Ghidra, radare2, and Binary Ninja GUI extraction
   reconstruction/     Pipeline, C emission, caching, and repair planning
   validation/         Compiler checks, evidence, and upload gates
   llm/                Providers, prompts, and request budgets
@@ -97,6 +99,8 @@ See [the scalability review](docs/design/SCALABILITY_REVIEW.md), [implementation
 [radare2/Ghidra comparison](docs/benchmarks/BACKEND_COMPARISON.md) for design decisions and measured limits.
 The [fidelity follow-up](docs/benchmarks/FIDELITY_RESULTS.md) measures the latest implementation,
 including call preservation, target declarations, evidence checks, and resume performance.
+The [Binary Ninja comparison](docs/benchmarks/BINARYNINJA_COMPARISON.md) evaluates
+the GUI backend against Ghidra on selected local samples and trusted fixtures.
 
 ## Features
 
@@ -256,11 +260,17 @@ python -m clawmark reconstruct /path/to/binary --no-rename
 
 # Select radare2 and its Ghidra decompiler plugin explicitly
 python -m clawmark reconstruct /path/to/binary --backend radare2 --decompiler pdg --repair off
+
+# Use the Binary Ninja GUI bridge after installing its plugin
+python -m clawmark reconstruct /path/to/binary --backend binaryninja --no-rename --repair off --max-llm-calls 0
 ```
 
 `reconstruct` and `scan` default to Ghidra/PyGhidra. `--decompiler` selects a
 radare2 plugin and requires `--backend radare2`. When resuming an existing
 radare2 export, include `--backend radare2` to reuse its extraction cache.
+Binary Ninja uses the official API inside the GUI and a local relay; standalone
+headless Binary Ninja is not required. Its setup, cache, and evidence details
+are in the [Binary Ninja guide](docs/guides/BINARYNINJA.md).
 
 Naming is enabled by default. Each request bundles multiple complete functions
 and their local variables, returning both kinds of names together. Meaningful

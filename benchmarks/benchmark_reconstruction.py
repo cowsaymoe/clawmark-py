@@ -12,7 +12,7 @@ import tempfile
 import time
 from typing import Dict, List
 
-from clawmark.backends.base import DEFAULT_BACKEND
+from clawmark.backends.base import BACKENDS, DEFAULT_BACKEND
 from clawmark.reconstruction.store import atomic_json
 
 
@@ -42,6 +42,7 @@ def benchmark(
                 str(cache),
                 "--repair",
                 "off",
+                "--no-rename",
                 "--max-llm-calls",
                 "0",
                 "--min-function-size",
@@ -169,7 +170,7 @@ if __name__ == "__main__":
     parser.add_argument("--report", default=".clawmark-cache/benchmarks/latest.json")
     parser.add_argument(
         "--backend",
-        choices=("radare2", "ghidra"),
+        choices=BACKENDS,
         default=DEFAULT_BACKEND,
         help=f"Static analysis backend (default: {DEFAULT_BACKEND})",
     )

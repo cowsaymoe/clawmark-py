@@ -5,6 +5,8 @@ import hashlib
 import re
 from typing import Dict, List
 
+from clawmark.backends.base import high_il_present
+
 
 def recover_native_references(extracted: Dict) -> None:
     """Resolve byte-shaped import placeholders using native function addresses.
@@ -251,7 +253,7 @@ def startup_roles(extracted: Dict) -> Dict[str, Dict]:
             if call.get("resolved_name") == "__libc_start_main"
             and call.get("external")
             and call.get("certainty") == "confirmed"
-            and call.get("high_pcode_present")
+            and high_il_present(call)
         }
         references = {item["address"] for item in evidence.get("references", [])}
         masked = _masked_c_syntax(source)

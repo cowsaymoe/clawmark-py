@@ -58,6 +58,9 @@ commands can use a project's `.env` outside this checkout.
 | [backends/ghidra_worker.py](../src/clawmark/backends/ghidra_worker.py) | The isolated `python -m clawmark.backends.ghidra_worker` process that owns the JVM and native project. |
 | [backends/ghidra_evidence.py](../src/clawmark/backends/ghidra_evidence.py) | Static call, P-code, control-flow, and layout evidence extracted inside the worker. |
 | [backends/ghidra_recovery.py](../src/clawmark/backends/ghidra_recovery.py) | Recover untyped tail-wrapper return signatures from native exits before C export. |
+| [backends/binaryninja.py](../src/clawmark/backends/binaryninja.py) | Binary Ninja GUI adapter, host Python relay, staged input verification, and isolated native cache identity. |
+| [backends/binaryninja_bridge/](../src/clawmark/backends/binaryninja_bridge/) | Self-contained GUI plugin, authenticated loopback protocol, static Pseudo C/tokens/types/IL extraction, and installer. |
+| [reconstruction/binaryninja.py](../src/clawmark/reconstruction/binaryninja.py) | Digest-bound native local names and conservative Pseudo C spelling normalization. |
 
 ## Reconstruction
 

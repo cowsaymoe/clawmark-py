@@ -225,7 +225,19 @@ def prepare_type_declarations(
     # writer exports only the tag. Make those implicit aliases explicit in C.
     for name, kind in sorted(tags.items()):
         if name not in aliases:
-            result.append(f"typedef {kind} {name} {name};")
+            underlying = ""
+            if kind == "enum":
+                # A forward declaration of a fixed-width enum must retain its
+                # underlying type, including before a by-value record field.
+                for definition in definitions:
+                    match = re.search(
+                        r"\benum\s+" + re.escape(name) + r"\s*:\s*([^{};\n]+)",
+                        _masked_c_syntax(definition),
+                    )
+                    if match:
+                        underlying = " : " + match[1].strip()
+                        break
+            result.append(f"typedef {kind} {name}{underlying} {name};")
             aliases.add(name)
     names = aliases | set(tags)
     used = names | set(mapping.values())

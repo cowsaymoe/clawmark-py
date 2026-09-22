@@ -22,8 +22,11 @@ import tempfile
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
+from clawmark.backends.base import BACKENDS
 from clawmark.reconstruction.store import atomic_json, file_hash, fingerprint
 from clawmark.reconstruction.writer import _masked_c_syntax
+from clawmark.validation.source_evidence import compiler_identity
+from clawmark.validation.target import compiler_flags, find_clang, project_info
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -321,6 +324,10 @@ def score_accuracy(output: Path, cache: Path, oracle_path: str) -> Dict:
     }
     evidence, emitted_edges = {}, set()
     source_cache = {}
+    compiler = find_clang()
+    if not compiler:
+        raise RuntimeError("Clang is required for target-aware comparison scoring")
+    target = project_info(str(output))
     for address, name in truth.items():
         record = records.get(address)
         if record is None or record["source_file"] is None:
@@ -367,10 +374,8 @@ def score_accuracy(output: Path, cache: Path, oracle_path: str) -> Dict:
             fragment.write_text("\n".join(prefix) + "\n" + source + "\n")
             checked = subprocess.run(
                 [
-                    "gcc",
-                    "-std=gnu17",
-                    "-fsyntax-only",
-                    "-w",
+                    compiler,
+                    *compiler_flags(target, clang=True),
                     f"-I{output / 'include'}",
                     str(fragment),
                 ],
@@ -380,6 +385,7 @@ def score_accuracy(output: Path, cache: Path, oracle_path: str) -> Dict:
             )
         entry["strict_compiler_pass"] = checked.returncode == 0
         entry["strict_compiler_diagnostics"] = checked.stderr
+        entry["strict_compiler"] = compiler_identity(compiler).splitlines()[0]
         evidence[name] = entry
     # Retain the literal edge score, and separately account for proven omitted
     # import thunks whose incoming calls now resolve to the recorded external.
@@ -433,6 +439,26 @@ def score_accuracy(output: Path, cache: Path, oracle_path: str) -> Dict:
     }
     atomic_json(output.parent / "accuracy.json", result)
     return {key: value for key, value in result.items() if key != "evidence"}
+
+
+def backend_identity(name: str) -> Dict:
+    """Instantiate only the backends selected for this comparison."""
+    if name == "ghidra":
+        from clawmark.backends.ghidra import GhidraBackend
+
+        backend = GhidraBackend()
+    elif name == "binaryninja":
+        from clawmark.backends.binaryninja import BinaryNinjaBackend
+
+        backend = BinaryNinjaBackend()
+    else:
+        from clawmark.backends.radare2 import RadareAnalyzer
+
+        backend = RadareAnalyzer()
+    try:
+        return backend.identity()
+    finally:
+        backend.close()
 
 
 def benchmark_pair(
@@ -525,6 +551,7 @@ def benchmark_pair(
                     if key == "manifest":
                         row["coverage"] = value.get("coverage")
                         row["validation"] = value.get("validation")
+                        row["quality"] = value.get("quality", {}).get("summary")
                         row["backend_identity"] = value.get("backend")
                         row["source_hash"] = fingerprint(value.get("source_hashes"))
                     else:
@@ -539,7 +566,12 @@ def benchmark_pair(
                 else:
                     row["unchanged_source"] = row["source_hash"] == cold_hash
             if mode == "cold" and case.get("oracle") and row.get("coverage"):
-                row["accuracy"] = score_accuracy(output, cache, case["oracle"])
+                if case["category"] == "cross-fixture":
+                    from benchmarks.benchmark_fidelity import score_cross
+
+                    row["accuracy"] = score_cross(output, case["oracle"])
+                else:
+                    row["accuracy"] = score_accuracy(output, cache, case["oracle"])
             results.append(row)
             atomic_json(report_path, report)
             print(
@@ -559,6 +591,11 @@ def benchmark_pair(
 
 
 def run(args):
+    from dotenv import load_dotenv
+
+    load_dotenv(REPOSITORY / ".env")
+    if len(set(args.backends)) != 2:
+        raise ValueError("Select two distinct backends")
     root = Path(tempfile.mkdtemp(prefix="clawmark-backend-comparison-"))
     report_path = Path(args.report).resolve()
     environment = dict(
@@ -568,19 +605,26 @@ def run(args):
         MAX_LLM_CALLS="0",
         LLM_WORKERS="1",
         ANALYSIS_TIMEOUT="60",
-        GHIDRA_ANALYSIS_TIMEOUT="300",
-        GHIDRA_DECOMPILE_TIMEOUT="60",
+        GHIDRA_ANALYSIS_TIMEOUT=str(args.analysis_timeout),
+        GHIDRA_DECOMPILE_TIMEOUT=str(args.decompile_timeout),
         GHIDRA_ANALYSIS_OPTIONS="{}",
+        BINARYNINJA_ANALYSIS_TIMEOUT=str(args.analysis_timeout),
+        BINARYNINJA_DECOMPILE_TIMEOUT=str(args.decompile_timeout),
+        BINARYNINJA_ANALYSIS_OPTIONS="{}",
     )
     # Toolchain paths must be configured explicitly by the caller.
-    from clawmark.backends.ghidra import GhidraBackend
-    from clawmark.backends.radare2 import RadareAnalyzer
-
-    identity = {
-        "radare2": RadareAnalyzer().identity(),
-        "ghidra": GhidraBackend().identity(),
-    }
+    for key, value in environment.items():
+        if key.startswith(("GHIDRA_", "BINARYNINJA_")):
+            os.environ[key] = value
+    identity = {name: backend_identity(name) for name in args.backends}
     cases = build_fixtures(root / "fixtures") if not args.no_fixtures else []
+    if args.cross_fixtures:
+        from benchmarks.benchmark_fidelity import build_cross_fixtures
+
+        cases.extend(
+            {**case, "category": "cross-fixture"}
+            for case in build_cross_fixtures(root / "cross-fixtures")
+        )
     for path in args.binaries:
         binary = Path(path).resolve(strict=True)
         cases.append(
@@ -604,6 +648,9 @@ def run(args):
         "platform": platform.platform(),
         "python": platform.python_version(),
         "compiler": checked_output(["gcc", "--version"]).splitlines()[0],
+        "validation_compiler": compiler_identity(find_clang()).splitlines()[0]
+        if find_clang()
+        else None,
         "backend_versions": identity,
         "implementation_hashes": implementation_hashes(),
         "measurement_hashes": {
@@ -611,6 +658,8 @@ def run(args):
             for name in (
                 "benchmarks/compare_backends.py",
                 "benchmarks/fixtures/comparison_fixture.c",
+                "benchmarks/benchmark_fidelity.py",
+                "benchmarks/fixtures/fidelity_fixture.c",
             )
         },
         "settings": {
@@ -621,6 +670,9 @@ def run(args):
                 "GHIDRA_ANALYSIS_TIMEOUT",
                 "GHIDRA_DECOMPILE_TIMEOUT",
                 "GHIDRA_ANALYSIS_OPTIONS",
+                "BINARYNINJA_ANALYSIS_TIMEOUT",
+                "BINARYNINJA_DECOMPILE_TIMEOUT",
+                "BINARYNINJA_ANALYSIS_OPTIONS",
                 "MAX_LLM_CALLS",
             )
         },
@@ -632,12 +684,12 @@ def run(args):
     print(json.dumps({"root": str(root), "report": str(report_path)}), flush=True)
     for trial in range(1, args.trials + 1):
         for index, case in enumerate(cases):
-            if trial > 1 and case["category"] != "corpus":
+            if trial > 1 and case["category"] in ("source-oracle", "cross-fixture"):
                 continue
             if implementation_hashes() != report["implementation_hashes"]:
                 raise RuntimeError("Implementation changed during comparison")
-            order = (
-                ("radare2", "ghidra") if (trial + index) % 2 else ("ghidra", "radare2")
+            order = tuple(
+                args.backends if (trial + index) % 2 else reversed(args.backends)
             )
             timeout = (
                 args.large_timeout
@@ -676,15 +728,30 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs="*")
+    parser.add_argument(
+        "--backends", nargs=2, choices=BACKENDS, default=["radare2", "ghidra"]
+    )
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=480)
     parser.add_argument("--large-binary")
     parser.add_argument("--large-timeout", type=int, default=600)
     parser.add_argument("--no-fixtures", action="store_true")
+    parser.add_argument("--cross-fixtures", action="store_true")
+    parser.add_argument("--analysis-timeout", type=int, default=300)
+    parser.add_argument("--decompile-timeout", type=int, default=60)
     parser.add_argument(
         "--report", default=".clawmark-cache/benchmarks/backend-comparison.json"
     )
     arguments = parser.parse_args()
-    if min(arguments.trials, arguments.timeout, arguments.large_timeout) < 1:
+    if (
+        min(
+            arguments.trials,
+            arguments.timeout,
+            arguments.large_timeout,
+            arguments.analysis_timeout,
+            arguments.decompile_timeout,
+        )
+        < 1
+    ):
         parser.error("Trial counts and timeouts must be positive")
     run(arguments)

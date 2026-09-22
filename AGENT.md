@@ -8,7 +8,7 @@ clones without `core.symlinks`.
 
 ClawMark is an AI-powered binary reverse-engineering CLI written in Python. It
 uses **headless Ghidra/PyGhidra** by default for reconstruction and scanning,
-with **radare2** available explicitly and used by the legacy `analyze` command,
+with **Binary Ninja's GUI API** and **radare2** available explicitly, and radare2 used by the legacy `analyze` command,
 then applies an **LLM provider** only where the selected workflow needs it. Its
 commands are:
 
@@ -191,6 +191,12 @@ Configuration is environment-based, loaded via `python-dotenv` at CLI startup.
 `MAX_LLM_CALLS`, `LLM_WORKERS`, `NAMING_BATCH_FUNCTIONS`,
 `NAMING_MAX_OUTPUT_TOKENS`, and the three prompt/context byte limits. Optional
 Ghidra settings and the paired toolchain are documented in `docs/guides/GHIDRA.md`.
+Binary Ninja Personal uses the owned GUI bridge documented in
+`docs/guides/BINARYNINJA.md`. Keep its runtime self-contained: it is copied into
+the GUI plugin and must not import the ClawMark application. Never import the
+licensed API from the CLI or terminate the user's GUI. Record inferred HLIL/MLIL
+facts separately from confirmed native call targets. Run `tests.test_binaryninja`
+for bridge changes; `CLAWMARK_TEST_BINARYNINJA=1` explicitly enables native tests.
 `HUGGINGFACE_TOKEN` and the `--hf-token` flag are legacy aliases for
 `AI_API_KEY`. When you add a setting, document it in `.env.example` in the same
 change.

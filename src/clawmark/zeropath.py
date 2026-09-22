@@ -290,6 +290,8 @@ def write_project_readme(output_dir: str, binary_name: str, sha256: str):
     backend_name = backend.get("backend") if isinstance(backend, dict) else None
     if backend_name == "ghidra":
         decompilation = "The decompilation backend was Ghidra."
+    elif backend_name == "binaryninja":
+        decompilation = "The decompilation backend was Binary Ninja."
     elif backend_name == "radare2":
         decompilation = "The decompilation backend was radare2."
     else:

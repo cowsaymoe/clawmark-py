@@ -49,6 +49,10 @@ def native_tag_names(text: str) -> Iterable[Tuple[str, str]]:
                 depth += (text[cursor] == "(") - (text[cursor] == ")")
                 cursor += 1
             start = cursor + len(text[cursor:]) - len(text[cursor:].lstrip())
+        # An anonymous fixed-width enum starts with ':'; that separator is not
+        # a native identity and must never become a global rename for colons.
+        if start >= len(text) or not (text[start].isalpha() or text[start] == "_"):
+            continue
         end = start
         depth = 0
         while end < len(text):
@@ -57,6 +61,12 @@ def native_tag_names(text: str) -> Iterable[Tuple[str, str]]:
                 depth += 1
             elif char == ">" and depth:
                 depth -= 1
+            elif (
+                not depth
+                and char == ":"
+                and not (text[end : end + 2] == "::" or text[end - 1 : end + 1] == "::")
+            ):
+                break
             elif not depth and not (char.isalnum() or char in "_:.~"):
                 break
             end += 1
@@ -246,12 +256,32 @@ def apply_native_source_tokens(
         (record, record["alias"]) for record in evidence.get("source_registers", [])
     )
     bindings.extend(
+        (record, record["alias"]) for record in evidence.get("source_locals", [])
+    )
+    bindings.extend(
         (record, record["alias"]) for record in evidence.get("source_functions", [])
     )
     for record in evidence.get("source_calls", []):
         target = (call_targets or {}).get(record["target"])
         if target:
             bindings.append((record, target))
+    from clawmark.reconstruction.writer import escape_c_string
+
+    for record in evidence.get("source_string_quotes", []):
+        if record["source"] != '"':
+            raise ValueError("Invalid native string quote binding")
+        bindings.append((record, escape_c_string('"')))
+    for record in evidence.get("source_signed_constants", []):
+        bits, value = record["bits"], record["value"]
+        if (
+            bits not in (8, 16, 32, 64)
+            or type(value) is not int
+            or not (1 << (bits - 1)) <= value < (1 << bits)
+            or not re.fullmatch(r"0[xX][0-9a-fA-F]+|[0-9]+", record["source"])
+            or int(record["source"], 0) != value
+        ):
+            raise ValueError("Invalid native signed literal binding")
+        bindings.append((record, f"((int{bits}_t)0x{value:x})"))
     if not bindings:
         return code
     if hashlib.sha256(code.encode()).hexdigest() != evidence.get("source_sha256"):
@@ -260,7 +290,10 @@ def apply_native_source_tokens(
         )
     edits = []
     for record, replacement in bindings:
-        if not re.fullmatch(r"[A-Za-z_]\w*|\([A-Za-z_]\w*\[0\]\)", replacement):
+        if replacement != escape_c_string('"') and not re.fullmatch(
+            r"[A-Za-z_]\w*|\([A-Za-z_]\w*\[0\]\)|\(\(int(?:8|16|32|64)_t\)0x[0-9a-f]+\)",
+            replacement,
+        ):
             raise ValueError("Invalid native source replacement")
         for start, end in record["spans"]:
             if not 0 <= start < end <= len(code) or code[start:end] != record["source"]:

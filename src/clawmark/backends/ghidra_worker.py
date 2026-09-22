@@ -211,6 +211,8 @@ class GhidraSession:
         self.source = request["source"]
         self.directory = directory
         marker = directory / "analysis-complete.json"
+        cached_analysis = marker.exists()
+        analysis_started = time.monotonic()
         if not marker.exists():
             with pyghidra.transaction(program, "ClawMark analysis configuration"):
                 options = pyghidra.analysis_properties(program)
@@ -266,7 +268,15 @@ class GhidraSession:
         self.decompiler.toggleSyntaxTree(True)
         if not self.decompiler.openProgram(program):
             raise RuntimeError(str(self.decompiler.getLastMessage()))
-        return self.metadata()
+        result = self.metadata()
+        result["native_metrics"] = {
+            "native_cache_hit": cached_analysis,
+            "analysis_seconds": 0.0
+            if cached_analysis
+            else json.loads(marker.read_text())["analysis_seconds"],
+            "analysis_and_metadata_seconds": time.monotonic() - analysis_started,
+        }
+        return result
 
     def metadata(self) -> Dict:
         from ghidra.program.model.data import StringDataInstance

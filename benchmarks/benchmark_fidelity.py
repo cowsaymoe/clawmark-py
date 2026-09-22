@@ -12,7 +12,19 @@ from typing import Dict, List
 
 from benchmarks.compare_backends import c_calls
 from clawmark.reconstruction.store import atomic_json, file_hash
-from clawmark.validation.target import find_clang
+from clawmark.validation.source_evidence import source_facts
+from clawmark.validation.target import find_clang, project_info
+
+
+ENTRY_ARITIES = {
+    "record_write": 2,
+    "byte_offset": 1,
+    "word_offset": 1,
+    "constant_value": 0,
+    "unsigned_limit": 1,
+    "signed_limit": 1,
+    "invoke": 1,
+}
 
 
 def llvm_tool(name: str, clang: str) -> str:
@@ -61,6 +73,11 @@ def build_cross_fixtures(root: Path) -> List[Dict]:
                 "-ffreestanding",
                 "-fno-builtin",
                 "-fno-inline",
+                # Retain the indirect-call fixture instead of an IPA clone
+                # specialized for entry's known callback. The oracle checks
+                # the resulting machine symbols and edges independently.
+                "-mllvm",
+                "-funcspec-max-iters=0",
                 "-fno-optimize-sibling-calls",
                 "-fno-stack-protector",
                 "-fno-pie",
@@ -125,11 +142,18 @@ def score_cross(output_dir: Path, oracle_path: str) -> Dict:
         if entry["address"] in truth
     }
     edges, found = set(), set()
+    source = source_facts(output_dir, project_info(str(output_dir)))
+    properties = {
+        original: score_properties(original, {}, names) for original in truth.values()
+    }
     for function in manifest["functions"]:
         if function["address"] not in truth or not function["source_file"]:
             continue
         original = truth[function["address"]]
         found.add(function["address"])
+        properties[original] = score_properties(
+            original, source["functions"].get(function["emitted_name"], {}), names
+        )
         lines = (output_dir / function["source_file"]).read_text().splitlines()
         code = "\n".join(lines[function["start_line"] - 1 : function["end_line"]])
         edges.update(
@@ -143,9 +167,132 @@ def score_cross(output_dir: Path, oracle_path: str) -> Dict:
         "resolved_edges": len(expected & edges),
         "missing_edges": sorted(expected - edges),
         "extra_edges": sorted(edges - expected),
+        "property_checks": properties,
+        "property_counts": {
+            status: sum(
+                check["status"] == status
+                for checks in properties.values()
+                for check in checks
+            )
+            for status in ("retained", "changed", "unknown")
+        },
+        "property_scope": "Selected AST properties of trusted source fixtures; not semantic equivalence or SAST recall",
         "quality": manifest.get("quality", {}).get("summary"),
         "coverage": manifest["coverage"],
     }
+
+
+def score_properties(original: str, facts: Dict, names: Dict) -> List[Dict]:
+    """Check independent source constants, offsets, predicates and call arities.
+
+    A compiler recovery AST or an unsupported expression cannot establish a
+    match. These deliberately narrow properties do not assert whole-function
+    correctness, instruction equivalence, or native evidence confirmation.
+    """
+    if not facts.get("function_valid"):
+        labels = (
+            ["call arity: " + name for name in ENTRY_ARITIES]
+            if original == "entry"
+            else [original]
+        )
+        return [
+            {"property": label, "status": "unknown", "reason": "No valid function AST"}
+            for label in labels
+        ]
+
+    def checked(label, expected, observed, *, known=True):
+        return {
+            "property": label,
+            "expected": expected,
+            "observed": observed,
+            "status": ("retained" if expected == observed else "changed")
+            if known
+            else "unknown",
+        }
+
+    parameters = facts.get("parameters", [])
+    if original == "constant_value":
+        observed = [item["constant"] for item in facts.get("returns", [])]
+        return [
+            checked(
+                "constant return",
+                [7],
+                observed,
+                known=bool(observed) and None not in observed,
+            )
+        ]
+    if original in ("byte_offset", "word_offset", "record_write"):
+        expected = {
+            "byte_offset": [[13, 1]],
+            "word_offset": [[8, 4]],
+            "record_write": [[4, 1], [8, 4]],
+        }[original]
+        observed = sorted(
+            {
+                (item["offset"], item["size"])
+                for item in facts.get("memory", [])
+                if parameters and item["base"] == parameters[0]
+            }
+        )
+        return [
+            checked(
+                "parameter memory offsets and widths",
+                expected,
+                [list(item) for item in observed],
+                known=bool(observed),
+            )
+        ]
+    if original in ("signed_limit", "unsigned_limit"):
+        unsigned = original == "unsigned_limit"
+        boundary = 0xFFFFFFF9 if unsigned else -7
+        observed = []
+        reverse = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
+        for comparison in facts.get("comparisons", []):
+            left, right = comparison["operands"]
+            operator = comparison["operator"]
+            if right["variable"] in parameters and left["constant"] is not None:
+                left, right = right, left
+                operator = reverse[operator]
+            if left["variable"] not in parameters or right["constant"] is None:
+                continue
+            limit = right["constant"]
+            if operator == "<=":
+                operator, limit = "<", limit + 1
+            observed.append(
+                {
+                    "operator": operator,
+                    "boundary": limit,
+                    "unsigned": "unsigned" in left["type"],
+                    "width": left["size"],
+                }
+            )
+        expected = [
+            {"operator": "<", "boundary": boundary, "unsigned": unsigned, "width": 4}
+        ]
+        return [
+            checked(
+                "32-bit parameter comparison", expected, observed, known=bool(observed)
+            )
+        ]
+    if original == "invoke":
+        observed = [
+            item["arity"] for item in facts.get("calls", []) if item["name"] is None
+        ]
+        return [checked("indirect callback arity", [0], observed)]
+    if original == "entry":
+        return [
+            checked(
+                "call arity: " + name,
+                [arity],
+                [
+                    item["arity"]
+                    for item in facts.get("calls", [])
+                    if names.get(item["name"]) == name
+                ],
+            )
+            for name, arity in ENTRY_ARITIES.items()
+        ]
+    return []
 
 
 if __name__ == "__main__":

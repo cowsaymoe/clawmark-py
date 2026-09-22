@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from clawmark.validation import compiler as validator
-from clawmark.backends.base import BackendHealth, EvidenceBackend
+from clawmark.backends.base import BackendHealth, BackendMetrics, EvidenceBackend
 from clawmark.backends.packing import is_upx_packed_pe
 from clawmark.reconstruction.context import (
     dependency_order,
@@ -46,7 +46,7 @@ from clawmark.reconstruction.repair_guard import preserves_operations
 from clawmark.reconstruction.naming import NamingLimits, NamingPass
 
 
-PIPELINE_VERSION = 10
+PIPELINE_VERSION = 13
 EXTRACTION_SCHEMA = 2
 
 
@@ -294,6 +294,16 @@ class ReconstructionPipeline:
                     }
                     for item in extracted["imports"]
                 ]
+                if extracted["decompiler"] == "binaryninja":
+                    from clawmark.reconstruction.binaryninja import (
+                        normalize_annotations,
+                    )
+
+                    extracted["types"] = [
+                        normalize_annotations(item) for item in extracted["types"]
+                    ]
+                    for item in extracted["imports"]:
+                        item["signature"] = normalize_annotations(item["signature"])
                 index_extraction(store, self.extraction_key, extracted)
 
                 # Step 2: normalize shared identities/declarations before bodies.
@@ -521,6 +531,8 @@ class ReconstructionPipeline:
         with self.backend.deadline(timeout):
             if not self.backend.open_binary(source, deep=self.deep_analysis):
                 raise RuntimeError("Binary analysis did not complete")
+        if isinstance(self.backend, BackendMetrics):
+            self.extraction_stats["native"] = self.backend.get_backend_metrics()
         metadata = self.store.get("metadata", self.extraction_key)
         if metadata is None:
             with self.backend.deadline(timeout):
@@ -705,6 +717,9 @@ class ReconstructionPipeline:
                 minimum,
                 PIPELINE_VERSION,
                 extracted.get("type_renames", {}),
+                file_hash(str(Path(__file__).with_name("binaryninja.py")))
+                if extracted["decompiler"] == "binaryninja"
+                else None,
             ]
         )
         # The map is rebuilt cheaply from facts; normalized body artifacts remain
@@ -723,23 +738,39 @@ class ReconstructionPipeline:
 
             call_targets = native_import_call_targets(extracted["functions"])
 
+            def normalize_body(data: Dict) -> Dict:
+                evidence = data.get("evidence", {})
+                if extracted["decompiler"] == "binaryninja":
+                    from clawmark.reconstruction.binaryninja import (
+                        local_token_bindings,
+                        string_token_bindings,
+                    )
+
+                    evidence = local_token_bindings(evidence)
+                    evidence = string_token_bindings(data["code"], evidence)
+                code = apply_native_source_tokens(data["code"], evidence, call_targets)
+                # Binary Ninja supplies plain source and typed bindings. Radare
+                # flag spellings such as str.member are ordinary C field accesses
+                # here, and stack0x... identifiers are not frame evidence.
+                if extracted["decompiler"] != "binaryninja":
+                    code = clean_decompiler_output(
+                        code,
+                        extracted["str_map"],
+                        address_annotations=extracted["decompiler"] == "pdc",
+                    )
+                code = rewrite_type_names(code, extracted.get("type_renames", {}))
+                return {**data, "code": code, "evidence": evidence}
+
             decompiled = {
-                name: {
-                    **data,
-                    "code": rewrite_type_names(
-                        clean_decompiler_output(
-                            apply_native_source_tokens(
-                                data["code"], data.get("evidence", {}), call_targets
-                            ),
-                            extracted["str_map"],
-                            address_annotations=extracted["decompiler"] == "pdc",
-                        ),
-                        extracted.get("type_renames", {}),
-                    ),
-                }
+                name: normalize_body(data)
                 for name, data in extracted["bodies"].items()
                 if data["size"] >= minimum
             }
+            if extracted["decompiler"] == "binaryninja":
+                from clawmark.reconstruction.binaryninja import normalize_annotations
+
+                for data in decompiled.values():
+                    data["code"] = normalize_annotations(data["code"])
             self.store.put("normalized", key, {"bodies": decompiled})
         skipped = list(extracted["skipped"])
         skipped.extend(
@@ -793,6 +824,12 @@ class ReconstructionPipeline:
         extracted["types"].extend(
             global_view_declarations(extracted["bodies"], objects, strings)
         )
+        if extracted["decompiler"] == "binaryninja":
+            from clawmark.reconstruction.binaryninja import normalize_annotations
+
+            extracted["types"] = [
+                normalize_annotations(item) for item in extracted["types"]
+            ]
         rename_map.add_global_renames(globals_map)
         rename_map.reserve_identifiers(
             item.get("c_name", "") for item in [*strings, *objects]
@@ -1510,7 +1547,7 @@ class ReconstructionPipeline:
             and len(parseable) == len(records),
             "input_limitations": self.input_limitations,
             "byte_coverage_basis": "native_address_ranges"
-            if backend["backend"] == "ghidra"
+            if backend["backend"] in ("ghidra", "binaryninja")
             else "function_address_extents",
         }
         info = extracted["binary_info"]

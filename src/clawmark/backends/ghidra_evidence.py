@@ -789,7 +789,7 @@ def function_evidence(
                             sites[site] = call
                             break
             if site in sites:
-                sites[site]["high_pcode_present"] = True
+                sites[site]["high_il_present"] = True
                 sites[site]["arguments"] = inputs[1:]
             else:
                 packet["gaps"].append(

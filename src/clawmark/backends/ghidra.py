@@ -212,6 +212,9 @@ class GhidraBackend:
     def get_binary_info(self, file_path: str) -> Dict:
         return self.facts["binary_info"]
 
+    def get_backend_metrics(self) -> Dict:
+        return dict(self.facts.get("native_metrics", {}))
+
     def get_functions_list(self) -> List[Dict]:
         return self.facts["functions"]
 
