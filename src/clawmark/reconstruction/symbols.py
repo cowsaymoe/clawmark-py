@@ -6,6 +6,19 @@ import re
 from typing import Callable, Dict, Iterable, Optional, Set, Tuple
 
 
+_NATIVE_OPERATOR_NAME = re.compile(
+    r"\boperator\s*(?:\(\s*\)|\[\s*\]|(?:new|delete)\s*(?:\[\s*\])?|"
+    r"[+\-*/%=&|^!~<>,]+)$"
+)
+_MSVC_QUOTED_SCOPE = re.compile(r"`[^`'\r\n]*'(?=\s*::)")
+
+
+def native_quoted_scope_end(text: str, start: int) -> Optional[int]:
+    """Recognize one MSVC local scope atom outside C literals and comments."""
+    match = _MSVC_QUOTED_SCOPE.match(text, start)
+    return match.end() if match else None
+
+
 def native_name_before(text: str) -> Optional[Tuple[int, int]]:
     """Locate a complete native name, including balanced templates and scopes.
 
@@ -16,7 +29,18 @@ def native_name_before(text: str) -> Optional[Tuple[int, int]]:
     cursor = end
     start = None
     while cursor:
-        if text[cursor - 1] == ">":
+        start = None
+        # Literal operator punctuation (including >> and <=>) is not a
+        # template suffix. Specializations such as operator()<int> are.
+        operator = _NATIVE_OPERATOR_NAME.search(text[:cursor])
+        if operator:
+            start = operator.start()
+        elif text[cursor - 1] == "'":
+            quoted = text.rfind("`", 0, cursor - 1)
+            if quoted >= 0 and native_quoted_scope_end(text, quoted) == cursor:
+                start = quoted
+        elif text[cursor - 1] == ">":
+            component_end = cursor
             depth = 1
             cursor -= 1
             while cursor and depth:
@@ -24,15 +48,39 @@ def native_name_before(text: str) -> Optional[Tuple[int, int]]:
                 depth += (text[cursor] == ">") - (text[cursor] == "<")
             if depth:
                 return None
-            cursor = len(text[:cursor].rstrip())
-        match = re.search(r"~?[A-Za-z_][\w.]*$", text[:cursor])
-        if match is None:
-            return None
-        start = match.start()
+            # Ghidra's synthetic lambda namespace is a complete component,
+            # not template arguments belonging to the preceding return type.
+            # Keep ordinary attached templates such as owner<lambda_1> whole.
+            if re.fullmatch(r"<lambda_[\w$]+>", text[cursor:component_end]) and (
+                cursor == 0 or not re.match(r"[\w.>]", text[cursor - 1])
+            ):
+                start = cursor
+            else:
+                cursor = len(text[:cursor].rstrip())
+        if start is None:
+            # Ghidra can flatten a lambda's scope separator while leaving its
+            # angle brackets intact: <lambda_1>__operator__.
+            match = _NATIVE_OPERATOR_NAME.search(text[:cursor]) or re.search(
+                r"(?:<lambda_[\w$]+>__)*~?[A-Za-z_][\w.]*$", text[:cursor]
+            )
+            if match is None:
+                return None
+            start = match.start()
         cursor = len(text[:start].rstrip())
         if not text[:cursor].endswith("::"):
             break
-        cursor = len(text[: cursor - 2].rstrip())
+        separator = cursor - 2
+        prefix = text[:separator].rstrip()
+        if not prefix or re.search(
+            r"(?:\b(?:return|co_return|throw|void|bool|char|short|int|long|float|double)|"
+            r"[([{=,;?:&|!+\-*/%])$",
+            prefix,
+        ):
+            # An explicit global scope has no namespace component to its left.
+            # Keep the separator without swallowing a return type or keyword.
+            start = separator
+            break
+        cursor = len(prefix)
     return (start, end) if start is not None else None
 
 
@@ -78,6 +126,8 @@ def native_namespace(namespace: str) -> str:
     """Strip Ghidra's container annotations from a source namespace."""
     namespace = re.sub(r" \(Ghidra(?:Class|Namespace)\)$", "", namespace)
     namespace = namespace.removeprefix("<EXTERNAL>::")
+    # A PE import library is Ghidra's container, not a C++ source namespace.
+    namespace = re.sub(r"^[^:]+\.(?:dll|exe|sys)::", "", namespace, flags=re.IGNORECASE)
     return "" if namespace in ("Global", "<EXTERNAL>") else namespace
 
 
@@ -261,10 +311,11 @@ def apply_native_source_tokens(
     bindings.extend(
         (record, record["alias"]) for record in evidence.get("source_functions", [])
     )
-    for record in evidence.get("source_calls", []):
-        target = (call_targets or {}).get(record["target"])
-        if target:
-            bindings.append((record, target))
+    for kind in ("source_calls", "source_function_references"):
+        for record in evidence.get(kind, []):
+            target = (call_targets or {}).get(record["target"])
+            if target:
+                bindings.append((record, target))
     from clawmark.reconstruction.writer import escape_c_string
 
     for record in evidence.get("source_string_quotes", []):

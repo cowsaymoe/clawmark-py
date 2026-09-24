@@ -584,6 +584,60 @@ def native_call(program, site, destination, kind) -> Dict:
     }
 
 
+def source_function_reference_tokens(
+    program, high, located: Iterable, code: str, references: List[Dict]
+) -> List[Dict]:
+    """Bind address-taken functions using native symbol storage and references.
+
+    Ghidra's function shell symbols can use one-byte storage, including overloaded
+    destructors passed as callbacks. They identify function entries, not byte
+    objects. Require an agreeing instruction reference before binding the token.
+    """
+    from ghidra.app.decompiler import ClangVariableToken
+    from clawmark.reconstruction.symbols import native_name_before
+
+    referenced = {}
+    for reference in references:
+        referenced.setdefault(reference["address"], []).append(reference["site"])
+    records = []
+    for token, spelling, position, end in located:
+        if not isinstance(token, ClangVariableToken):
+            continue
+        symbol = token.getHighSymbol(high)
+        if symbol is None or not symbol.isGlobal():
+            continue
+        storage = list(symbol.getStorage().getVarnodes())
+        if len(storage) != 1:
+            continue
+        address = storage[0].getAddress()
+        if (
+            address.getAddressSpace()
+            != program.getAddressFactory().getDefaultAddressSpace()
+            or program.getFunctionManager().getFunctionAt(address) is None
+            or address_text(address) not in referenced
+        ):
+            continue
+        span = native_name_before(code[:end])
+        if (
+            span is None
+            or span[0] > position
+            or re.search(r"(?:\.|->)\s*$", code[: span[0]])
+        ):
+            continue
+        target = address_text(address)
+        records.append(
+            {
+                "source": code[span[0] : end],
+                "spans": [[span[0], end]],
+                "target": target,
+                "sites": referenced[target],
+                "origin": "ghidra_function_reference_token",
+                "certainty": "confirmed",
+            }
+        )
+    return records
+
+
 def source_call_tokens(located: Iterable, code: str, sites: Dict) -> List[Dict]:
     """Bind each printed call to its own native instruction, including overloads."""
     from ghidra.app.decompiler import ClangFuncNameToken
@@ -836,6 +890,9 @@ def function_evidence(
                         ),
                         "source_registers": source_register_tokens(program, located),
                         "source_calls": source_call_tokens(located, source, sites),
+                        "source_function_references": source_function_reference_tokens(
+                            program, high, located, source, packet["references"]
+                        ),
                         "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
                     }
                     packet.update(bindings)

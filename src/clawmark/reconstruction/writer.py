@@ -86,6 +86,7 @@ BUILTIN_TYPE_NAMES = frozenset(
         "pointer64",
         "code",
         "byte",
+        "sbyte",
         "undefined",
         "undefined1",
         "undefined2",
@@ -808,6 +809,27 @@ class RenameMap:
             if bare:
                 self._reserved_identifiers[sanitize_c_identifier(bare)] = "<import>"
 
+    def set_import_aliases(self, imports: Iterable[Dict]):
+        """Bind complete C++ import identities even without a local thunk.
+
+        Direct IAT calls need no function in the native function inventory.
+        Only fully qualified, unambiguous import spellings identify a target;
+        overloads and identities shared by several libraries remain unresolved.
+        """
+        from clawmark.reconstruction.symbols import native_namespace
+
+        self._function_cache = None
+        for item in imports:
+            canonical = item.get("c_name")
+            if not canonical or item.get("unresolved_overload"):
+                continue
+            library = item.get("library", "")
+            namespace = native_namespace(library) if "::" in library else ""
+            original = item.get("original_name", item["name"])
+            for spelling in {original, re.sub(r"[^A-Za-z0-9_]", "_", original)}:
+                qualified = f"{namespace}::{spelling}" if namespace else spelling
+                self._thunk_aliases.setdefault(qualified, set()).add(canonical)
+
     def reserve_function_names(
         self,
         function_names: Iterable[str],
@@ -926,7 +948,16 @@ class RenameMap:
     # Runtime/linker functions that should never be renamed
     # "main" and recovered CRT names remain recognizable even when AI naming
     # is requested. Their bodies are still retained in the exported project.
-    _SKIP_FUNCTIONS = CRT_FUNCTIONS | {"main"}
+    _SKIP_FUNCTIONS = CRT_FUNCTIONS | {
+        "main",
+        "wmain",
+        "WinMain",
+        "wWinMain",
+        "application_main",
+        "pe_entry",
+        "dll_entry",
+        "driver_startup",
+    }
 
     def should_rename_function(self, name: str) -> bool:
         """Spend naming requests on address placeholders, preserving symbols."""
@@ -1170,6 +1201,8 @@ def _stack_slot_to_frame_offset(m: re.Match) -> str:
 
 def _transform_c_syntax(code: str, transform) -> str:
     """Apply a text transform only to C syntax, not comments or literals."""
+    from clawmark.reconstruction.symbols import native_quoted_scope_end
+
     output: List[str] = []
     syntax: List[str] = []
 
@@ -1200,6 +1233,11 @@ def _transform_c_syntax(code: str, transform) -> str:
             index = end + 2
             continue
 
+        if code[index] == "`" and (end := native_quoted_scope_end(code, index)):
+            syntax.append(code[index:end])
+            index = end
+            continue
+
         if code[index] in {'"', "'"}:
             flush_syntax()
             quote = code[index]
@@ -1224,6 +1262,8 @@ def _transform_c_syntax(code: str, transform) -> str:
 
 def _masked_c_syntax(code: str) -> str:
     """Mask comments and literals while preserving source offsets."""
+    from clawmark.reconstruction.symbols import native_quoted_scope_end
+
     masked = list(code)
     index = 0
     while index < len(code):
@@ -1243,6 +1283,12 @@ def _masked_c_syntax(code: str) -> str:
                 return ""
             masked[index] = masked[index + 1] = " "
             index += 2
+            continue
+        if code[index] == "`" and (end := native_quoted_scope_end(code, index)):
+            # MSVC local scopes quote a signature that can contain parentheses.
+            # Treat it as one name atom, preserving offsets into the raw source.
+            masked[index:end] = "_" * (end - index)
+            index = end
             continue
         if code[index] in {'"', "'"}:
             quote = code[index]
@@ -2299,6 +2345,7 @@ class ProjectWriter:
                 "/* Other compilers leave unsupported pointer widths undeclared. */",
                 "typedef void               code;       /* Ghidra function-pointer target */",
                 "typedef unsigned char      byte;",
+                "typedef signed char        sbyte;",
                 "typedef unsigned char      undefined;",
                 "typedef unsigned char      undefined1;",
                 "typedef unsigned short     undefined2;",
@@ -2866,6 +2913,7 @@ class Reconstructor:
         from clawmark.reconstruction.symbols import (
             local_identifiers,
             native_function_aliases,
+            native_name_before,
         )
 
         alias_owners: Dict[str, Set[str]] = {}
@@ -2926,7 +2974,15 @@ class Reconstructor:
             )
 
             def replace_calls(syntax: str) -> str:
-                return pattern.sub(lambda match: replacements[match.group(0)], syntax)
+                def replace(match: re.Match) -> str:
+                    span = native_name_before(syntax[: match.end()])
+                    if span is not None and span[0] < match.start():
+                        # A short alias cannot rename the suffix of a qualified
+                        # identity. Exact native call tokens handle elided scopes.
+                        return match.group(0)
+                    return replacements[match.group(0)]
+
+                return pattern.sub(replace, syntax)
 
             data["code"] = _transform_c_syntax(data["code"], replace_calls)
 

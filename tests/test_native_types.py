@@ -13,6 +13,7 @@ import unittest
 from clawmark.reconstruction.symbols import (
     apply_native_source_tokens,
     native_import_call_targets,
+    native_name_before,
     prepare_import_symbols,
 )
 from clawmark.validation.quality import quality_report
@@ -222,7 +223,10 @@ class NativeTypeTests(unittest.TestCase):
         header = writer._generate_types_header([]).replace(
             '#include "decompiler_intrinsics.h"', generate_intrinsics_header()
         )
-        assertions = []
+        assertions = [
+            '_Static_assert(sizeof(sbyte) == 1 && (sbyte)-1 < 0, "signed byte");',
+            '_Static_assert(sizeof(byte) == 1 && (byte)-1 == 255, "unsigned byte");',
+        ]
         for width in (3, 5, 6, 7):
             mask = (1 << (8 * width)) - 1
             assertions.extend(
@@ -344,6 +348,173 @@ class NativeTypeTests(unittest.TestCase):
                     "long func_1000(int value)",
                 )
 
+    def test_lambda_and_call_operator_names_preserve_the_return_type(self):
+        for name in (
+            "<lambda_1>::operator()",
+            "<lambda_abcdef>::operator__",
+            "<lambda_1>__operator__",
+            "ns::<lambda_1>__operator__",
+            "ns::<lambda_1>::operator()<int>",
+            "owner<int>::operator[]",
+            "owner<int>::operator=",
+            "owner<int>::operator<<",
+            "owner<int>::operator>>",
+            "owner<int>::operator<=>",
+            "owner<int>::operator new[]",
+            "owner<lambda_1>::read",
+            "owner <int>::read",
+            "::read",
+            "::ns::read",
+        ):
+            with self.subTest(name=name):
+                source = f"/* {name} */\nlong {name}(int value) {{ return value; }}"
+                result = canonicalize_function_definition(source, "native_handler")
+                self.assertEqual(
+                    result,
+                    f"/* {name} */\nlong native_handler(int value) {{ return value; }}",
+                )
+                prototype = ProjectWriter._extract_prototype(result, "native_handler")
+                self.assertEqual(prototype, "long native_handler(int value)")
+                self.compile_types([prototype + ";", result], "")
+
+    def test_msvc_quoted_local_scope_is_one_complete_identity(self):
+        namespace = "`protected:_void___cdecl_CWinApp::UpdatePrinterSelection(int)___ptr64'::__l1"
+        native = namespace + "::dtor_1"
+        source = f"/* {native} */\nvoid {native}(int value) {{ (void)value; }}"
+        span = native_name_before("void " + native)
+        self.assertEqual(span, (5, 5 + len(native)))
+        result = canonicalize_function_definition(source, "native_destructor")
+        self.assertEqual(
+            result,
+            f"/* {native} */\nvoid native_destructor(int value) {{ (void)value; }}",
+        )
+        names = RenameMap()
+        names.reserve_function_names(
+            ["dtor$1"],
+            [{"name": "dtor$1", "provenance": {"namespace": namespace}}],
+        )
+        names.add_function_rename("dtor$1", "native_destructor")
+        caller = f'void caller(void) {{ const char *s = "{native}"; {native}(1); }}'
+        renamed = names.apply_function_renames(caller)
+        self.assertIn(f'"{native}"', renamed)
+        self.assertIn("native_destructor(1);", renamed)
+        self.compile_types([result, renamed], "")
+
+    def test_native_internal_overloads_bind_each_call_before_lexical_cleanup(self):
+        source = (
+            "int main(void) { /* ns::operator__<> */ "
+            "int (*step)(int) = ns::operator__<>; "
+            "return ns::operator__<>(2) + ns::operator__<>(3); }"
+        )
+        bindings = []
+        for argument, address in ((2, "0x2000"), (3, "0x3000")):
+            start = source.index(f"ns::operator__<>({argument})")
+            bindings.append(
+                {
+                    "source": "ns::operator__<>",
+                    "spans": [[start, start + len("ns::operator__<>")]],
+                    "target": address,
+                }
+            )
+
+        class NativeFixture(FakeBackend):
+            def get_type_layouts(self):
+                return {}
+
+            def get_functions_list(self):
+                return [
+                    {
+                        **item,
+                        **(
+                            {
+                                "original_name": "operator()<>",
+                                "provenance": {"namespace": "ns"},
+                            }
+                            if item["address"] != "0x1000"
+                            else {}
+                        ),
+                    }
+                    for item in super().get_functions_list()
+                ]
+
+            def get_function_evidence(self, address, *, normalized=False):
+                code = self.codes[address]
+                return {
+                    "origin": "ghidra",
+                    "source_sha256": hashlib.sha256(code.encode()).hexdigest(),
+                    "source_calls": bindings if address == "0x1000" else [],
+                    "source_function_references": [
+                        {
+                            "source": "ns::operator__<>",
+                            "spans": [
+                                [
+                                    source.index("ns::operator__<>;"),
+                                    source.index("ns::operator__<>;")
+                                    + len("ns::operator__<>"),
+                                ]
+                            ],
+                            "target": "0x3000",
+                        }
+                    ]
+                    if address == "0x1000"
+                    else [],
+                }
+
+        backend = NativeFixture(
+            {
+                "0x1000": source,
+                "0x2000": "int ns::operator()<>(int value) { return value + 1; }",
+                "0x3000": "int ns::operator()<>(int value) { return value + 2; }",
+            }
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "binary").write_bytes(b"static overload fixture")
+            for resume in (False, True):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    completed = Reconstructor(backend, None).run(
+                        str(root / "binary"),
+                        str(root / "out"),
+                        cache_dir=str(root / "cache"),
+                        max_llm_calls=0,
+                        no_rewrite=True,
+                        resume=resume,
+                    )
+                self.assertTrue(
+                    completed, (root / "out/RECONSTRUCTION_REPORT.md").read_text()
+                )
+                manifest = json.loads((root / "out/MANIFEST.json").read_text())
+                functions = {item["address"]: item for item in manifest["functions"]}
+                caller = root / "out" / functions["0x1000"]["source_file"]
+                first, second = (
+                    functions[address]["emitted_name"]
+                    for address in ("0x2000", "0x3000")
+                )
+                self.assertNotEqual(first, second)
+                self.assertIn(f"return {first}(2) + {second}(3);", caller.read_text())
+                self.assertIn(f"int (*step)(int) = {second};", caller.read_text())
+                self.assertIn("/* ns::operator__<> */", caller.read_text())
+
+    def test_call_operator_returning_array_pointer_preserves_its_extent(self):
+        for name in ("operator()<>", "ns::<lambda_1>::operator()<int>"):
+            with self.subTest(name=name):
+                source = (
+                    f"unsigned char (*)[32] {name}(unsigned char (*data)[32]) "
+                    "{ return data; }"
+                )
+                result = canonicalize_function_definition(source, "read_block")
+                prototype = ProjectWriter._extract_prototype(result, "read_block")
+                self.assertEqual(
+                    prototype,
+                    "unsigned char (*read_block(unsigned char (*data)[32]))[32]",
+                )
+                self.compile_types(
+                    [prototype + ";", result],
+                    "_Static_assert(__builtin_types_compatible_p("
+                    "__typeof__(read_block(0)), unsigned char (*)[32]), "
+                    '"array return extent");',
+                )
+
     def test_type_renames_do_not_change_qualified_function_aliases(self):
         types, mapping = type_namespace(["struct box<int> { int value; };"], [])
         source = (
@@ -370,6 +541,21 @@ class NativeTypeTests(unittest.TestCase):
             "return read_value(value);", names.apply_function_renames(rewritten)
         )
         self.assertTrue(any(item.startswith("typedef struct") for item in types))
+
+    def test_native_type_cast_before_a_parenthesized_expression_is_rewritten(self):
+        native = "basic_filebuf<char,std::char_traits<char>_>"
+        source = f"unsigned char f(int value) {{ return ({native})(value == 1); }}"
+        rewritten = rewrite_type_names(source, {native: "native_filebuf"})
+        self.assertIn("return (native_filebuf)(value == 1);", rewritten)
+        self.compile_types(["typedef unsigned char native_filebuf;", rewritten], "")
+        # A local callback shadows a same-spelled native type. Constructor and
+        # qualified method calls are likewise not casts.
+        callback = "int f(int (*kind)(int)) { return (kind)(3); }"
+        self.assertEqual(
+            rewrite_type_names(callback, {"kind": "native_kind"}), callback
+        )
+        calls = f"{native}(1); ns::{native}::read(2);"
+        self.assertEqual(rewrite_type_names(calls, {native: "native_filebuf"}), calls)
 
     def test_external_namespace_is_not_part_of_a_cpp_call_spelling(self):
         names = RenameMap()
@@ -466,6 +652,55 @@ class NativeTypeTests(unittest.TestCase):
         self.assertNotIn("overloaded", declarations)
         self.assertIn("extern ssize_t read(int, void *, size_t);", declarations)
 
+    def test_direct_cpp_imports_without_thunks_drop_the_dll_container(self):
+        imports = [
+            {
+                "name": "good",
+                "library": f"MSVCP140.DLL::{namespace} (GhidraClass)",
+                "signature": "int good(void *)",
+                "signature_source": "IMPORTED",
+            }
+            for namespace in ("std::ios_base", "other::ios_base")
+        ]
+        imports, functions = prepare_import_symbols(imports, [])
+        self.assertEqual(functions, [])
+        names = RenameMap()
+        names.set_import_aliases(imports)
+        source = (
+            "int f(void *p) { /* std::ios_base::good(p) */ "
+            "return std::ios_base::good(p) + other::ios_base::good(p) + good(p); }"
+        )
+        result = names.apply_function_renames(source)
+        first, second = [item["c_name"] for item in imports]
+        self.assertNotEqual(first, second)
+        self.assertIn(f"return {first}(p) + {second}(p) + good(p);", result)
+        self.assertIn("/* std::ios_base::good(p) */", result)
+        self.compile_types(
+            [
+                f"int {first}(void *);",
+                f"int {second}(void *);",
+                "int good(void *);",
+                result,
+            ],
+            "",
+        )
+
+    def test_cpp_imports_shared_by_libraries_are_not_bound_by_short_names(self):
+        imports = [
+            {
+                "name": "read",
+                "library": library + "::sample",
+                "signature": "int read(int)",
+            }
+            for library in ("FIRST.DLL", "SECOND.DLL")
+        ]
+        imports, _ = prepare_import_symbols(imports, [])
+        names = RenameMap()
+        names.set_import_aliases(imports)
+        self.assertTrue(all(item.get("unresolved_overload") for item in imports))
+        source = "void f(void) { sample::read(1); read(2); }"
+        self.assertEqual(names.apply_function_renames(source), source)
+
     def test_call_edges_resolve_overloads_without_stealing_local_callbacks(self):
         imports = [
             {"name": "step", "library": "<EXTERNAL>::sample"},
@@ -511,6 +746,15 @@ class NativeTypeTests(unittest.TestCase):
                 self.assertIn(
                     "return step(1) + " + expected + "(2);", bodies["caller"]["code"]
                 )
+        bodies = {
+            "caller": {
+                "code": "int caller(void) { return sample::step(2) + other::step(3); }"
+            }
+        }
+        Reconstructor._resolve_ambiguous_call_sites(
+            bodies, {"caller": ["first"]}, functions, names
+        )
+        self.assertIn(f"return {first}(2) + other::step(3);", bodies["caller"]["code"])
 
     def test_conflicting_thunk_prototypes_leave_an_overload_unresolved(self):
         functions = [

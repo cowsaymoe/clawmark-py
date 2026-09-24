@@ -8,7 +8,9 @@ from clawmark.reconstruction.store import file_hash
 from clawmark.zeropath import PackagingError, _validate_scannable_project
 
 
-def validate_upload(project_dir: str, *, allow_partial: bool = False):
+def validate_upload(
+    project_dir: str, *, allow_partial: bool = False, require_naming: bool = False
+):
     _validate_scannable_project(project_dir)
     root = Path(project_dir).resolve()
     try:
@@ -17,6 +19,25 @@ def validate_upload(project_dir: str, *, allow_partial: bool = False):
         manifest = {}
     if not isinstance(manifest, dict):
         manifest = {}
+    if require_naming:
+        naming = manifest.get("naming", {})
+        eligible = (
+            naming.get("eligible_functions") if isinstance(naming, dict) else None
+        )
+        if (
+            not isinstance(naming, dict)
+            or naming.get("enabled") is not True
+            or naming.get("skip_reason")
+            or type(eligible) is not int
+            or eligible < 0
+            or naming.get("reviewed_functions") != eligible
+            or naming.get("unprocessed_functions") != 0
+        ):
+            raise PackagingError(
+                "Upload stopped: required function/variable naming is incomplete or "
+                "unverified. Resume reconstruction with --rename and sufficient "
+                "--max-llm-calls, then retry --require-naming."
+            )
     try:
         report = validator.validate_project(str(root))
     except validator.CompilerNotFound:

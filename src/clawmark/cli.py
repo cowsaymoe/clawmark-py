@@ -614,10 +614,13 @@ class ClawMarkAnalyzer:
         max_evidence_functions: int = 100,
         symbols: Optional[str] = None,
         symbol_file: Optional[str] = None,
+        require_naming: bool = False,
     ) -> bool:
         """Reconstruct, then require verified coverage before a ZeroPath upload."""
         if strict and allow_partial:
             raise ValueError("--strict conflicts with --allow-partial")
+        if require_naming and no_rename:
+            raise ValueError("--require-naming conflicts with --no-rename")
         binary_name = os.path.splitext(os.path.basename(file_path))[0]
         output_dir = output_dir or default_reconstruction_dir(file_path)
         sarif_path = sarif_path or f"{binary_name}.sarif"
@@ -657,7 +660,12 @@ class ClawMarkAnalyzer:
         if no_upload:
             print(f"Reconstruction retained at {output_dir}; upload disabled")
             return True
-        return self.upload_project(output_dir, sarif_path, allow_partial=allow_partial)
+        return self.upload_project(
+            output_dir,
+            sarif_path,
+            allow_partial=allow_partial,
+            require_naming=require_naming,
+        )
 
     def upload_project(
         self,
@@ -665,6 +673,7 @@ class ClawMarkAnalyzer:
         sarif_path: Optional[str] = None,
         *,
         allow_partial: bool = False,
+        require_naming: bool = False,
     ) -> bool:
         """Package an existing reconstruction and scan it with ZeroPath."""
         provenance = self._read_manifest_provenance(project_dir)
@@ -676,7 +685,9 @@ class ClawMarkAnalyzer:
             from clawmark.validation.upload import validate_upload
 
             with zeropath_client.project_snapshot(project_dir) as snapshot:
-                validate_upload(snapshot, allow_partial=allow_partial)
+                validate_upload(
+                    snapshot, allow_partial=allow_partial, require_naming=require_naming
+                )
                 commit = zeropath_client.package_project(
                     snapshot, binary_name, provenance.get("sha256", "")
                 )
@@ -957,6 +968,12 @@ Examples:
         "--sarif", help="Where to write scan results (default: <binary>.sarif)"
     )
     upload_parser.add_argument("--db", default=default_db, help="Database file path")
+    for upload_command in (scan_parser, upload_parser):
+        upload_command.add_argument(
+            "--require-naming",
+            action="store_true",
+            help="Require completed function/variable naming before uploading to ZeroPath",
+        )
 
     for reconstruction_parser in (recon_parser, scan_parser):
         reconstruction_parser.add_argument(
@@ -1128,12 +1145,16 @@ Examples:
                 max_evidence_functions=args.max_evidence_functions,
                 symbols=args.symbols,
                 symbol_file=args.symbol_file,
+                require_naming=args.require_naming,
             )
             sys.exit(0 if success else 1)
 
         elif args.command == "upload":
             success = analyzer.upload_project(
-                args.project_dir, args.sarif, allow_partial=args.allow_partial
+                args.project_dir,
+                args.sarif,
+                allow_partial=args.allow_partial,
+                require_naming=args.require_naming,
             )
             sys.exit(0 if success else 1)
 

@@ -32,6 +32,7 @@ PROJECT_IDENTITY_EXCLUSIONS = (
     "decompile_timeout",
     "evidence_schema",
     "evidence_sha256",
+    "symbol_parser_sha256",
     "type_export_schema",
 )
 
@@ -123,6 +124,11 @@ class GhidraBackend:
             "type_export_schema": 4,
             "evidence_sha256": file_hash(
                 str(Path(__file__).with_name("ghidra_evidence.py"))
+            ),
+            # The evidence exporter uses this parser for complete source-call
+            # spans. Refresh facts after a parser fix, retaining native analysis.
+            "symbol_parser_sha256": file_hash(
+                str(Path(__file__).parent.parent / "reconstruction" / "symbols.py")
             ),
             "worker_sha256": file_hash(
                 str(Path(__file__).with_name("ghidra_worker.py"))

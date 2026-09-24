@@ -287,7 +287,10 @@ class NamingPass:
         # the budget is small. Keep dependency order stable for the remainder.
         order = sorted(
             order,
-            key=lambda name: bodies[name].get("native_role", {}).get("role") != "main",
+            key=lambda name: (
+                bodies[name].get("native_role", {}).get("role")
+                not in ("main", "wmain", "application_main")
+            ),
         )
         reserved = names.reserved_identifiers
         for name in order:

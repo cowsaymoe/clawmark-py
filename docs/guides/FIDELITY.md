@@ -70,6 +70,35 @@ the export and their failures are reported; the measured tradeoff is recorded in
 
 ## Output and interpretation
 
+PE loader entries come from `AddressOfEntryPoint`, including when a DLL's many
+exports make native entry enumeration ambiguous. The export labels loader roles
+as `pe_entry`, `dll_entry`, or `driver_startup`. These can wrap the application's
+`main`, `DllMain`, or `DriverEntry`; their original ABI types stay unchanged.
+MSVC console startup can also identify `main`/`wmain` through a reachable native
+CRT call chain, matching source tokens, and argument widths. When arguments are
+optimized away, an unchanged native call result returned after CRT cleanup can
+establish the application routine. Conflicting narrow and wide CRT matches retain
+the name `application_main` and both alternatives.
+Established startup parameters get names such as `driver_object`, `argc`, and
+`argv`. `native_role` and `native_variable_renames` record these separately from AI.
+
+Use `scan --require-naming` or `upload ./out --require-naming` when completed
+function/variable naming is required before ZeroPath submission. Every eligible
+function must have a naming decision; provider failures, exhausted budgets, and
+oversized requests block this gate even with `--allow-partial`. Meaningful native
+names remain intact and uncertain locals may keep their original names. This is
+a naming coverage requirement, not proof that every inferred name is correct.
+The ordinary compilation, provenance, coverage, and evidence gates still apply.
+
+C++ calls use their own native instruction targets before lexical normalization,
+including internal overloads with identical printed names in one caller. Complete
+operator and MSVC local-scope spellings become C identities; a short alias cannot
+rewrite only the suffix of a qualified name. Changes to that parser refresh native
+source-token bindings while preserving the analyzed Ghidra project.
+Address-taken callbacks require agreement between the token's native symbol storage,
+a function entry, and an instruction reference, so duplicate destructor names retain
+their distinct targets.
+
 | Artifact | Meaning |
 |---|---|
 | `MANIFEST.json` | Addresses, emitted symbols/spans, coverage, source hashes, and quality/evidence hashes; schema 3. |

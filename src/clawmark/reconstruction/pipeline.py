@@ -55,7 +55,7 @@ from clawmark.reconstruction.repair_guard import preserves_operations
 from clawmark.reconstruction.naming import NamingLimits, NamingPass
 
 
-PIPELINE_VERSION = 13
+PIPELINE_VERSION = 17
 EXTRACTION_SCHEMA = 2
 
 
@@ -267,6 +267,15 @@ class ReconstructionPipeline:
                     self.backend.close()
                 extracted["binary_info"]["file_hash"] = binary_hash
                 extracted["binary_info"]["file_name"] = source.name
+                # Read PE startup from the binary, including on cached runs.
+                # DLL exports make native external-entry enumeration ambiguous.
+                from clawmark.backends.pe import pe_image_info
+
+                extracted["binary_info"].update(
+                    pe_image_info(
+                        str(source), extracted["binary_info"].get("image_base")
+                    )
+                )
                 from clawmark.validation.target import (
                     type_namespace,
                     rewrite_type_names,
@@ -725,6 +734,42 @@ class ReconstructionPipeline:
             type_definition_names,
         )
 
+        selected = {
+            name: data
+            for name, data in extracted["bodies"].items()
+            if data["size"] >= minimum
+        }
+        # Allocate identities before consuming native call spans: two overloads
+        # can have identical printed names even within one caller.
+        rename_map = RenameMap()
+        rename_map.set_imports(
+            [
+                name
+                for item in extracted["imports"]
+                for name in (item.get("name", ""), item.get("c_name", ""))
+                if name
+            ]
+        )
+        rename_map.set_import_aliases(extracted["imports"])
+        rename_map.reserve_identifiers(BUILTIN_TYPE_NAMES)
+        rename_map.reserve_identifiers(
+            name
+            for definition in extracted["types"]
+            for name in type_definition_names(definition)
+            if re.fullmatch(r"[A-Za-z_]\w*", name)
+        )
+        rename_map.reserve_identifiers(
+            record["alias"]
+            for body in extracted["bodies"].values()
+            for kind in ("source_objects", "source_globals", "source_registers")
+            for record in body.get("evidence", {}).get(kind, [])
+        )
+        rename_map.reserve_identifiers(
+            f"ghidra_storage_at_{int(record['address'], 0):x}"
+            for body in extracted["bodies"].values()
+            for record in body.get("evidence", {}).get("source_globals", [])
+        )
+        rename_map.reserve_function_names(selected, extracted["functions"])
         key = fingerprint(
             [
                 self.extraction_key,
@@ -752,6 +797,12 @@ class ReconstructionPipeline:
             )
 
             call_targets = native_import_call_targets(extracted["functions"])
+            call_targets.update(
+                {
+                    data["address"]: rename_map.default_function_name(name)
+                    for name, data in selected.items()
+                }
+            )
 
             def normalize_body(data: Dict) -> Dict:
                 evidence = data.get("evidence", {})
@@ -776,11 +827,7 @@ class ReconstructionPipeline:
                 code = rewrite_type_names(code, extracted.get("type_renames", {}))
                 return {**data, "code": code, "evidence": evidence}
 
-            decompiled = {
-                name: normalize_body(data)
-                for name, data in extracted["bodies"].items()
-                if data["size"] >= minimum
-            }
+            decompiled = {name: normalize_body(data) for name, data in selected.items()}
             if extracted["decompiler"] == "binaryninja":
                 from clawmark.reconstruction.binaryninja import normalize_annotations
 
@@ -799,34 +846,6 @@ class ReconstructionPipeline:
             for name, data in extracted["bodies"].items()
             if name not in decompiled
         )
-        rename_map = RenameMap()
-        rename_map.set_imports(
-            [
-                name
-                for item in extracted["imports"]
-                for name in (item.get("name", ""), item.get("c_name", ""))
-                if name
-            ]
-        )
-        rename_map.reserve_identifiers(BUILTIN_TYPE_NAMES)
-        rename_map.reserve_identifiers(
-            name
-            for definition in extracted["types"]
-            for name in type_definition_names(definition)
-            if re.fullmatch(r"[A-Za-z_]\w*", name)
-        )
-        rename_map.reserve_identifiers(
-            record["alias"]
-            for body in extracted["bodies"].values()
-            for kind in ("source_objects", "source_globals", "source_registers")
-            for record in body.get("evidence", {}).get(kind, [])
-        )
-        rename_map.reserve_identifiers(
-            f"ghidra_storage_at_{int(record['address'], 0):x}"
-            for body in extracted["bodies"].values()
-            for record in body.get("evidence", {}).get("source_globals", [])
-        )
-        rename_map.reserve_function_names(decompiled, extracted["functions"])
         strings, objects = (
             copy.deepcopy(extracted["strings"]),
             copy.deepcopy(extracted["objects"]),
@@ -857,18 +876,29 @@ class ReconstructionPipeline:
             decompiled, extracted["call_graph"], extracted["functions"], rename_map
         )
         self.owner._backfill_renames(decompiled, rename_map)
-        from clawmark.reconstruction.recovery import startup_roles
+        from clawmark.reconstruction.recovery import (
+            startup_parameter_renames,
+            startup_roles,
+        )
 
         for name, role in startup_roles(extracted).items():
             if name not in decompiled:
                 continue
             decompiled[name]["native_role"] = role
+            parameters = startup_parameter_renames(decompiled[name]["code"], role)
+            decompiled[name]["native_variable_renames"] = parameters
+            native_names = RenameMap()
+            native_names.add_variable_renames(name, parameters)
+            decompiled[name]["code"] = native_names.apply_variable_renames(
+                decompiled[name]["code"], name
+            )
+            recovered_name = role["role"]
             if (
-                rename_map.should_rename_function(name)
-                and "main" not in rename_map.reserved_identifiers
-                and "main" not in rename_map.function_renames.values()
+                (rename_map.should_rename_function(name) or name in ("entry", "entry0"))
+                and recovered_name not in rename_map.reserved_identifiers
+                and recovered_name not in rename_map.function_renames.values()
             ):
-                rename_map.add_function_rename(name, "main")
+                rename_map.add_function_rename(name, recovered_name)
         rename_map.resolve_conflicts()
         for name, data in decompiled.items():
             data["renamed_code"] = rename_map.apply_function_renames(
@@ -1540,6 +1570,7 @@ class ReconstructionPipeline:
                     "variable_renames": self.names.variable_renames.get(name, {}),
                     "rewritten_by_ai": bool(data.get("was_rewritten")),
                     "native_role": data.get("native_role"),
+                    "native_variable_renames": data.get("native_variable_renames", {}),
                     "disposition": "parseable" if parseable else "unresolved",
                 }
             )
@@ -1597,6 +1628,8 @@ class ReconstructionPipeline:
                 "architecture": info.get("architecture"),
                 "format": info.get("format"),
                 "entry_point": info.get("entry_point"),
+                "entry_point_origin": info.get("entry_point_origin"),
+                "pe": info.get("pe"),
                 "bits": info.get("bits"),
                 "endianness": info.get("endianness"),
                 "image_base": info.get("image_base"),

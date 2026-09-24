@@ -105,6 +105,163 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(bindings[0]["spans"], [[0, len("ns::step")]])
         self.assertEqual(bindings[0]["target"], "0x1000")
 
+    def test_native_call_bindings_keep_operators_and_msvc_local_scopes_whole(self):
+        from clawmark.backends.ghidra_evidence import source_call_tokens
+
+        class CallToken:
+            def __init__(self, operation):
+                self.operation = operation
+
+            def getPcodeOp(self):
+                return self.operation
+
+        for source in (
+            "std::_Yarn<char>::operator=",
+            "::_Getcoll",
+            "::ns::step",
+            "ns::operator()<>",
+            "ns::operator__<>",
+            "ns::operator>>",
+            "`void __cdecl CWinApp::Update(int)'::__l1::dtor_1",
+        ):
+            with self.subTest(source=source):
+                code = "void caller(void) { " + source + "(1); }"
+                start = code.index(source)
+                operation = Mock()
+                operation.getOpcode.return_value = 1
+                operation.getSeqnum.return_value.getTarget.return_value.getOffset.return_value = 0x10
+                operation.getInput.return_value.getAddress.return_value.getOffset.return_value = 0x2000
+                located = [(CallToken(operation), source, start, start + len(source))]
+                with patch.dict(
+                    sys.modules,
+                    {
+                        "ghidra.app.decompiler": SimpleNamespace(
+                            ClangFuncNameToken=CallToken
+                        ),
+                        "ghidra.program.model.pcode": SimpleNamespace(
+                            PcodeOp=SimpleNamespace(CALL=1)
+                        ),
+                    },
+                ):
+                    bindings = source_call_tokens(
+                        located, code, {"0x10": {"target": "0x2000"}}
+                    )
+                self.assertEqual(len(bindings), 1)
+                self.assertEqual(bindings[0]["source"], source)
+                self.assertEqual(bindings[0]["spans"], [[start, start + len(source)]])
+
+    def test_callback_tokens_require_agreeing_native_function_references(self):
+        from clawmark.backends.ghidra_evidence import source_function_reference_tokens
+        from clawmark.reconstruction.symbols import apply_native_source_tokens
+
+        class VariableToken:
+            def __init__(self, symbol):
+                self.symbol = symbol
+
+            def getHighSymbol(self, high):
+                return self.symbol
+
+        code = "void f(void) { atexit(C::~C); atexit(C::~C); }"
+        program = Mock()
+        program.getAddressFactory.return_value.getDefaultAddressSpace.return_value = (
+            "ram"
+        )
+        located, references = [], []
+        symbols = []
+        for index, match in enumerate(re.finditer("~C", code)):
+            address = Mock()
+            address.getAddressSpace.return_value = "ram"
+            address.getOffset.return_value = 0x2000 + 0x1000 * index
+            node = Mock()
+            node.getAddress.return_value = address
+            symbol = Mock()
+            symbol.isGlobal.return_value = True
+            symbol.getStorage.return_value.getVarnodes.return_value = [node]
+            symbols.append(symbol)
+            located.append((VariableToken(symbol), "~C", match.start(), match.end()))
+            references.append(
+                {"address": hex(0x2000 + 0x1000 * index), "site": hex(0x10 + index)}
+            )
+        with patch.dict(
+            sys.modules,
+            {
+                "ghidra.app.decompiler": SimpleNamespace(
+                    ClangVariableToken=VariableToken
+                )
+            },
+        ):
+            bindings = source_function_reference_tokens(
+                program, None, located, code, references
+            )
+            self.assertEqual(
+                [item["target"] for item in bindings], ["0x2000", "0x3000"]
+            )
+            self.assertEqual([item["source"] for item in bindings], ["C::~C", "C::~C"])
+            evidence = {
+                "source_sha256": hashlib.sha256(code.encode()).hexdigest(),
+                "source_function_references": bindings,
+            }
+            self.assertEqual(
+                apply_native_source_tokens(
+                    code, evidence, {"0x2000": "first_dtor", "0x3000": "second_dtor"}
+                ),
+                "void f(void) { atexit(first_dtor); atexit(second_dtor); }",
+            )
+            self.assertEqual(
+                len(
+                    source_function_reference_tokens(
+                        program, None, located, code, references[:1]
+                    )
+                ),
+                1,
+            )
+            symbols[0].isGlobal.return_value = False
+            self.assertEqual(
+                source_function_reference_tokens(
+                    program, None, located, code, references[:1]
+                ),
+                [],
+            )
+            symbols[0].isGlobal.return_value = True
+            program.getFunctionManager.return_value.getFunctionAt.return_value = None
+            self.assertEqual(
+                source_function_reference_tokens(
+                    program, None, located, code, references
+                ),
+                [],
+            )
+
+    def test_native_symbol_parser_changes_refresh_facts_but_reuse_analysis(self):
+        with tempfile.TemporaryDirectory() as directory:
+            install = Path(directory)
+            (install / "Ghidra").mkdir()
+            (install / "Ghidra/application.properties").write_text(
+                "application.version=12.1.3\n"
+            )
+            backend = GhidraBackend(install_dir=str(install))
+            identities = []
+            for revision in ("old-parser", "new-parser"):
+                with (
+                    patch("clawmark.backends.ghidra.version", return_value="3.1.0"),
+                    patch(
+                        "clawmark.backends.ghidra.file_hash",
+                        side_effect=lambda path: (
+                            revision if Path(path).name == "symbols.py" else "unchanged"
+                        ),
+                    ),
+                ):
+                    identities.append(backend.identity())
+            self.assertNotEqual(*identities)
+            projects = [
+                {
+                    key: value
+                    for key, value in item.items()
+                    if key not in PROJECT_IDENTITY_EXCLUSIONS
+                }
+                for item in identities
+            ]
+            self.assertEqual(*projects)
+
     def test_elf_import_policy_preserves_other_native_loader_defaults(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "input"

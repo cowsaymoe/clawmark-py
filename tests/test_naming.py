@@ -173,7 +173,7 @@ class NamingTests(unittest.TestCase):
         self.assertIn('"param_1"', source)
         self.assertIn("return value_iVar1", source)
         self.assertTrue(all(item["renamed_by_ai"] for item in manifest["functions"]))
-        validate_upload(str(output))
+        validate_upload(str(output), require_naming=True)
 
     def test_native_main_role_gets_first_batch_under_a_small_budget(self):
         bodies = self.bodies()
@@ -225,6 +225,23 @@ class NamingTests(unittest.TestCase):
         self.assertEqual(metrics["attempts"], 1)
         self.assertEqual(manifest["naming"]["functions_renamed"], 0)
         self.assertEqual(manifest["naming"]["unprocessed_functions"], 2)
+        from clawmark.zeropath import PackagingError
+
+        for allow_partial in (False, True):
+            with self.assertRaisesRegex(
+                PackagingError, "required function/variable naming"
+            ):
+                validate_upload(
+                    str(output), allow_partial=allow_partial, require_naming=True
+                )
+        with (
+            patch("clawmark.cli.zeropath_client.scan") as scan,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertFalse(
+                cli.ClawMarkAnalyzer().upload_project(str(output), require_naming=True)
+            )
+            scan.assert_not_called()
         for text in (
             console.getvalue(),
             (output / "RECONSTRUCTION_REPORT.md").read_text(),
@@ -251,7 +268,7 @@ class NamingTests(unittest.TestCase):
         self.assertEqual(manifest["naming"]["variables_renamed"], 2)
         source = "\n".join(path.read_text() for path in (output / "src").glob("*.c"))
         self.assertIn("process_func_00002001(value_param_1)", source)
-        validate_upload(str(output))
+        validate_upload(str(output), require_naming=True)
 
     def test_many_functions_and_locals_are_bundled(self):
         _, summary, _, _, provider, ledger = self.run_naming(self.bodies(130))
@@ -680,6 +697,27 @@ class CliNamingTests(unittest.TestCase):
                         ],
                         disabled,
                     )
+
+    def test_cli_can_require_naming_for_scan_and_existing_project_upload(self):
+        for command, method in (("scan", "scan_binary"), ("upload", "upload_project")):
+            with (
+                self.subTest(command=command),
+                patch("sys.argv", ["clawmark", command, "sample", "--require-naming"]),
+                patch("clawmark.cli.load_dotenv"),
+                patch("clawmark.cli.ClawMarkAnalyzer") as analyzer,
+            ):
+                with self.assertRaises(SystemExit) as stopped:
+                    cli.main()
+                self.assertEqual(stopped.exception.code, 0)
+                self.assertTrue(
+                    getattr(analyzer.return_value, method).call_args.kwargs[
+                        "require_naming"
+                    ]
+                )
+        with self.assertRaisesRegex(ValueError, "conflicts with --no-rename"):
+            cli.ClawMarkAnalyzer().scan_binary(
+                "unused", require_naming=True, no_rename=True
+            )
 
     def test_scan_and_reconstruct_share_default_output_and_respect_explicit_output(
         self,

@@ -299,6 +299,10 @@ def rewrite_type_names(
                 return mapping[name]
             if re.search(r"(?:&|::|->)\s*$", before) or re.match(r"\s*::", after):
                 return name
+            if re.search(r"\(\s*$", before) and re.match(r"\s*\)", after):
+                # A known, unshadowed type in (T)(expression) is a cast. The
+                # following parentheses do not turn it into a function name.
+                return mapping[name]
             if re.match(r"\s*\(", after) or re.match(r"\s*\)\s*\(", after):
                 return name
             if re.match(r"\s*(?:\*|[A-Za-z_])", after) or re.search(r"\(\s*$", before):
