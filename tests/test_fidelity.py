@@ -11,7 +11,7 @@ from unittest.mock import patch
 from clawmark.reconstruction.symbols import ReferenceMatcher
 from clawmark.backends.ghidra_worker import split_type_definitions
 from clawmark.reconstruction.context import dependency_order, pack_context
-from clawmark.validation.quality import compare_function
+from clawmark.validation.quality import compare_function, quality_report
 from clawmark.reconstruction.store import ReconstructionStore
 from clawmark.reconstruction.writer import (
     Reconstructor,
@@ -654,6 +654,55 @@ class AccuracyTests(unittest.TestCase):
                 item["property"] == "call_target" and item["status"] == "unknown"
                 for item in checks
             )
+        )
+
+    def test_qualified_external_calls_use_only_unique_import_identity(self):
+        native_call = {
+            "site": "0x1004",
+            "target": "0x39",
+            "name": "~facet",
+            "resolved_name": "~facet",
+            "external": True,
+            "kind": "direct",
+            "certainty": "confirmed",
+            "source_token": "~facet",
+            "high_il_present": True,
+        }
+        packet = {"origin": "fixture", "calls": [native_call]}
+        names = RenameMap()
+        names.add_function_rename("f", "f")
+        bodies = {"f": {"address": "0x1000", "evidence": packet}}
+        canonical = "ghidra_import_std__facet_destructor"
+
+        def check(code, imports):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "fixture.c").write_text(
+                    f"extern void {canonical}(void);\n{code}"
+                )
+                ast = source_facts(root, INFO)
+            report = quality_report(
+                bodies, names, ast, {}, {"functions": [], "imports": imports}
+            )
+            return [
+                item
+                for item in report["functions"][0]["checks"]
+                if item["property"] == "call_target"
+            ][0]
+
+        imported = [{"name": "~facet", "c_name": canonical}]
+        self.assertEqual(
+            check(f"void f(void) {{ {canonical}(); }}", imported)["status"],
+            "pass",
+        )
+        self.assertEqual(
+            check("void f(void) { }", imported)["status"],
+            "mismatch",
+        )
+        ambiguous = [*imported, {"name": "~facet", "c_name": "other_facet"}]
+        self.assertEqual(
+            check(f"void f(void) {{ {canonical}(); }}", ambiguous)["status"],
+            "unknown",
         )
 
     def test_removed_return_value_is_detected_without_guessing_a_replacement(self):

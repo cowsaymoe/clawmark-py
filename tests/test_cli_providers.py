@@ -1,6 +1,8 @@
 """CLI transport regressions using recorded response shapes, without model calls."""
 
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -9,13 +11,126 @@ from clawmark.llm.analyzer import AIAnalyzer
 from clawmark.llm.provider import ClaudeCodeProvider, CodexProvider, ProviderRefusal
 from clawmark.llm.runtime import (
     ProviderAuthenticationError,
+    ProviderConfigurationError,
     ProviderModelError,
     ProviderRequestFailed,
     RequestLedger,
 )
 
 
+class CodexConfigurationTests(unittest.TestCase):
+    def test_environment_overrides_reach_codex_without_changing_transport(self):
+        messages = [{"role": "user", "content": "Return an empty function list."}]
+        for effort, program in (
+            ("max", "daybreak_blue"),
+            ("high", "standard"),
+            ("", ""),
+        ):
+            with (
+                self.subTest(effort=effort, program=program),
+                patch.dict(
+                    os.environ,
+                    CODEX_REASONING_EFFORT=effort,
+                    CODEX_CYBER_ACCESS_PROGRAM=program,
+                ),
+                patch("clawmark.llm.provider.shutil.which", return_value="/fake/codex"),
+            ):
+                provider = CodexProvider()
+
+                def respond(argv, prompt):
+                    self.assertEqual(prompt, messages[0]["content"])
+                    self.assertEqual(argv[argv.index("--model") + 1], "gpt-6-sol")
+                    self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+                    if effort:
+                        self.assertEqual(
+                            argv[argv.index("--config") + 1],
+                            f'model_reasoning_effort="{effort}"',
+                        )
+                    else:
+                        self.assertNotIn("--config", argv)
+                    if program:
+                        self.assertEqual(
+                            argv[argv.index("--cyber-access-program") + 1], program
+                        )
+                    else:
+                        self.assertNotIn("--cyber-access-program", argv)
+                    Path(argv[argv.index("--output-last-message") + 1]).write_text(
+                        '{"functions": []}', encoding="utf-8"
+                    )
+                    return SimpleNamespace(stdout="")
+
+                try:
+                    with patch.object(provider, "_run", side_effect=respond) as run:
+                        self.assertEqual(
+                            provider.chat(messages, "gpt-6-sol"), '{"functions": []}'
+                        )
+                        run.assert_called_once()
+                finally:
+                    provider._workspace.cleanup()
+
+    def test_invalid_access_program_fails_before_launching_codex(self):
+        with (
+            patch.dict(os.environ, CODEX_CYBER_ACCESS_PROGRAM="blue"),
+            patch("clawmark.llm.provider.shutil.which", return_value="/fake/codex"),
+        ):
+            provider = CodexProvider()
+            try:
+                with patch.object(provider, "_run") as run:
+                    with self.assertRaisesRegex(
+                        ValueError, "CODEX_CYBER_ACCESS_PROGRAM"
+                    ):
+                        provider.chat([], "gpt-6-sol")
+                    run.assert_not_called()
+            finally:
+                provider._workspace.cleanup()
+
+
 class CliAuthenticationTests(unittest.TestCase):
+    def test_codex_api_key_cyber_failure_stops_once_with_a_safe_recovery_hint(self):
+        message = (
+            "Cyber access programs are disabled for this API-key session. "
+            "private-payload-token"
+        )
+        response = SimpleNamespace(
+            returncode=1,
+            stdout="\n".join(
+                json.dumps(event)
+                for event in (
+                    {"type": "thread.started", "thread_id": "fixture"},
+                    {"type": "turn.started"},
+                    {"type": "error", "message": message},
+                    {"type": "turn.failed", "error": {"message": message}},
+                )
+            ),
+            stderr="An unrelated startup warning",
+        )
+        with (
+            patch("clawmark.llm.provider.shutil.which", return_value="/fake/codex"),
+            patch("clawmark.llm.provider.subprocess.run", return_value=response) as run,
+            patch("clawmark.llm.analyzer.time.sleep") as sleep,
+        ):
+            provider = CodexProvider()
+            try:
+                ai = AIAnalyzer(model_name="gpt-6-sol", provider=provider)
+                with self.assertRaises(ProviderRequestFailed) as caught:
+                    ai._call_api(messages=[], model=ai.model_name)
+                self.assertIsInstance(
+                    caught.exception.__cause__, ProviderConfigurationError
+                )
+                metrics = ai.ledger.snapshot()
+                self.assertEqual(metrics["attempts"], 1)
+                self.assertFalse(ai.ledger.can_schedule)
+                self.assertIn(
+                    "Unset CODEX_CYBER_ACCESS_PROGRAM",
+                    metrics["requests"][0]["error_hint"],
+                )
+                self.assertIn("server defaults", metrics["requests"][0]["error_hint"])
+                self.assertNotIn("private-payload-token", json.dumps(metrics))
+                run.assert_called_once()
+                sleep.assert_not_called()
+            finally:
+                provider._workspace.cleanup()
+
     def test_inaccessible_model_stops_once_and_explains_configuration(self):
         message = (
             "There's an issue with the selected model (claude-fable-5.1). "

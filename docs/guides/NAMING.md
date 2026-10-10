@@ -25,6 +25,14 @@ model invocations, while allowing already cached names to be reused when naming
 is enabled. `--no-rename` skips both new naming requests and cached AI names.
 `--plan-only` continues to skip all naming and repair work.
 
+Native extraction completeness and shared headers are checked before new naming
+requests. If any substantive function failed to decompile, the default run makes
+no new naming or repair requests and retains the incomplete export for inspection.
+Matching cached names are still applied. After fixing native extraction, `--resume`
+retries the missing functions and reuses decisions whose code and native context
+are unchanged. Only an explicit `--allow-partial` permits new model work despite
+known native extraction gaps.
+
 ## How batches work
 
 Each packet contains multiple complete function bodies, their stable identities,
@@ -100,6 +108,42 @@ installation, authenticate that executable. Authentication errors do not cache
 empty naming decisions: `--resume` reuses extraction and retries unfinished
 naming batches. The default 100-attempt budget still applies; repeat the resume
 command to continue if the naming report shows unprocessed functions.
+
+For GPT-6 Sol with max reasoning through the Codex CLI:
+
+```dotenv
+AI_PROVIDER=codex
+AI_MODEL=gpt-6-sol
+CODEX_REASONING_EFFORT=max
+API_TIMEOUT=300
+```
+
+Use a current Codex CLI and set `AI_CLI_PATH` if the executable on `PATH` is
+older or belongs to another installation. With API-key login, leave
+`CODEX_CYBER_ACCESS_PROGRAM` unset. Codex then uses server defaults: GPT-6 Sol
+receives Daybreak Blue when the API key's organization and project have the
+required access. The CLI rejects an explicit `--cyber-access-program` selection
+for API-key sessions. With ChatGPT login, `CODEX_CYBER_ACCESS_PROGRAM=daybreak_blue`
+selects the program explicitly, subject to the account's access. See the
+[OpenAI Daybreak guide](https://developers.openai.com/api/docs/guides/daybreak).
+
+The OpenAI API provider also supports an explicit Daybreak selection:
+
+```dotenv
+AI_PROVIDER=openai
+AI_API_KEY=your_openai_api_key
+AI_MODEL=gpt-6-sol
+AI_REASONING_EFFORT=max
+AI_CYBER_ACCESS_PROGRAM=daybreak_blue
+API_TIMEOUT=300
+```
+
+These OpenAI overrides select the Responses API, retain strict naming schemas,
+and report cached and reasoning tokens. `API_TIMEOUT` allows longer reasoning
+requests; `max_output_tokens` includes reasoning and visible output. Daybreak
+must be enabled for the API key's organization/project. See the
+[OpenAI Daybreak guide](https://developers.openai.com/api/docs/guides/daybreak).
+Configuration failures stop after one attempt and show a safe recovery hint.
 
 Long batches report progress while waiting for the CLI. On interruption, new
 attempts and retries stop; responses from already running batches are retained

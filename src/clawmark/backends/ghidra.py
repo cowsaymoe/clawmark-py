@@ -24,6 +24,28 @@ GHIDRA_VERSION = "12.1.3"
 PYGHIDRA_VERSION = "3.1.0"
 WORKER_SCHEMA = 1
 
+# Exact source pairs whose only export change is retrying previously failed
+# decompilations. Any later worker/helper change stops compatibility reuse
+# until its successful primary exports have been audited again.
+RECOVERY_EXPORT_COMPATIBILITY = {
+    (worker, recovery): previous
+    # Both checkout line endings represent the same audited source change.
+    for worker, previous in (
+        (
+            "2e3c264361f71571c57ab3f7268541c0ceb193454a4e2174e484b6029ab59f49",
+            "35797a325ce72c8be4b67f13a3bbf3e74c97f04f7c8d5b3ca8c9377eca4d7abe",
+        ),
+        (
+            "409b99d33627b4810d0c0126ac8eda7167e0df56c1450904875749810f29702a",
+            "638ac568a29d6e4f31c0c4e29df03b115111607ab9e4f3f98acf7f80a076977e",
+        ),
+    )
+    for recovery in (
+        "70e9db31e81526b50252c9c2b7d32b272453974ebea1b3e7f391f3a675911481",
+        "308f8c6a5a107ccbb018d57c353a3876848935810b6c59d86cf79730eac6bcdc",
+    )
+}
+
 # Keys excluded here affect only fact export, so changing one reuses the
 # analyzed native project. Anything that affects native analysis must stay out
 # of this tuple, which is why new keys invalidate by default.
@@ -34,6 +56,7 @@ PROJECT_IDENTITY_EXCLUSIONS = (
     "evidence_sha256",
     "symbol_parser_sha256",
     "type_export_schema",
+    "decompile_recovery_sha256",
 )
 
 
@@ -133,6 +156,9 @@ class GhidraBackend:
             "worker_sha256": file_hash(
                 str(Path(__file__).with_name("ghidra_worker.py"))
             ),
+            "decompile_recovery_sha256": file_hash(
+                str(Path(__file__).with_name("ghidra_decompile.py"))
+            ),
             "analysis_options": self.options,
             "analysis_timeout": self.timeout,
             "decompile_timeout": self.decompile_timeout,
@@ -142,6 +168,22 @@ class GhidraBackend:
             # that predate this feature unchanged.
             **identity_fields(self.symbols),
         }
+
+    def compatible_export_identities(self, identity: Dict) -> List[Dict]:
+        previous = RECOVERY_EXPORT_COMPATIBILITY.get(
+            (identity["worker_sha256"], identity["decompile_recovery_sha256"])
+        )
+        if previous is None:
+            return []
+        # Keep every analysis, ABI, evidence, symbol, and timeout field exact.
+        # Only the audited retry implementation differs from the old export.
+        compatible = {
+            key: value
+            for key, value in identity.items()
+            if key != "decompile_recovery_sha256"
+        }
+        compatible["worker_sha256"] = previous
+        return [compatible]
 
     def get_symbol_provenance(self) -> Dict:
         """Report the symbol-file policy and what it resolved to."""

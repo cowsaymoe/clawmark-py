@@ -12,8 +12,9 @@ flowchart LR
     CLI[CLI] --> Backend[Static backend extraction]
     Backend --> Store[Persistent facts and evidence]
     Store --> Normalize[Normalize native identities]
-    Normalize --> Naming[Cached batched naming]
-    Naming --> Writer[Emit C]
+    Normalize --> Preflight[Emit C and preflight shared headers]
+    Preflight --> Naming[Reuse names and batch missing decisions]
+    Naming --> Writer[Emit named C]
     Writer --> Validation[Compiler and evidence checks]
     Validation --> Repair[Bounded diagnostic repairs]
     Repair --> Validation
@@ -22,6 +23,10 @@ flowchart LR
 ```
 
 The pipeline emits and checks deterministic C before requesting model repairs.
+Substantive native extraction gaps block new naming and repair requests unless
+partial output is explicitly allowed. Shared headers must pass before naming
+requests. Matching cached names remain reusable when native extraction is
+incomplete; a resume retries missing functions and keeps successful native facts.
 Native analysis, extracted facts, and accepted repairs are cached separately.
 Disposable C drafts use the system temporary directory before publication, so
 WSL validation does not need to work on a Windows-mounted cache filesystem.
@@ -57,6 +62,7 @@ commands can use a project's `.env` outside this checkout.
 | [backends/radare2.py](../src/clawmark/backends/radare2.py) | All radare2 commands, boundary normalization, and deadlines. |
 | [backends/ghidra.py](../src/clawmark/backends/ghidra.py) | Worker lifecycle, RPC, version checks, and persistent native project identity. |
 | [backends/ghidra_worker.py](../src/clawmark/backends/ghidra_worker.py) | The isolated `python -m clawmark.backends.ghidra_worker` process that owns the JVM and native project. |
+| [backends/ghidra_decompile.py](../src/clawmark/backends/ghidra_decompile.py) | Bounded recovery of overlapping stack inputs with explicit stack memory and unchanged native analysis facts. |
 | [backends/ghidra_evidence.py](../src/clawmark/backends/ghidra_evidence.py) | Static call, P-code, control-flow, and layout evidence extracted inside the worker. |
 | [backends/ghidra_recovery.py](../src/clawmark/backends/ghidra_recovery.py) | Recover untyped tail-wrapper return signatures from native exits before C export. |
 | [backends/binaryninja.py](../src/clawmark/backends/binaryninja.py) | Binary Ninja GUI adapter, host Python relay, staged input verification, and isolated native cache identity. |

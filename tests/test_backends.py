@@ -14,7 +14,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from clawmark.backends.base import BinaryBackend, SymbolBackend, select_backend
-from clawmark.backends.ghidra import PROJECT_IDENTITY_EXCLUSIONS, GhidraBackend
+from clawmark.backends.ghidra import (
+    PROJECT_IDENTITY_EXCLUSIONS,
+    RECOVERY_EXPORT_COMPATIBILITY,
+    GhidraBackend,
+)
 from clawmark.backends.ghidra_worker import (
     GhidraSession,
     PDB_ENABLED,
@@ -27,6 +31,36 @@ from clawmark.backends.radare2 import RadareAnalyzer
 
 
 class BackendTests(unittest.TestCase):
+    def test_retry_cache_compatibility_requires_both_audited_sources(self):
+        from clawmark.reconstruction.store import file_hash
+
+        source = Path(__file__).parents[1] / "src/clawmark/backends"
+        worker = file_hash(str(source / "ghidra_worker.py"))
+        recovery = file_hash(str(source / "ghidra_decompile.py"))
+        self.assertIn((worker, recovery), RECOVERY_EXPORT_COMPATIBILITY)
+        identity = {
+            "worker_sha256": worker,
+            "decompile_recovery_sha256": recovery,
+            "analysis_options": {"Decompiler Parameter ID": True},
+            "evidence_schema": 6,
+            "symbols": "fixture symbol digest",
+        }
+        compatible = GhidraBackend().compatible_export_identities(identity)
+        self.assertEqual(len(compatible), 1)
+        self.assertEqual(
+            compatible[0]["analysis_options"], identity["analysis_options"]
+        )
+        self.assertEqual(compatible[0]["evidence_schema"], identity["evidence_schema"])
+        self.assertEqual(compatible[0]["symbols"], identity["symbols"])
+        self.assertNotIn("decompile_recovery_sha256", compatible[0])
+        for field in ("worker_sha256", "decompile_recovery_sha256"):
+            self.assertEqual(
+                GhidraBackend().compatible_export_identities(
+                    {**identity, field: "changed"}
+                ),
+                [],
+            )
+
     def test_parameter_recovery_default_allows_an_explicit_override(self):
         with patch.dict(os.environ, {"GHIDRA_ANALYSIS_OPTIONS": "{}"}):
             self.assertTrue(GhidraBackend().options["Decompiler Parameter ID"])

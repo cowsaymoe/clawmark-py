@@ -32,6 +32,7 @@ from typing import Dict, List, Optional
 from clawmark.llm.runtime import (
     Completion,
     ProviderAuthenticationError,
+    ProviderConfigurationError,
     ProviderModelError,
 )
 
@@ -71,6 +72,24 @@ class LLMProvider:
 
     Subclasses must implement chat() which returns the model's text response.
     """
+
+    @classmethod
+    def to_strict_schema(cls, schema: Dict) -> Dict:
+        """Close object schemas and require their properties for OpenAI strict mode."""
+        if not isinstance(schema, dict):
+            return schema
+
+        strict = dict(schema)
+        if isinstance(strict.get("properties"), dict):
+            strict["properties"] = {
+                key: cls.to_strict_schema(value)
+                for key, value in strict["properties"].items()
+            }
+            strict["additionalProperties"] = False
+            strict["required"] = list(strict["properties"].keys())
+        if isinstance(strict.get("items"), dict):
+            strict["items"] = cls.to_strict_schema(strict["items"])
+        return strict
 
     def chat(
         self,
@@ -141,7 +160,7 @@ class HuggingFaceProvider(LLMProvider):
 
 
 class OpenAIProvider(LLMProvider):
-    """OpenAI API (GPT-4o, GPT-4, etc.)."""
+    """OpenAI API, using Responses for reasoning or Cyber access overrides."""
 
     def __init__(self, api_key: str, base_url: Optional[str] = None, timeout: int = 30):
         try:
@@ -159,6 +178,18 @@ class OpenAIProvider(LLMProvider):
     def chat(
         self, messages, model, max_tokens=3000, temperature=0.3, response_format=None
     ):
+        reasoning_effort = os.getenv("AI_REASONING_EFFORT")
+        cyber_access_program = os.getenv("AI_CYBER_ACCESS_PROGRAM")
+        if reasoning_effort or cyber_access_program:
+            return self._chat_responses(
+                messages,
+                model,
+                max_tokens,
+                response_format,
+                reasoning_effort,
+                cyber_access_program,
+            )
+
         kwargs = dict(
             messages=messages,
             model=model,
@@ -193,6 +224,93 @@ class OpenAIProvider(LLMProvider):
             input_tokens=usage.prompt_tokens if usage else None,
             output_tokens=usage.completion_tokens if usage else None,
             finish_reason=response.choices[0].finish_reason,
+        )
+
+    def _chat_responses(
+        self,
+        messages: List[Dict[str, str]],
+        model: str,
+        max_tokens: int,
+        response_format: Optional[Dict],
+        reasoning_effort: Optional[str],
+        cyber_access_program: Optional[str],
+    ) -> Completion:
+        from openai import APIStatusError
+
+        kwargs = dict(
+            input=messages, model=model, max_output_tokens=max_tokens, store=False
+        )
+        if reasoning_effort:
+            kwargs["reasoning"] = {"effort": reasoning_effort}
+        if cyber_access_program:
+            if cyber_access_program not in (
+                "standard",
+                "daybreak_blue",
+                "daybreak_red",
+            ):
+                raise ProviderConfigurationError(
+                    "AI_CYBER_ACCESS_PROGRAM must be standard, daybreak_blue, or "
+                    "daybreak_red. Update .env, then retry with --resume."
+                )
+            # Forward the documented API field even with SDKs which do not yet
+            # expose access_programs as a typed parameter.
+            kwargs["extra_body"] = {"access_programs": {"cyber": cyber_access_program}}
+        if response_format:
+            if response_format.get("type") == "json_schema":
+                specification = response_format["json_schema"]
+                schema = specification.get("schema", specification)
+                kwargs["text"] = {
+                    "format": {
+                        "type": "json_schema",
+                        "name": specification.get("name", "response"),
+                        "schema": self.to_strict_schema(schema),
+                        "strict": True,
+                    }
+                }
+            else:
+                kwargs["text"] = {"format": response_format}
+        try:
+            response = self.client.responses.create(**kwargs)
+        except APIStatusError as error:
+            if error.code in (
+                "access_program_not_enabled",
+                "invalid_access_program",
+                "unsupported_access_program",
+            ):
+                raise ProviderConfigurationError(
+                    "The OpenAI API rejected AI_CYBER_ACCESS_PROGRAM. Check that "
+                    "AI_MODEL supports that program and AI_API_KEY belongs to a "
+                    "project with it enabled, then retry with --resume."
+                ) from None
+            if error.status_code == 401:
+                raise ProviderAuthenticationError("check AI_API_KEY in .env") from None
+            if error.code == "model_not_found":
+                raise ProviderModelError() from None
+            raise
+
+        for item in response.output:
+            if item.type == "message" and any(
+                content.type == "refusal" for content in item.content
+            ):
+                raise ProviderRefusal("OpenAI declined to answer.")
+        if response.status == "failed":
+            raise RuntimeError("OpenAI returned a failed response.")
+        usage = response.usage
+        return Completion(
+            response.output_text.strip(),
+            input_tokens=usage.input_tokens if usage else None,
+            output_tokens=usage.output_tokens if usage else None,
+            cached_input_tokens=(
+                usage.input_tokens_details.cached_tokens if usage else None
+            ),
+            reasoning_output_tokens=(
+                usage.output_tokens_details.reasoning_tokens if usage else None
+            ),
+            finish_reason=(
+                response.incomplete_details.reason
+                if response.status == "incomplete" and response.incomplete_details
+                else response.status
+            ),
         )
 
 
@@ -495,8 +613,21 @@ class LocalCliProvider(LLMProvider):
             payload = json.loads(stdout)
         except (TypeError, ValueError):
             payload = None
-        if isinstance(payload, dict):
-            details = []
+        payloads = [payload] if isinstance(payload, dict) else []
+        if not payloads and isinstance(stdout, str):
+            for line in stdout.splitlines():
+                try:
+                    payload = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(payload, dict):
+                    payloads.append(payload)
+        details = []
+        for payload in payloads:
+            if payload.get("type") == "error" and isinstance(
+                payload.get("message"), str
+            ):
+                details.append(payload["message"])
             for key in ("result", "errors", "error"):
                 value = payload.get(key)
                 if isinstance(value, str):
@@ -505,11 +636,24 @@ class LocalCliProvider(LLMProvider):
                     details.extend(item for item in value if isinstance(item, str))
                 elif isinstance(value, dict) and isinstance(value.get("message"), str):
                     details.append(value["message"])
-            if details:
-                return "\n".join([*details, stderr or ""]).strip()
+        if details:
+            return "\n".join([*dict.fromkeys(details), stderr or ""]).strip()
         return "\n".join([stderr or "", stdout or ""]).strip()
 
     def _raise_configuration_error(self, detail: str) -> None:
+        if re.search(
+            r"cyber access programs are disabled for this api-key session",
+            detail,
+            re.IGNORECASE,
+        ):
+            raise ProviderConfigurationError(
+                "The Codex CLI rejects explicit Cyber access selection with "
+                "API-key authentication. Unset CODEX_CYBER_ACCESS_PROGRAM in "
+                ".env to use server defaults: GPT-6 Sol receives Daybreak Blue "
+                "when the API project has the required access. To select a "
+                "program explicitly, sign in to the selected Codex CLI with "
+                "ChatGPT. Then retry with --resume."
+            )
         if re.search(
             r"not (?:logged|signed) in|failed to authenticate"
             r"|authentication (?:failed|required)|invalid[ _-]api[ _-]key"
@@ -626,39 +770,17 @@ class CodexProvider(LocalCliProvider):
     """Drives the local Codex CLI (`codex exec`).
 
     Uses the session established by `codex login`.  Set AI_MODEL to a model the
-    account can access (e.g. `gpt-5.1`); the CLI's configured default may be
+    account can access (e.g. `gpt-6-sol`); the CLI's configured default may be
     stale and will fail with "Model not found".
+
+    CODEX_REASONING_EFFORT and CODEX_CYBER_ACCESS_PROGRAM override the CLI's
+    defaults for each request without changing the user's global Codex config.
+    Explicit Cyber selection requires ChatGPT login. API-key sessions leave it
+    unset to use the API project's server defaults, including approved Daybreak.
     """
 
     EXECUTABLE = "codex"
     LOGIN_HINT = "run `codex login`"
-
-    @classmethod
-    def to_strict_schema(cls, schema: Dict) -> Dict:
-        """Rewrite a JSON Schema to satisfy OpenAI strict structured outputs.
-
-        Codex rejects a schema outright ("'additionalProperties' is required to
-        be supplied and to be false") unless every object closes itself off and
-        lists all of its properties as required. ClawMark's schemas are written
-        for the laxer HuggingFace/Anthropic style, so they are tightened here
-        rather than duplicated per provider.
-        """
-        if not isinstance(schema, dict):
-            return schema
-
-        strict = dict(schema)
-        if isinstance(strict.get("properties"), dict):
-            strict["properties"] = {
-                key: cls.to_strict_schema(value)
-                for key, value in strict["properties"].items()
-            }
-            strict["additionalProperties"] = False
-            # Strict mode requires every property be listed as required;
-            # optionality is expressed by allowing null, not by omission.
-            strict["required"] = list(strict["properties"].keys())
-        if isinstance(strict.get("items"), dict):
-            strict["items"] = cls.to_strict_schema(strict["items"])
-        return strict
 
     def chat(
         self, messages, model, max_tokens=3000, temperature=0.3, response_format=None
@@ -684,6 +806,25 @@ class CodexProvider(LocalCliProvider):
             ]
             if model:
                 argv += ["--model", model]
+
+            reasoning_effort = os.getenv("CODEX_REASONING_EFFORT")
+            if reasoning_effort:
+                argv += [
+                    "--config",
+                    f"model_reasoning_effort={json.dumps(reasoning_effort)}",
+                ]
+            cyber_access_program = os.getenv("CODEX_CYBER_ACCESS_PROGRAM")
+            if cyber_access_program:
+                if cyber_access_program not in (
+                    "standard",
+                    "daybreak_blue",
+                    "daybreak_red",
+                ):
+                    raise ValueError(
+                        "CODEX_CYBER_ACCESS_PROGRAM must be standard, daybreak_blue, "
+                        "or daybreak_red."
+                    )
+                argv += ["--cyber-access-program", cyber_access_program]
 
             if schema:
                 schema_path = os.path.join(workdir, "schema.json")

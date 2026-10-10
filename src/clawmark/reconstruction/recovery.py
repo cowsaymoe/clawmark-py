@@ -78,9 +78,13 @@ def recovery_summary(bodies: Dict) -> Dict:
     """Count native transformations separately from AI naming and repairs."""
     callbacks = callback_declarations = globals_ = tail_returns = stack_references = 0
     function_references = internal_function_references = 0
-    roles = []
+    roles, decompile_recoveries = [], []
     for body in bodies.values():
         evidence = body.get("evidence", {})
+        if evidence.get("decompilation_recovery"):
+            decompile_recoveries.append(
+                {"address": body["address"], **evidence["decompilation_recovery"]}
+            )
         callbacks += sum(
             len(record["spans"])
             for record in evidence.get("source_types", [])
@@ -117,6 +121,7 @@ def recovery_summary(bodies: Dict) -> Dict:
         "stack_pointer_references": stack_references,
         "import_function_references": function_references,
         "internal_function_references": internal_function_references,
+        "decompile_recoveries": decompile_recoveries,
     }
 
 

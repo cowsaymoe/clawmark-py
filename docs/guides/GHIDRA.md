@@ -262,6 +262,30 @@ set for one invocation. This changes the function-extraction cache identity but
 can reuse the existing native analysis project. Retry locally with a zero model
 budget, then inspect coverage; a longer timeout does not guarantee recovery.
 
+The native errors `Cannot properly adjust input varnodes` and `Overlapping input
+varnodes` trigger one bounded retry with Ghidra's `stackvars` action disabled for
+that function. The retry preserves explicit stack loads/stores and call arguments
+instead of converting overlapping stack inputs to variables. Existing decompiler
+options are retained and restored before the next function. The program's native
+function boundaries, signatures, and variable storage are unchanged. Recovery
+details appear in `EVIDENCE.json` and the manifest's native recovery summary;
+a failed retry remains a substantive coverage gap.
+
+This exporter upgrade reuses successful native facts only for explicitly audited
+worker/recovery source hashes with identical analysis, ABI, symbols, evidence,
+and timeout settings. Missing functions are retried. Naming decisions are keyed
+by their complete code and native context, so unchanged functions retain their
+completed decisions. Verify a resumed export with no new model work:
+
+```bash
+python clawmark.py reconstruct samples/3cxsbc-beta --resume \
+  --max-llm-calls 0 --repair off
+```
+
+Known substantive extraction gaps block new naming and repair requests by default,
+while still restoring matching cached names. Fix extraction before raising the
+model budget; `--allow-partial` remains an explicit exception.
+
 When provider calls fail, the terminal and report show failed-attempt counts and
 the reason scheduling stopped. `RECONSTRUCTION_METRICS.json` retains individual
 attempts and exception types. Unknown usage remains unknown; a failed request

@@ -108,6 +108,7 @@ class NamingTests(unittest.TestCase):
         limits=None,
         prompt_limits=None,
         factory=None,
+        request_missing=True,
     ):
         bodies = bodies if bodies is not None else self.bodies()
         names = RenameMap()
@@ -135,7 +136,12 @@ class NamingTests(unittest.TestCase):
         )
         with contextlib.redirect_stdout(io.StringIO()):
             summary = naming.run(
-                bodies, names, {"binary_info": {}}, list(bodies), workers
+                bodies,
+                names,
+                {"binary_info": {}},
+                list(bodies),
+                workers,
+                request_missing=request_missing,
             )
         return naming, summary, names, bodies, provider, ledger
 
@@ -322,6 +328,23 @@ class NamingTests(unittest.TestCase):
         factory.assert_not_called()
         self.assertEqual(provider.calls, [])
         self.assertEqual(summary["cached_functions"], 3)
+
+    def test_disabled_requests_restore_matching_cache_with_an_available_budget(self):
+        self.run_naming(bodies=self.bodies(1))
+        factory = Mock(
+            side_effect=AssertionError("disabled requests created a provider")
+        )
+        _, summary, _, bodies, provider, ledger = self.run_naming(
+            request_missing=False, factory=factory
+        )
+        factory.assert_not_called()
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(ledger.snapshot()["attempts"], 0)
+        self.assertEqual(summary["cached_functions"], 1)
+        self.assertEqual(summary["functions_renamed"], 1)
+        self.assertEqual(summary["variables_renamed"], 1)
+        self.assertEqual(summary["unprocessed_functions"], 2)
+        self.assertIn("value_param_1", bodies["fcn.00002000"]["renamed_code"])
 
     def test_interrupt_retains_dispatched_responses_for_a_zero_call_resume(self):
         def interrupt_after_response(active, **kwargs):

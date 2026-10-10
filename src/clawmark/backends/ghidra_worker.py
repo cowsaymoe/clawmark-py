@@ -24,6 +24,7 @@ from clawmark.backends.ghidra_evidence import (
     function_evidence,
     type_layouts,
 )
+from clawmark.backends.ghidra_decompile import decompile_with_stack_recovery
 
 
 @contextmanager
@@ -555,8 +556,8 @@ class GhidraSession:
         if normalized:
             self.decompiler.setSimplificationStyle("normalize")
         try:
-            result = self.decompiler.decompileFunction(
-                function, seconds, TaskMonitor.DUMMY
+            result, recovery = decompile_with_stack_recovery(
+                self.decompiler, function, seconds, TaskMonitor.DUMMY
             )
         finally:
             if normalized:
@@ -567,15 +568,18 @@ class GhidraSession:
         if output is None and not normalized:
             raise RuntimeError("Decompiler returned no C")
         code = str(output.getC()) if output is not None else ""
+        evidence = function_evidence(
+            self.program, function, result, normalized=normalized, source=code
+        )
+        if recovery:
+            evidence["decompilation_recovery"] = recovery
         return {
             "code": code,
             "signature": str(output.getSignature())
             if output is not None
             else str(function.getPrototypeString(True, False)),
             "warnings": str(result.getErrorMessage()),
-            "evidence": function_evidence(
-                self.program, function, result, normalized=normalized, source=code
-            ),
+            "evidence": evidence,
         }
 
     def read_bytes(self, address: str, size: int) -> str:

@@ -377,6 +377,39 @@ class NativeTypeTests(unittest.TestCase):
                 self.assertEqual(prototype, "long native_handler(int value)")
                 self.compile_types([prototype + ";", result], "")
 
+    def test_msvc_decorated_rtti_scope_binds_the_whole_global(self):
+        # Ghidra can wrap an MSVC RTTI type encoding before ::RTTI_Type_Descriptor.
+        # Binding only its last `Z` leaves an invalid expression in the export.
+        qualified = ".P6APEBXAEBURequest@v2@stick@@Z\n          ::RTTI_Type_Descriptor"
+        code = f"TypeDescriptor *lookup(void) {{ return &{qualified}; }}"
+        end = code.index("RTTI_Type_Descriptor") + len("RTTI_Type_Descriptor")
+        span = native_name_before(code[:end])
+        self.assertIsNotNone(span)
+        self.assertEqual(code[slice(*span)], qualified)
+        alias = "ghidra_global_at_180096000_test"
+        evidence = {
+            "source_sha256": hashlib.sha256(code.encode()).hexdigest(),
+            "source_globals": [
+                {
+                    "source": qualified,
+                    "alias": alias,
+                    "spans": [[span[0], span[1]]],
+                }
+            ],
+        }
+        rewritten = apply_native_source_tokens(code, evidence)
+        self.assertEqual(
+            rewritten,
+            f"TypeDescriptor *lookup(void) {{ return &{alias}; }}",
+        )
+        self.compile_types(
+            [
+                "typedef struct TypeDescriptor { void *vtable; void *name; } TypeDescriptor;",
+                f"TypeDescriptor {alias};",
+            ],
+            rewritten,
+        )
+
     def test_msvc_quoted_local_scope_is_one_complete_identity(self):
         namespace = "`protected:_void___cdecl_CWinApp::UpdatePrinterSelection(int)___ptr64'::__l1"
         native = namespace + "::dtor_1"

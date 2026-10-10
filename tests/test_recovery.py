@@ -502,6 +502,44 @@ class NativeReferenceTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_import_and_function_reference_bindings_require_agreeing_edits(self):
+        qualified = "sample::box<int>::~box"
+        for source, target, agrees in (
+            (qualified, "destroy_box", True),
+            (qualified, "different_destructor", False),
+            ("~box", "destroy_box", False),
+        ):
+            with self.subTest(source=source, target=target):
+                extracted = self.fixture()
+                body = extracted["bodies"]["use"]
+                start = body["code"].index(source)
+                body["evidence"]["source_function_references"] = [
+                    {
+                        "source": source,
+                        "spans": [[start, start + len(source)]],
+                        "target": "0x2000",
+                    }
+                ]
+                original = copy.deepcopy(body)
+                recover_native_references(extracted)
+                if agrees:
+                    self.assertEqual(
+                        apply_native_source_tokens(
+                            body["code"], body["evidence"], {"0x2000": target}
+                        ),
+                        "void use(void *p) { release(p, destroy_box); }",
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, "Overlapping"):
+                        apply_native_source_tokens(
+                            body["code"], body["evidence"], {"0x2000": target}
+                        )
+                self.assertEqual(body["code"], original["code"])
+                self.assertEqual(
+                    body["evidence"]["source_function_references"],
+                    original["evidence"]["source_function_references"],
+                )
+
     def test_function_reference_requires_matching_address_and_valid_source(self):
         for failure in ("address", "overload", "digest", "span"):
             with self.subTest(failure=failure):

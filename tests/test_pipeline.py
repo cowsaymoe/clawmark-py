@@ -314,6 +314,140 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(backend.decompilations.count("0x1000"), 1)
         self.assertEqual(self.manifest()["coverage"]["emitted_functions"], 2)
 
+    def test_native_gap_blocks_naming_and_repairs_before_provider_creation(self):
+        for code, unresolved in (
+            ("int FUN_2000(int param_1) { return param_1; }", 1),
+            ("missing_t FUN_2000(int param_1) { return param_1; }", 2),
+            ("int FUN_2000(int param_1) { return param_1 +; }", 2),
+        ):
+            with self.subTest(code=code):
+                self.cache = self.root / f"cache-{fingerprint(code)}"
+                backend = FakeBackend(
+                    {"0x2000": code, "0x3000": "int FUN_3000(void) { return 0; }"}
+                )
+                backend.fail.add("0x3000")
+                result, _ = self.run_pipeline(
+                    backend,
+                    force=self.output.exists(),
+                    ai_factory=lambda: self.fail(
+                        "incomplete native extraction must not create a provider"
+                    ),
+                )
+                self.assertFalse(result)
+                record = self.manifest()
+                self.assertEqual(record["coverage"]["unresolved_functions"], unresolved)
+                self.assertEqual(record["naming"].get("submitted_batches", 0), 0)
+                self.assertIn("incomplete", record["naming"]["skip_reason"])
+
+    def test_native_gap_restores_cached_names_and_resume_requests_only_missing_names(
+        self,
+    ):
+        backend = FakeBackend(
+            {
+                "0x2000": "int FUN_2000(int param_1) { return param_1; }",
+                "0x3000": "int FUN_3000(void) { return 1; }",
+                "0x4000": "int FUN_4000(void) { return 2; }",
+            }
+        )
+        backend.fail.add("0x4000")
+        provider = RecordingProvider(
+            {
+                "functions": [
+                    {
+                        "id": "fcn.00002000",
+                        "function_name": "identity",
+                        "variables": [{"old_name": "param_1", "new_name": "value"}],
+                    }
+                ]
+            }
+        )
+        ai = AIAnalyzer(model_name="fixture", provider=provider)
+        # Existing versions could spend requests on an incomplete export;
+        # an explicit partial run seeds the same per-function cache contract.
+        result, _ = self.run_pipeline(backend, ai, allow_partial=True)
+        self.assertTrue(result)
+        self.assertEqual(len(provider.calls), 1)
+
+        result, _ = self.run_pipeline(backend, ai, resume=True)
+        self.assertFalse(result)
+        self.assertEqual(len(provider.calls), 1)
+        naming = self.manifest()["naming"]
+        self.assertEqual(naming["cached_functions"], 1)
+        self.assertEqual(naming["functions_renamed"], 1)
+        self.assertEqual(naming["variables_renamed"], 1)
+        self.assertEqual(naming["unprocessed_functions"], 1)
+        sources = "\n".join(
+            path.read_text() for path in (self.output / "src").glob("*.c")
+        )
+        self.assertIn("identity(int value)", sources)
+
+        backend.fail.clear()
+        provider.payload = {
+            "functions": [
+                {"id": "fcn.00003000", "function_name": "first", "variables": []},
+                {"id": "fcn.00004000", "function_name": "second", "variables": []},
+            ]
+        }
+        result, _ = self.run_pipeline(backend, ai, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(backend.decompilations.count("0x2000"), 1)
+        self.assertEqual(len(provider.calls), 2)
+        request = json.loads(
+            provider.calls[-1]["messages"][0]["content"].rsplit("\n\n", 1)[1]
+        )
+        self.assertEqual(
+            {item["id"] for item in request["functions"]},
+            {"fcn.00003000", "fcn.00004000"},
+        )
+        self.assertTrue(self.manifest()["coverage"]["complete"])
+        self.assertEqual(self.manifest()["naming"]["cached_functions"], 1)
+
+    def test_audited_export_upgrade_reuses_native_bodies_and_paid_names(self):
+        class CompatibleBackend(FakeBackend):
+            def compatible_export_identities(self, identity):
+                return (
+                    [{**identity, "version": "fixture-1"}]
+                    if identity["version"] == "fixture-2"
+                    else []
+                )
+
+        backend = CompatibleBackend(
+            {
+                "0x2000": "int FUN_2000(int param_1) { return param_1; }",
+                "0x3000": "int FUN_3000(void) { return 1; }",
+            }
+        )
+        backend.fail.add("0x3000")
+        provider = RecordingProvider(
+            {
+                "functions": [
+                    {"id": "fcn.00002000", "function_name": "identity", "variables": []}
+                ]
+            }
+        )
+        ai = AIAnalyzer(model_name="fixture", provider=provider)
+        result, _ = self.run_pipeline(backend, ai, allow_partial=True)
+        self.assertTrue(result)
+        previous_key = self.manifest()["extraction_key"]
+
+        backend.version = "fixture-2"
+        backend.fail.clear()
+        result, _ = self.run_pipeline(backend, ai, resume=True, max_llm_calls=0)
+        self.assertTrue(result)
+        self.assertNotEqual(self.manifest()["extraction_key"], previous_key)
+        self.assertEqual(backend.decompilations.count("0x2000"), 1)
+        self.assertEqual(backend.decompilations.count("0x3000"), 2)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(self.manifest()["naming"]["cached_functions"], 1)
+        self.assertEqual(self.manifest()["naming"]["functions_renamed"], 1)
+
+        # Later unaudited versions must not inherit native exports just because
+        # this backend once supported a compatible upgrade.
+        backend.version = "fixture-3"
+        result, _ = self.run_pipeline(backend, ai, resume=True, max_llm_calls=0)
+        self.assertTrue(result)
+        self.assertEqual(backend.decompilations.count("0x2000"), 2)
+
     def test_packaged_output_resumes_without_losing_repository(self):
         result, backend = self.run_pipeline(no_rewrite=True)
         self.assertTrue(result)

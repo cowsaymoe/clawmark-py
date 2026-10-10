@@ -397,9 +397,9 @@ ClawMark talks to any of seven providers, selected with `AI_PROVIDER`.
 | Ollama | `ollama` | Local HTTP; no API key needed |
 | OpenAI-compatible | `openai-compatible` | Any endpoint; `AI_BASE_URL` required |
 
-**Local CLI providers** (no API key — they drive an already-installed CLI as a
-subprocess and reuse whatever session it is signed in with, so usage goes against
-your existing Claude or ChatGPT subscription):
+**Local CLI providers** drive an already-installed CLI and reuse its configured
+credentials. Subscription logins use Claude or ChatGPT credits; API-key logins
+use API billing:
 
 | Provider | `AI_PROVIDER` | `AI_MODEL` examples | Requires |
 |---|---|---|---|

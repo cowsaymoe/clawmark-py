@@ -1,7 +1,7 @@
 """Conservative binary-to-export checks. A pass covers only named properties."""
 
 from collections import Counter
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from clawmark.backends.base import high_il_present
 from clawmark.reconstruction.store import fingerprint
@@ -10,7 +10,12 @@ from clawmark.reconstruction.store import fingerprint
 QUALITY_SCHEMA = 1
 
 
-def compare_function(source: Dict, packet: Dict, symbols: Dict[str, str]) -> List[Dict]:
+def compare_function(
+    source: Dict,
+    packet: Dict,
+    symbols: Dict[str, str],
+    import_symbols: Optional[Dict[str, Optional[str]]] = None,
+) -> List[Dict]:
     checks = []
 
     def record(property_name, status, reason, site=None, expected=None, actual=None):
@@ -38,14 +43,21 @@ def compare_function(source: Dict, packet: Dict, symbols: Dict[str, str]) -> Lis
     calls = source.get("calls", [])
     observed = Counter(call["name"] for call in calls if call.get("name"))
     native_calls = packet.get("calls", [])
-    expected_counts = Counter(
-        symbols.get(call.get("target"), call.get("resolved_name") or call.get("name"))
-        for call in native_calls
-    )
+
+    def target_name(call):
+        address = call.get("target")
+        if address in symbols:
+            return symbols[address]
+        name = call.get("resolved_name") or call.get("name")
+        if call.get("external") and name in (import_symbols or {}):
+            # A short C++ import name can have one qualified C spelling. If
+            # several imports share it, None leaves the call unresolved.
+            return import_symbols[name]
+        return name
+
+    expected_counts = Counter(target_name(call) for call in native_calls)
     for call in native_calls:
-        target = symbols.get(
-            call.get("target"), call.get("resolved_name") or call.get("name")
-        )
+        target = target_name(call)
         site = call.get("site")
         mapped = (
             call.get("source_token")
@@ -225,11 +237,28 @@ def quality_report(
         if function.get("is_import") and target and target.get("external"):
             if not target.get("unresolved_overload"):
                 symbols[function["address"]] = target.get("c_name") or target["name"]
+    import_candidates = {}
+    for imported in evidence.get("imports", []):
+        name = imported.get("name")
+        if name:
+            canonical = (
+                None
+                if imported.get("unresolved_overload")
+                else imported.get("c_name") or name
+            )
+            import_candidates.setdefault(name, set()).add(canonical)
+    import_symbols = {
+        name: next(iter(candidates)) if len(candidates) == 1 else None
+        for name, candidates in import_candidates.items()
+    }
     rows = []
     for name, body in bodies.items():
         emitted = names.function_renames[name]
         checks = compare_function(
-            ast.get("functions", {}).get(emitted, {}), body.get("evidence", {}), symbols
+            ast.get("functions", {}).get(emitted, {}),
+            body.get("evidence", {}),
+            symbols,
+            import_symbols,
         )
         for gap in (
             evidence.get("selective", {}).get(body["address"], {}).get("gaps", [])

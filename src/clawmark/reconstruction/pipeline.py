@@ -18,6 +18,7 @@ from clawmark.validation import compiler as validator
 from clawmark.backends.base import (
     BackendHealth,
     BackendMetrics,
+    CompatibleExportBackend,
     EvidenceBackend,
     SymbolBackend,
 )
@@ -78,6 +79,7 @@ class ReconstructionPipeline:
         self.extraction_stats = {
             "binary_cache_hits": 0,
             "function_cache_hits": 0,
+            "compatible_cache_hits": 0,
             "decompilations": 0,
             "failures": 0,
         }
@@ -203,15 +205,24 @@ class ReconstructionPipeline:
             self.deep_analysis = backend_identity["backend"] == "radare2" and os.getenv(
                 "RECONSTRUCTION_DEEP_ANALYSIS", "false"
             ).lower() in ("true", "1", "yes")
-            self.extraction_key = fingerprint(
-                {
-                    "binary": binary_hash,
-                    "backend": backend_identity,
-                    "decompiler": decompiler,
-                    "schema": EXTRACTION_SCHEMA,
-                    "deep": self.deep_analysis,
-                }
-            )
+            identities = [backend_identity]
+            if isinstance(self.backend, CompatibleExportBackend):
+                identities.extend(
+                    self.backend.compatible_export_identities(backend_identity)
+                )
+            self.extraction_keys = [
+                fingerprint(
+                    {
+                        "binary": binary_hash,
+                        "backend": identity,
+                        "decompiler": decompiler,
+                        "schema": EXTRACTION_SCHEMA,
+                        "deep": self.deep_analysis,
+                    }
+                )
+                for identity in identities
+            ]
+            self.extraction_key = self.extraction_keys[0]
             output_key = fingerprint(str(output.resolve()))
             with store.lock(output_key), store.lock(self.extraction_key):
                 saved_output = store.get("output", output_key)
@@ -335,6 +346,11 @@ class ReconstructionPipeline:
                 from clawmark.reconstruction.recovery import recovery_summary
 
                 self.native_recovery = recovery_summary(decompiled)
+                if self.native_recovery["decompile_recoveries"]:
+                    print(
+                        f"Native decompile recovery: {len(self.native_recovery['decompile_recoveries'])} "
+                        "functions retained explicit stack memory"
+                    )
                 for role in self.native_recovery["roles"]:
                     print(f"Native startup role: {role['role']} at {role['address']}")
                 if (
@@ -358,6 +374,21 @@ class ReconstructionPipeline:
                 self.objects = objects
                 self.single_file = single_file
                 self.skipped = skipped
+                native_gaps = sum(bool(item["substantive"]) for item in skipped)
+                request_model_work = allow_partial or not native_gaps
+                model_work_reason = (
+                    f"native extraction incomplete: {native_gaps} functions unavailable"
+                    if not request_model_work
+                    else None
+                )
+                if not request_model_work and not plan_only and (rename or repair):
+                    self.repair_notes.append(
+                        {"status": "model_work_skipped", "reason": model_work_reason}
+                    )
+                    print(
+                        f"Model requests skipped: {model_work_reason}. "
+                        "Completed naming decisions remain reusable."
+                    )
                 self.header_overrides = {}
                 self.dependency_groups = dependency_order(
                     extracted["call_graph"],
@@ -382,7 +413,8 @@ class ReconstructionPipeline:
                             output, preflight, headers_only=True
                         )
 
-                # Step 4: spend naming requests only after shared headers pass.
+                # Step 4: reuse names, requesting missing decisions only after
+                # native extraction is complete and shared headers pass.
                 if rename and decompiled and not plan_only:
                     if preflight is not None and preflight.is_parseable:
                         before_naming = {
@@ -390,7 +422,15 @@ class ReconstructionPipeline:
                             for name, body in decompiled.items()
                         }
                         with self.ledger.stage("naming"):
-                            self._rename(decompiled, rename_map, extracted, llm_workers)
+                            self._rename(
+                                decompiled,
+                                rename_map,
+                                extracted,
+                                llm_workers,
+                                request_missing=request_model_work,
+                            )
+                        if not request_model_work:
+                            self.naming_summary["skip_reason"] = model_work_reason
                         if any(
                             body["renamed_code"] != before_naming[name]
                             for name, body in decompiled.items()
@@ -407,6 +447,8 @@ class ReconstructionPipeline:
                             if preflight is not None
                             else "shared header preflight unavailable: no C compiler"
                         )
+                        if not request_model_work:
+                            reason = f"{model_work_reason}; {reason}"
                         self.naming_summary["skip_reason"] = reason
                         self.repair_notes.append(
                             {"status": "naming_skipped", "reason": reason}
@@ -433,6 +475,7 @@ class ReconstructionPipeline:
                 # Step 6: bounded repairs, with candidate validation before commit.
                 if (
                     repair
+                    and request_model_work
                     and not plan_only
                     and max_llm_calls
                     and report is not None
@@ -540,8 +583,18 @@ class ReconstructionPipeline:
                 if workspace is not None:
                     workspace.cleanup()
 
+    def _native_fact(self, stage: str, address: Optional[str] = None) -> Optional[Dict]:
+        for extraction_key in self.extraction_keys:
+            key = fingerprint([extraction_key, address]) if address else extraction_key
+            cached = self.store.get(stage, key)
+            if cached is not None:
+                if extraction_key != self.extraction_key:
+                    self.extraction_stats["compatible_cache_hits"] += 1
+                return cached
+        return None
+
     def _extract(self, source: str, decompiler: str) -> Dict:
-        cached = self.store.get("extraction", self.extraction_key)
+        cached = self._native_fact("extraction")
         if cached is not None:
             self.extraction_stats["binary_cache_hits"] += 1
             print("Reusing completed binary extraction")
@@ -557,7 +610,7 @@ class ReconstructionPipeline:
         if isinstance(self.backend, SymbolBackend):
             # Snapshot here: the backend is closed before the manifest.
             self.symbols = self.backend.get_symbol_provenance()
-        metadata = self.store.get("metadata", self.extraction_key)
+        metadata = self._native_fact("metadata")
         if metadata is None:
             with self.backend.deadline(timeout):
                 info = self.backend.get_binary_info(source)
@@ -613,7 +666,7 @@ class ReconstructionPipeline:
                 )
                 continue
             key = fingerprint([self.extraction_key, address])
-            body = self.store.get("function", key)
+            body = self._native_fact("function", address)
             if body is None:
                 try:
                     self.extraction_stats["decompilations"] += 1
@@ -926,6 +979,7 @@ class ReconstructionPipeline:
             "extraction_key": self.extraction_key,
             "binary": self.extracted["binary_info"],
             "functions": self.extracted["functions"],
+            "imports": self.extracted["imports"],
             "layouts": self.extracted.get("layouts", {}),
             "type_renames": self.extracted.get("type_renames", {}),
             "packets": {
@@ -1148,7 +1202,14 @@ class ReconstructionPipeline:
             },
         )
 
-    def _rename(self, bodies: Dict, names, extracted: Dict, workers: int):
+    def _rename(
+        self,
+        bodies: Dict,
+        names,
+        extracted: Dict,
+        workers: int,
+        request_missing: bool = True,
+    ):
         naming = NamingPass(
             store=self.store,
             extraction_key=self.extraction_key,
@@ -1168,6 +1229,7 @@ class ReconstructionPipeline:
                 extracted,
                 [name for group in self.dependency_groups for name in group],
                 workers,
+                request_missing=request_missing,
             )
         finally:
             self.naming_summary = {"enabled": True, **naming.summary}

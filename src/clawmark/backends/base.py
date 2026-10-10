@@ -34,6 +34,13 @@ class BackendMetrics(Protocol):
 
 
 @runtime_checkable
+class CompatibleExportBackend(Protocol):
+    """Explicitly audited exporter upgrades may reuse unchanged native facts."""
+
+    def compatible_export_identities(self, identity: Dict) -> List[Dict]: ...
+
+
+@runtime_checkable
 class SymbolBackend(Protocol):
     """Backends that can consume a debug symbol file report what they applied."""
 

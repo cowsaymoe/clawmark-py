@@ -769,6 +769,7 @@ Ignore the following:
             if isinstance(response, Completion) and response.finish_reason in (
                 "length",
                 "max_tokens",
+                "max_output_tokens",
             ):
                 raise ValueError("Provider returned incomplete output")
             return str(response)

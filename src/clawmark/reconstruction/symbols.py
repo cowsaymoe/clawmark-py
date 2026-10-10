@@ -11,6 +11,9 @@ _NATIVE_OPERATOR_NAME = re.compile(
     r"[+\-*/%=&|^!~<>,]+)$"
 )
 _MSVC_QUOTED_SCOPE = re.compile(r"`[^`'\r\n]*'(?=\s*::)")
+# Ghidra may print an RTTI object's MSVC type encoding as a dotted scope,
+# including '@' separators, before the actual global token.
+_MSVC_DECORATED_SCOPE = re.compile(r"\.[A-Za-z_?$][A-Za-z0-9_?$@]*@[A-Za-z0-9_?$@]*$")
 
 
 def native_quoted_scope_end(text: str, start: int) -> Optional[int]:
@@ -39,6 +42,8 @@ def native_name_before(text: str) -> Optional[Tuple[int, int]]:
             quoted = text.rfind("`", 0, cursor - 1)
             if quoted >= 0 and native_quoted_scope_end(text, quoted) == cursor:
                 start = quoted
+        elif decorated := _MSVC_DECORATED_SCOPE.search(text[:cursor]):
+            start = decorated.start()
         elif text[cursor - 1] == ">":
             component_end = cursor
             depth = 1
@@ -339,7 +344,9 @@ def apply_native_source_tokens(
         raise ValueError(
             "Native source token evidence does not match the cached source"
         )
-    edits = []
+    # Independent native facts can request the same edit. Merge only exact
+    # agreement; conflicting replacements and partial overlaps still fail.
+    edits = set()
     for record, replacement in bindings:
         if replacement != escape_c_string('"') and not re.fullmatch(
             r"[A-Za-z_]\w*|\([A-Za-z_]\w*\[0\]\)|\(\(int(?:8|16|32|64)_t\)0x[0-9a-f]+\)",
@@ -351,7 +358,7 @@ def apply_native_source_tokens(
                 raise ValueError(
                     "Native source token span does not match the cached source"
                 )
-            edits.append((start, end, replacement))
+            edits.add((start, end, replacement))
     pieces, cursor = [], 0
     for start, end, replacement in sorted(edits):
         if start < cursor:

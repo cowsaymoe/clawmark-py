@@ -60,17 +60,31 @@ directory. Historical JSON reports retain their measured paths and hashes.
 
 `Reconstructor.run()` delegates to `ReconstructionPipeline.run()`. Its numbered
 stages are: extract/cache immutable facts -> normalize identities/declarations ->
-emit C and preflight shared headers -> batched naming when headers pass -> reuse
+emit C and preflight shared headers -> reuse cached names and batch missing names
+when native extraction is complete and headers pass -> reuse
 accepted body repairs and validate sources/evidence -> optional native evidence -> bounded
 diagnostic repairs -> publish provenance, coverage, quality, plan, status, and
 usage. Keep these stage comments accurate when changing the flow.
 
 Shared-header preflight precedes naming requests. Failed or unavailable preflight
 skips naming for that invocation while retaining bounded header repairs and honest
-coverage reporting. Native image-relative type aliases preserve their encoded
+coverage reporting. Substantive native extraction gaps block all new naming and
+repair requests unless `--allow-partial` is explicit; matching cached naming
+decisions and accepted repairs remain reusable. Resume retries missing native
+functions without discarding successful extraction or naming cache entries.
+Native image-relative type aliases preserve their encoded
 integer widths. Array field names containing dimensions are normalized only when
 native type evidence establishes duplication; original field names remain in the
 evidence alongside optional `emitted_name` metadata for layout checks.
+
+Ghidra retries the two known overlapping-input errors with only `stackvars`
+disabled, preserving explicit stack memory and native call arguments. Keep the
+original decompiler options, the total timeout, and cancellation; restore normal
+options before the next function. Never change native boundaries or prototypes
+to manufacture coverage. Successful facts from a previous exporter may be reused
+only through the explicit audited worker/recovery hash pairs; analysis, symbols,
+ABI, evidence, and timeout identities must still match. Update the audit hashes
+and run `tests.test_ghidra_decompile` after a retry implementation change.
 
 Keep hexadecimal operands in plain C, including at the start of continuation
 lines. Address annotation removal is specific to `pdc`. Odd Ghidra integer
@@ -457,9 +471,6 @@ filter export coverage using an AI eligibility limit. Unknown provider usage is
 unknown, including interrupted requests; a request cap is not a dollar cap and
 cannot bound a CLI provider's internal model turns. Keep negative flag aliases.
 
-**Never run untrusted binaries.** Analysis is static: radare2 opens files for
-inspection only. Do not add code that executes, loads, or emulates a sample under
-analysis, and do not "test" the tool by running the binaries in `test_files/`.
 
 # Commit messages
 

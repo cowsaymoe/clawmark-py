@@ -24,28 +24,34 @@ class PermanentProviderError(RuntimeError):
     """Authentication, model selection, or another non-retryable configuration error."""
 
 
-class ProviderAuthenticationError(PermanentProviderError):
+class ProviderConfigurationError(PermanentProviderError):
+    """An actionable adapter-owned hint, never a raw provider error payload."""
+
+    def __init__(self, hint: str):
+        self.hint = hint
+        super().__init__(hint)
+
+
+class ProviderAuthenticationError(ProviderConfigurationError):
     """Rejected credentials with a safe recovery hint, without provider payloads."""
 
     def __init__(self, login_hint: str):
         # login_hint comes from the adapter's constant, never CLI output.
-        self.hint = (
+        super().__init__(
             f"Provider authentication failed or expired; {login_hint} in the same "
             "environment as ClawMark, then retry with --resume."
         )
-        super().__init__(self.hint)
 
 
-class ProviderModelError(PermanentProviderError):
+class ProviderModelError(ProviderConfigurationError):
     """An invalid or inaccessible model needs configuration, not retries."""
 
     def __init__(self):
-        self.hint = (
+        super().__init__(
             "The provider rejected AI_MODEL. Check the exact model ID or CLI alias "
             "and your account's model access, update AI_MODEL in .env, then retry "
             "with --resume."
         )
-        super().__init__(self.hint)
 
 
 class ProviderRequestFailed(RuntimeError):
@@ -55,7 +61,7 @@ class ProviderRequestFailed(RuntimeError):
 def provider_failure_hint(error: Exception) -> Optional[str]:
     """Expose only explicitly safe diagnostics, never arbitrary exception text."""
     cause = error.__cause__ if isinstance(error, ProviderRequestFailed) else error
-    if isinstance(cause, (ProviderAuthenticationError, ProviderModelError)):
+    if isinstance(cause, ProviderConfigurationError):
         return cause.hint
     return None
 

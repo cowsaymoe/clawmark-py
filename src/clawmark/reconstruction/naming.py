@@ -281,6 +281,7 @@ class NamingPass:
         extracted: Dict,
         order: List[str],
         workers: int,
+        request_missing: bool = True,
     ) -> Dict:
         candidates, keys, results = [], {}, {}
         # Give the application startup body an early naming opportunity when
@@ -316,13 +317,14 @@ class NamingPass:
 
         batches = self._batches(candidates)
         self.summary["planned_batches"] = len(batches)
-        if candidates:
+        if candidates and request_missing:
             print(
                 f"Naming {len(candidates)} functions in {len(batches)} batches; "
                 f"{self.summary['cached_functions']} cached decisions"
             )
         try:
-            self._request(batches, keys, results, workers)
+            if request_missing:
+                self._request(batches, keys, results, workers)
         finally:
             # Reviewed decisions can survive an interrupted invocation even
             # though no names were applied to its unpublished draft.
