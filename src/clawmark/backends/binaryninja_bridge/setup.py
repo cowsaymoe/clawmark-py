@@ -7,6 +7,7 @@ import shutil
 
 from .protocol import SCHEMA, atomic_json, runtime_hash, user_directory
 from .relay import request
+from .errors import InvalidSettings, MissingTool, failure_details, remote_error
 
 
 def install() -> Path:
@@ -30,9 +31,36 @@ def install() -> Path:
     return directory
 
 
+def check_installation() -> dict:
+    """Inspect owned files on the GUI host without contacting the GUI."""
+    directory = user_directory().parent / "plugins" / "clawmark_bridge"
+    marker = directory / "clawmark-plugin.json"
+    if not marker.is_file():
+        raise MissingTool("ClawMark's Binary Ninja GUI plugin is not installed")
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    if record.get("owner") != "clawmark" or record.get("schema") != SCHEMA:
+        raise InvalidSettings("The Binary Ninja plugin marker is incompatible")
+    if runtime_hash(directory / "runtime") != runtime_hash():
+        raise InvalidSettings(
+            "The installed bridge is outdated; reinstall the plugin and restart the GUI"
+        )
+    return {"plugin": "installed", "runtime": "matches", "gui": "unverified"}
+
+
+def check_bridge() -> dict:
+    response = request({"id": "doctor", "operation": "identity", "seconds": 5})
+    if "error" in response:
+        raise remote_error(response)
+    if response["result"].get("extractor_sha256") != runtime_hash():
+        raise InvalidSettings(
+            "The GUI loaded an outdated bridge; run clawmark-binaryninja install and restart Binary Ninja"
+        )
+    return response["result"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("install", "doctor"))
+    parser.add_argument("action", choices=("install", "doctor", "check"))
     action = parser.parse_args().action
     if action == "install":
         print(
@@ -43,12 +71,10 @@ def main() -> None:
                 }
             )
         )
+    elif action == "check":
+        try:
+            print(json.dumps({"result": check_installation()}))
+        except Exception as error:
+            print(json.dumps({"error": str(error), "failure": failure_details(error)}))
     else:
-        response = request({"id": "doctor", "operation": "identity", "seconds": 5})
-        if "error" in response:
-            raise RuntimeError(response["error"])
-        if response["result"].get("extractor_sha256") != runtime_hash():
-            raise RuntimeError(
-                "The GUI loaded an outdated bridge; run clawmark-binaryninja install and restart Binary Ninja"
-            )
-        print(json.dumps(response["result"], indent=2))
+        print(json.dumps(check_bridge(), indent=2))

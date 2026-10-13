@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from typing import Dict, Iterator, List, Optional
+from typing import Callable, Dict, Iterator, List, Optional
 
 from clawmark.backends.binaryninja_bridge.protocol import (
     MAX_MESSAGE,
@@ -26,16 +26,29 @@ from clawmark.inputs import (
     input_timeout,
     verify_input,
 )
-from clawmark.reconstruction.store import fingerprint
+from clawmark.reconstruction.store import atomic_json, fingerprint
+from clawmark.backends.errors import (
+    BackendError,
+    InvalidSettings,
+    ResourceLimit,
+    remote_error,
+)
+from clawmark.backends.settings import analysis_options, integer_setting
 
 
-def host_python() -> str:
+def _host_output(
+    command: List[str], run: Optional[Callable[[List[str]], str]] = None
+) -> str:
+    return (
+        run(command) if run else subprocess.check_output(command, text=True, timeout=15)
+    ).strip()
+
+
+def host_python(run: Optional[Callable[[List[str]], str]] = None) -> str:
     configured = os.getenv("BINARYNINJA_PYTHON")
     if configured:
         if os.name != "nt" and ":\\" in configured:
-            return subprocess.check_output(
-                ["wslpath", "-u", configured], text=True, timeout=10
-            ).strip()
+            return _host_output(["wslpath", "-u", configured], run)
         return configured
     if os.name == "nt" or "microsoft" not in platform.release().lower():
         return sys.executable
@@ -44,7 +57,7 @@ def host_python() -> str:
         return candidate
     powershell = shutil.which("powershell.exe")
     if powershell:
-        candidate = subprocess.check_output(
+        candidate = _host_output(
             [
                 powershell,
                 "-NoProfile",
@@ -52,57 +65,49 @@ def host_python() -> str:
                 "-Command",
                 "(Get-Command python.exe -ErrorAction Stop).Source",
             ],
-            text=True,
-            timeout=15,
-        ).strip()
+            run,
+        )
         if candidate and "WindowsApps" not in candidate:
-            return subprocess.check_output(
-                ["wslpath", "-u", candidate], text=True, timeout=10
-            ).strip()
-    raise ValueError(
+            return _host_output(["wslpath", "-u", candidate], run)
+    raise InvalidSettings(
         "Set BINARYNINJA_PYTHON to a Windows Python executable; see docs/guides/BINARYNINJA.md"
     )
 
 
-def host_path(path: Path, executable: str) -> str:
+def host_path(
+    path: Path, executable: str, run: Optional[Callable[[List[str]], str]] = None
+) -> str:
     if os.name != "nt" and executable.lower().endswith(".exe"):
-        return subprocess.check_output(
-            ["wslpath", "-w", str(path.resolve())], text=True, timeout=10
-        ).strip()
+        return _host_output(["wslpath", "-w", str(path.resolve())], run)
     return str(path.resolve())
 
 
-def bridge_command(command: str) -> List[str]:
-    executable = host_python()
+def bridge_command(
+    command: str, run: Optional[Callable[[List[str]], str]] = None
+) -> List[str]:
+    executable = host_python(run)
     launcher = Path(__file__).with_name("binaryninja_bridge") / "launch.py"
-    return [executable, "-u", host_path(launcher, executable), command]
+    return [executable, "-u", host_path(launcher, executable, run), command]
 
 
 class BinaryNinjaBackend:
-    def __init__(self, cache_dir: str = ".clawmark-cache"):
+    def __init__(
+        self,
+        cache_dir: str = ".clawmark-cache",
+        *,
+        session_journal: Optional[Path] = None,
+    ):
         self.cache_dir = Path(cache_dir).resolve()
         self.shared_dir = Path(
             os.getenv("BINARYNINJA_SHARED_DIR", ".clawmark-cache/binaryninja-bridge")
         ).resolve()
-        self.timeout = int(os.getenv("BINARYNINJA_ANALYSIS_TIMEOUT", "300"))
-        self.decompile_timeout = int(os.getenv("BINARYNINJA_DECOMPILE_TIMEOUT", "60"))
-        if (
-            not 0
-            < min(self.timeout, self.decompile_timeout)
-            <= max(self.timeout, self.decompile_timeout)
-            <= 86400
-        ):
-            raise ValueError(
-                "Binary Ninja timeouts must be between 1 and 86400 seconds"
-            )
-        configured = json.loads(os.getenv("BINARYNINJA_ANALYSIS_OPTIONS", "{}"))
-        if not isinstance(configured, dict) or any(
-            not isinstance(key, str) or type(value) not in (bool, int, str)
-            for key, value in configured.items()
-        ):
-            raise ValueError(
-                "BINARYNINJA_ANALYSIS_OPTIONS must contain boolean, integer, or string settings"
-            )
+        self.timeout = integer_setting(
+            "BINARYNINJA_ANALYSIS_TIMEOUT", 300, maximum=86400
+        )
+        self.decompile_timeout = integer_setting(
+            "BINARYNINJA_DECOMPILE_TIMEOUT", 60, maximum=86400
+        )
+        configured = analysis_options("BINARYNINJA_ANALYSIS_OPTIONS")
         # Explicit full analysis; no native default size exclusion. Unknown
         # operations still remain diagnostics instead of repaired-away bodies.
         self.options = {
@@ -119,12 +124,13 @@ class BinaryNinjaBackend:
         self.decompiled = {}
         self.native_metrics = {}
         self._prepared_input: Optional[InputSnapshot] = None
+        self.session_journal = session_journal
 
     def _start(self) -> None:
         if self.process is not None:
             if self.process.poll() is None and not self.broken:
                 return
-            raise RuntimeError(
+            raise BackendError(
                 "Binary Ninja relay is unavailable; create a new backend session"
             )
         self.command = bridge_command("relay")
@@ -142,11 +148,11 @@ class BinaryNinjaBackend:
                 while True:
                     line = process.stdout.readline(MAX_MESSAGE + 1)
                     if not line:
-                        raise RuntimeError(
+                        raise BackendError(
                             "Binary Ninja relay exited; run clawmark-binaryninja doctor"
                         )
                     if len(line) > MAX_MESSAGE:
-                        raise ValueError(
+                        raise ResourceLimit(
                             "Binary Ninja response exceeds the 128 MiB limit"
                         )
                     responses.put(json.loads(line))
@@ -171,14 +177,14 @@ class BinaryNinjaBackend:
             packet["session"] = self.session
         encoded = (json.dumps(packet, ensure_ascii=False) + "\n").encode()
         if len(encoded) > MAX_MESSAGE:
-            raise ValueError("Binary Ninja request exceeds the 128 MiB limit")
+            raise ResourceLimit("Binary Ninja request exceeds the 128 MiB limit")
         try:
             self.process.stdin.write(encoded)
             self.process.stdin.flush()
             response = self.responses.get(timeout=seconds + 15)
         except (OSError, queue.Empty) as error:
             self.broken = True
-            raise TimeoutError(
+            raise ResourceLimit(
                 "Binary Ninja bridge lost its session; completed functions remain cached"
             ) from error
         if isinstance(response, Exception):
@@ -194,14 +200,12 @@ class BinaryNinjaBackend:
                 "Binary Ninja bridge returned a malformed or unsynchronized response"
             )
         if "error" in response:
-            if response.get(
-                "transport_error"
-            ) or "Unknown or expired Binary Ninja session" in str(response["error"]):
+            error = remote_error(response)
+            if response.get("transport_error") or error.code == "session_expired":
                 self.broken = True
-            if str(response["error"]).startswith("TimeoutError:"):
+            if isinstance(error, ResourceLimit):
                 self.broken = True
-                raise TimeoutError(response["error"])
-            raise RuntimeError(response["error"])
+            raise error
         return response["result"]
 
     def identity(self) -> Dict:
@@ -211,7 +215,7 @@ class BinaryNinjaBackend:
             or native.get("extractor_sha256") != runtime_hash()
             or native.get("input_policy") != INPUT_POLICY
         ):
-            raise ValueError(
+            raise InvalidSettings(
                 "Binary Ninja plugin is outdated; run clawmark-binaryninja install and restart the GUI"
             )
         return {
@@ -308,6 +312,15 @@ class BinaryNinjaBackend:
                 os.replace(staged.path, source)
         verify_input(source, verification)
         self.session = uuid.uuid4().hex
+        if self.session_journal is not None:
+            atomic_json(
+                self.session_journal,
+                {
+                    "backend": "binaryninja",
+                    "session": self.session,
+                    "staging": str(directory),
+                },
+            )
         result = self._rpc(
             "open",
             seconds=self.timeout,
@@ -440,6 +453,24 @@ class BinaryNinjaBackend:
             self.session = None
             self.broken = False
 
+    def close_checked(self) -> None:
+        """Diagnostics require an acknowledged close before deleting staging.
+
+        Keep the session identity if acknowledgement fails. The diagnostic owner
+        retains its directory; the relay's disconnect cancellation remains a
+        best-effort fallback, not evidence that it is safe to delete the files.
+        """
+        if self.session:
+            if not self.is_alive():
+                raise BackendError(
+                    "Cannot confirm GUI session cleanup", code="cleanup_incomplete"
+                )
+            self._rpc("close", seconds=5)
+            self.session = None
+            if self.session_journal is not None:
+                self.session_journal.unlink(missing_ok=True)
+        self.close()
+
 
 def main() -> None:
     import argparse
@@ -449,7 +480,21 @@ def main() -> None:
     )
     parser.add_argument("action", choices=("install", "doctor"))
     args = parser.parse_args()
-    subprocess.run([*bridge_command("setup"), args.action], check=True)
+    if args.action == "doctor":
+        from clawmark.diagnostics.service import DoctorOptions, diagnose, render_report
+
+        report = diagnose(
+            DoctorOptions(backend="binaryninja", probe=True, bridge_only=True)
+        )
+        if report["exit_code"]:
+            print(render_report(report), file=sys.stderr)
+            raise SystemExit(report["exit_code"])
+        identity = dict(report["native"]["identity"])
+        for key in ("analysis_options", "analysis_timeout", "decompile_timeout"):
+            identity.pop(key, None)
+        print(json.dumps(identity, indent=2))
+    else:
+        subprocess.run([*bridge_command("setup"), args.action], check=True)
 
 
 if __name__ == "__main__":

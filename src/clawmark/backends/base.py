@@ -9,6 +9,7 @@ from contextlib import AbstractContextManager
 from typing import Dict, List, Optional, Protocol, runtime_checkable
 
 from clawmark.inputs import InputSnapshot
+from clawmark.backends.errors import InvalidSettings
 
 
 DEFAULT_BACKEND = "ghidra"
@@ -36,6 +37,13 @@ class EvidenceBackend(Protocol):
 @runtime_checkable
 class BackendHealth(Protocol):
     def is_alive(self) -> bool: ...
+
+
+@runtime_checkable
+class BackendFailure(Protocol):
+    """Legacy boolean-returning adapters retain the failure at its boundary."""
+
+    def raise_last_failure(self) -> None: ...
 
 
 @runtime_checkable
@@ -85,9 +93,9 @@ class BinaryBackend(Protocol):
 def select_backend(name: str, decompiler: Optional[str]) -> str:
     """Require explicit radare2 selection for radare decompiler flags."""
     if name not in BACKENDS:
-        raise ValueError("Backend must be radare2, ghidra, or binaryninja")
+        raise InvalidSettings("Backend must be radare2, ghidra, or binaryninja")
     if name != "radare2" and decompiler is not None:
-        raise ValueError(
+        raise InvalidSettings(
             "--decompiler requires --backend radare2; Ghidra is the default backend"
         )
     return name

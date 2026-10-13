@@ -7,6 +7,7 @@ Linux/WSL environment.
 | Area | Document |
 |---|---|
 | Native tools and configuration | [Headless Ghidra setup](guides/GHIDRA.md) |
+| Capabilities, tool readiness, and static probes | [Doctor guide](guides/DOCTOR.md) |
 | Binary Ninja Personal GUI integration | [Binary Ninja setup](guides/BINARYNINJA.md) |
 | Evidence, quality gates, and repair planning | [Fidelity guide](guides/FIDELITY.md) |
 | Original scaling assessment | [Scalability review](design/SCALABILITY_REVIEW.md) |

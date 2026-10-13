@@ -20,6 +20,7 @@ findings back as SARIF.
 ```text
 src/clawmark/          Application package
   backends/           Ghidra, radare2, and Binary Ninja GUI extraction
+  diagnostics/        Local readiness checks and explicit static native probes
   reconstruction/     Pipeline, C emission, caching, and repair planning
   validation/         Compiler checks, evidence, and upload gates
   llm/                Providers, prompts, and request budgets
@@ -35,6 +36,11 @@ Start with the [module map](docs/architecture.md) to find the code for a specifi
 part of the process. The [documentation index](docs/README.md),
 [test guide](tests/README.md), and [benchmark guide](benchmarks/README.md) describe
 the commands for each area. Packaging and dependencies live in `pyproject.toml`.
+
+Check local tool readiness with `python -m clawmark doctor`, or add `--json` for
+capabilities and structured diagnostics. `--probe` explicitly verifies native
+startup; `--target ./program --probe` analyzes a verified copy in a temporary
+project. See the [doctor guide](docs/guides/DOCTOR.md) for scope and exit statuses.
 
 ## Scanning a binary with ZeroPath
 

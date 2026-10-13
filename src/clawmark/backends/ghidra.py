@@ -22,6 +22,15 @@ from clawmark.backends.symbol_files import (
 )
 from clawmark.inputs import INPUT_POLICY, InputSnapshot, input_snapshot
 from clawmark.reconstruction.store import file_hash, fingerprint
+from clawmark.backends.errors import (
+    BackendError,
+    InvalidSettings,
+    MissingTool,
+    ResourceLimit,
+    UnsupportedOperation,
+    remote_error,
+)
+from clawmark.backends.settings import analysis_options, integer_setting
 
 
 GHIDRA_VERSION = "12.1.3"
@@ -78,18 +87,9 @@ class GhidraBackend:
         self.cache_dir = Path(cache_dir).resolve()
         configured = install_dir or os.getenv("GHIDRA_INSTALL_DIR")
         self.install_dir = Path(configured).resolve() if configured else None
-        self.timeout = int(os.getenv("GHIDRA_ANALYSIS_TIMEOUT", "300"))
-        self.decompile_timeout = int(os.getenv("GHIDRA_DECOMPILE_TIMEOUT", "60"))
-        if min(self.timeout, self.decompile_timeout) < 1:
-            raise ValueError("Ghidra timeouts must be positive")
-        configured = json.loads(os.getenv("GHIDRA_ANALYSIS_OPTIONS", "{}"))
-        if not isinstance(configured, dict) or any(
-            not isinstance(k, str) or type(v) not in (bool, int, str)
-            for k, v in configured.items()
-        ):
-            raise ValueError(
-                "GHIDRA_ANALYSIS_OPTIONS must be a JSON object of boolean, integer, or string options"
-            )
+        self.timeout = integer_setting("GHIDRA_ANALYSIS_TIMEOUT", 300)
+        self.decompile_timeout = integer_setting("GHIDRA_DECOMPILE_TIMEOUT", 60)
+        configured = analysis_options("GHIDRA_ANALYSIS_OPTIONS")
         # Commit native callee parameter recovery before exporting callers.
         # Otherwise each independent decompile can omit arguments that the
         # callee's own body needs. Explicit user settings still take priority.
@@ -111,15 +111,18 @@ class GhidraBackend:
         self.sequence = 0
         self.buffer = b""
         self.project_dir: Optional[Path] = None
+        # A supervised diagnostic child can share its process group with its
+        # worker, allowing its owner to reap every descendant on forced cleanup.
+        self.worker_owns_process_group = True
 
     def identity(self) -> Dict:
         if self.install_dir is None:
-            raise ValueError(
+            raise InvalidSettings(
                 "Set GHIDRA_INSTALL_DIR to Ghidra 12.1.3 PUBLIC; see docs/guides/GHIDRA.md"
             )
         properties = self.install_dir / "Ghidra/application.properties"
         if not properties.is_file():
-            raise ValueError(
+            raise InvalidSettings(
                 "GHIDRA_INSTALL_DIR is not a Ghidra installation; see docs/guides/GHIDRA.md"
             )
         fields = dict(
@@ -130,14 +133,14 @@ class GhidraBackend:
         try:
             binding_version = version("pyghidra")
         except PackageNotFoundError as error:
-            raise ValueError(
+            raise MissingTool(
                 "Install ClawMark and its Ghidra dependencies with pip install -e ."
             ) from error
         if (
             fields.get("application.version") != GHIDRA_VERSION
             or binding_version != PYGHIDRA_VERSION
         ):
-            raise ValueError(
+            raise InvalidSettings(
                 f"Supported pair is Ghidra {GHIDRA_VERSION} + PyGhidra {PYGHIDRA_VERSION}; see docs/guides/GHIDRA.md"
             )
         return {
@@ -290,7 +293,7 @@ class GhidraBackend:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=self.log,
-            start_new_session=True,
+            start_new_session=self.worker_owns_process_group,
         )
         os.set_blocking(self.process.stdout.fileno(), False)
         self.buffer = b""
@@ -307,7 +310,7 @@ class GhidraBackend:
             symbol_file=str(applied.path) if applied is not None else None,
         )
         if not isinstance(self.facts, dict) or not self.facts.get("functions"):
-            raise RuntimeError("Ghidra returned no usable functions")
+            raise BackendError("Ghidra returned no usable functions")
         if self.facts.get("input_verification") != self._input_verification():
             raise ValueError("Ghidra returned facts for different input identities")
         self.verify_inputs()
@@ -315,7 +318,7 @@ class GhidraBackend:
 
     def _rpc(self, operation: str, timeout: Optional[int] = None, **payload):
         if self.process is None or self.process.poll() is not None:
-            raise RuntimeError(
+            raise BackendError(
                 f"Ghidra worker is unavailable; see {self.project_dir}/worker.log"
             )
         self.sequence += 1
@@ -329,18 +332,18 @@ class GhidraBackend:
                 remaining = expires - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
                     self._terminate()
-                    raise TimeoutError(
+                    raise ResourceLimit(
                         f"Ghidra {operation} exceeded its deadline; completed artifacts remain cached"
                     )
                 data = os.read(self.process.stdout.fileno(), 65536)
                 if not data:
-                    raise RuntimeError(
+                    raise BackendError(
                         f"Ghidra worker exited during {operation}; see {self.project_dir}/worker.log"
                     )
                 self.buffer += data
                 if len(self.buffer) > 128 * 1024 * 1024:
                     self._terminate()
-                    raise RuntimeError(
+                    raise ResourceLimit(
                         "Ghidra response exceeded the 128 MiB protocol limit"
                     )
         line, self.buffer = self.buffer.split(b"\n", 1)
@@ -348,17 +351,17 @@ class GhidraBackend:
             response = json.loads(line)
         except (ValueError, UnicodeError) as error:
             self._terminate()
-            raise RuntimeError("Ghidra worker returned malformed JSON") from error
+            raise BackendError("Ghidra worker returned malformed JSON") from error
         if not isinstance(response, dict) or not (
             "result" in response or "error" in response
         ):
             self._terminate()
-            raise RuntimeError("Ghidra worker returned an invalid response")
+            raise BackendError("Ghidra worker returned an invalid response")
         if response.get("id") != self.sequence:
             self._terminate()
-            raise RuntimeError("Ghidra worker protocol lost synchronization")
+            raise BackendError("Ghidra worker protocol lost synchronization")
         if "error" in response:
-            raise RuntimeError(f"Ghidra {operation}: {response['error']}")
+            raise remote_error(response, f"Ghidra {operation}: ")
         return response["result"]
 
     def get_binary_info(self, file_path: str) -> Dict:
@@ -403,7 +406,9 @@ class GhidraBackend:
         self, function_address: str, decompiler: str = "auto"
     ) -> str:
         if decompiler != "auto":
-            raise ValueError("Ghidra does not accept radare2 decompiler commands")
+            raise UnsupportedOperation(
+                "Ghidra does not accept radare2 decompiler commands"
+            )
         address = hex(int(function_address, 0))
         result = self._rpc("decompile", address=address, seconds=self.decompile_timeout)
         if not isinstance(result, dict) or not isinstance(result.get("code"), str):
@@ -441,7 +446,10 @@ class GhidraBackend:
         if self.process is not None and self.process.poll() is None:
             # Terminate only this worker's session, including its native
             # decompiler child, never an unrelated Ghidra instance.
-            os.killpg(self.process.pid, signal.SIGKILL)
+            if self.worker_owns_process_group:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            else:
+                self.process.kill()
             self.process.wait(timeout=10)
 
     def _close_worker(self) -> None:

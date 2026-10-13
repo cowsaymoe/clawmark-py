@@ -12,6 +12,11 @@ import traceback
 from typing import Dict, Iterator, List
 
 from clawmark.inputs import InputCorruptError, verify_input
+from clawmark.backends.errors import (
+    InvalidSettings,
+    UnsupportedOperation,
+    failure_details,
+)
 
 from clawmark.reconstruction.store import atomic_json
 from clawmark.reconstruction.writer import (
@@ -307,7 +312,7 @@ class GhidraSession:
                 options = pyghidra.analysis_properties(program)
                 for key, value in request["options"].items():
                     if not options.contains(key):
-                        raise ValueError(f"Unknown Ghidra analysis option: {key}")
+                        raise InvalidSettings(f"Unknown Ghidra analysis option: {key}")
                     if type(value) is bool:
                         options.setBoolean(key, value)
                     elif type(value) is int:
@@ -694,13 +699,14 @@ def main():
                     session.close()
                     result = True
                 else:
-                    raise ValueError("Unknown worker operation")
+                    raise UnsupportedOperation("Unknown worker operation")
                 response = {"id": request["id"], "result": result}
             except Exception as error:
                 traceback.print_exc(file=sys.stderr)
                 response = {
                     "id": request["id"],
                     "error": f"{type(error).__name__}: {error}",
+                    "failure": failure_details(error),
                 }
             protocol.write(json.dumps(response, ensure_ascii=False) + "\n")
             if operation == "close":

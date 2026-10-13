@@ -77,9 +77,9 @@ def verify_input_copy(
         raise ValueError("Staged binary digest or file identity changed")
 
 
-def runtime_hash() -> str:
+def runtime_hash(directory: Path = None) -> str:
     result = hashlib.sha256()
-    for path in sorted(Path(__file__).parent.glob("*.py")):
+    for path in sorted((directory or Path(__file__).parent).glob("*.py")):
         result.update(path.name.encode())
         result.update(path.read_bytes().replace(b"\r\n", b"\n"))
     return result.hexdigest()

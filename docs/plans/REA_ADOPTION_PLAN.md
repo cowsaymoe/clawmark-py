@@ -1,7 +1,8 @@
 # REA adoption plan
 
-Status: candidate **1** selected, implemented, and validated as recorded below.
-Candidates **2–17** remain unselected.
+Status: candidates **1** and **9** selected, implemented, and validated with the
+native Binary Ninja limits recorded below. Candidates **2–8** and **10–17**
+remain unselected.
 
 This plan records the 17 candidates from the review of
 [`morluto/rea`](https://github.com/morluto/rea). Candidate numbers are stable so
@@ -39,8 +40,9 @@ These are planning estimates, not schedules or measured costs.
 
 The strongest initial candidates are **1, 2, 3, 4, and 9**. Candidate **10**
 supports reliable delivery. Candidate **8** is especially useful when interactive
-agent investigation is a priority. Candidate **1** is the selected first change;
-the remaining recommendations are not implementation commitments.
+agent investigation is a priority. Candidate **1** was the first completed change
+and candidate **9** is the next selected change; the remaining recommendations
+are not implementation commitments.
 
 | ID | Candidate | Expected benefit | Effort |
 |---|---|---|---|
@@ -52,7 +54,7 @@ the remaining recommendations are not implementation commitments.
 | 6 | Function and version comparisons | Explain changes between explicitly matched functions and builds | M |
 | 7 | Portable evidence and unresolved questions | Export/import linked observations and preserve investigation history | M–L |
 | 8 | MCP interface and shared services | Let coding assistants use the same analysis workflows as the CLI | L |
-| 9 | Capabilities and unified diagnostics | Explain tool readiness, target support, and available evidence | M |
+| 9 | Capabilities and unified diagnostics — complete | Explain tool readiness, target support, and available evidence | M |
 | 10 | CI and interface conformance | Automate existing regressions and selected real-provider checks | S–M |
 | 11 | Raw loading and supplied analysis seeds | Analyze explicitly mapped raw inputs and recover supplied entry points | M–L |
 | 12 | Firmware and package ingestion | Select native components from containers while retaining their provenance | L |
@@ -364,25 +366,66 @@ initialize a native engine or model until an operation requires it.
 
 ### 9. Capabilities and unified diagnostics
 
+**Status:** complete with the native Binary Ninja validation limit below. The
+selected scope includes target-aware diagnostics and structured native failures.
+
 **Reuse:** [provider capability contracts][rea-provider-contracts] and
 [doctor reporting][rea-doctor].
 
-**Proposed work:**
+**Implemented work:**
 
-- Describe operation support, target applicability, evidence availability,
-  restrictions, and failure reasons explicitly for each backend.
-- Unify the setup script's checks and Binary Ninja doctor into a main diagnostic
-  command with human-readable and JSON output.
-- Report Ghidra/PyGhidra/JDK compatibility, compiler availability, bridge readiness,
-  and provider configuration using bounded local checks. Configuration inspection
-  must not make paid model requests, upload files, or persist credentials.
-- Use stable error categories for missing tools, invalid settings, unsupported
-  targets, cancellation, resource limits, and analysis failure.
+- Added shared, lazy capability descriptors and `clawmark doctor` with human and
+  versioned JSON output. Reports distinguish implemented operations, local
+  readiness, native import, and evidence actually collected.
+- Unified setup verification and the public Binary Ninja doctor with the shared
+  service. Default checks use local settings/files/package metadata and bounded
+  executable checks. Native startup and GUI contact require `--probe`.
+- Added `--target` header/packing/compiler preflight on verified snapshots, with
+  optional native import/analysis in temporary projects. Probes collect metadata
+  and a function count, disable symbol acquisition, and retain unconfirmed-cleanup
+  directories instead of claiming success. They never execute target programs.
+- Added typed native failure categories and additive worker/bridge error fields,
+  preserving legacy messages and input-integrity codes. Reconstruction retains
+  these details in omissions, evidence gaps, and failure/status records.
+- Made doctor independent of analyzer/provider construction and deferred unrelated
+  CLI environment parsing. Provider checks inspect configuration and credential
+  presence only; `--require-provider` makes them blocking.
+
+**Delivery decisions (2026-10-13):** local checks by default, explicit native
+probes, a 60-second work deadline, and bounded cleanup. Required checks cover the
+selected backend and compiler; provider readiness is advisory unless requested.
+The new [doctor guide](../guides/DOCTOR.md) defines command and report contracts.
+There is no SQLite migration or native analysis policy change. Changed worker
+and bridge hashes refresh extracted facts without deleting historical caches or
+introducing unaudited reuse mappings. Matching native analysis and downstream
+naming/repair identities retain their existing reuse rules.
 
 **Acceptance:** incomplete installations produce actionable reports and meaningful
 exit statuses. Unsupported evidence is not returned as an empty successful
 observation. Capability discovery stays lazy and does not silently switch engines.
 Existing command behavior and explicit backend selection remain covered.
+
+**Validation (2026-10-13):** offline discovery passed (335 tests, 11 opt-in native
+skips). The final focused doctor/Binary Ninja suite passed (53 tests, four native
+skips), including transport timeout/authentication/resource categories. Ruff lint
+and formatting checks passed. Installed commands were exercised outside the
+checkout, including startup without site packages, invalid environment settings,
+JSON/error statuses, and credential redaction.
+
+The explicit Ghidra backend and doctor lane passed (34 tests, one licensed Binary
+Ninja skip): all seven existing Ghidra native fixtures plus Ghidra/radare2 static
+target probes ran. The final target-probe rerun also passed. Tests verified input
+digests, metadata/function inventory, unverified decompilation/evidence scope,
+temporary-project cleanup, and unchanged originals. Separate runtime probes
+confirmed Ghidra's selected JDK and radare2 startup. The ARM64 fixture used the
+installed `ld.lld-19` through a temporary `ld.lld` PATH alias.
+
+Binary Ninja's local installation check correctly detected the stale installed
+plugin without contacting the GUI. The licensed native lane was not run; using
+the changed bridge requires `clawmark-binaryninja install` and a GUI restart.
+Offline bridge, ownership, staging, extraction, and diagnostics contracts passed.
+No target fixture was executed, no model requests or uploads were made, and no
+comparative performance or reconstruction-quality benchmark is claimed.
 
 ### 10. CI and interface conformance
 
@@ -562,13 +605,13 @@ packages and require their own product decision and plan.
 
 | Decision | Current state |
 |---|---|
-| Selected candidate IDs | 1 — verified input snapshots |
+| Selected candidate IDs | 1 — verified input snapshots; 9 — capabilities and unified diagnostics |
 | Recommended core | 1, 2, 3, 4, 9 |
 | Delivery support | 10 |
 | Agent workflow option | 8, using the shared work from 2, 7, and 9 |
 | Optional extensions | 11–17, individually selectable |
-| Completed work | Repository comparison, planning, and candidate 1 implementation |
-| Implementation | Candidate 1 complete with the validation limits above; candidates 2–17 deferred pending selection |
+| Completed work | Repository comparison, planning, and candidates 1 and 9 implementation |
+| Implementation | Candidates 1 and 9 complete with the validation limits above; candidates 2–8 and 10–17 deferred pending selection |
 
 For subsequent selections, record the chosen IDs here and refine their work
 packages into individual changes with exact contracts, migration decisions, and

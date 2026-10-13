@@ -18,6 +18,7 @@ from typing import Dict, List, Optional
 from clawmark.validation import compiler as validator
 from clawmark.backends.base import (
     BackendHealth,
+    BackendFailure,
     BackendMetrics,
     CompatibleExportBackend,
     EvidenceBackend,
@@ -29,9 +30,15 @@ from clawmark.backends.symbol_files import (
     symbol_source_histogram,
 )
 from clawmark.backends.packing import is_upx_packed_pe
+from clawmark.backends.errors import (
+    BackendError,
+    Cancelled,
+    ResourceLimit,
+    UnsupportedOperation,
+    failure_details,
+)
 from clawmark.inputs import (
     INPUT_POLICY,
-    InputCancelled,
     InputCorruptError,
     input_snapshot,
 )
@@ -550,7 +557,7 @@ class ReconstructionPipeline:
         except (Exception, KeyboardInterrupt) as error:
             reason = (
                 "Interrupted; completed extraction and model decisions remain cached."
-                if isinstance(error, (KeyboardInterrupt, InputCancelled))
+                if isinstance(error, (KeyboardInterrupt, Cancelled))
                 else str(error)
             )
             self.logger.error("Reconstruction stopped: %s", reason)
@@ -575,6 +582,7 @@ class ReconstructionPipeline:
                     }
                 previous.setdefault("coverage", {})["complete"] = False
                 previous["failure"] = reason
+                previous["failure_details"] = failure_details(error)
                 atomic_json(manifest_path, previous)
                 (output / "RECONSTRUCTION_REPORT.md").write_text(
                     f"# Reconstruction stopped\n\n{reason}\n\nCompleted artifacts remain cached.\n",
@@ -584,9 +592,10 @@ class ReconstructionPipeline:
                     output / "RECONSTRUCTION_STATUS.json",
                     {
                         "status": "interrupted"
-                        if isinstance(error, (KeyboardInterrupt, InputCancelled))
+                        if isinstance(error, (KeyboardInterrupt, Cancelled))
                         else "failed",
                         "error": reason,
+                        "failure": failure_details(error),
                         "complete": False,
                     },
                 )
@@ -640,7 +649,9 @@ class ReconstructionPipeline:
             raise ValueError("ANALYSIS_TIMEOUT must be positive")
         with self.backend.deadline(timeout):
             if not self.backend.open_binary(source, deep=self.deep_analysis):
-                raise RuntimeError("Binary analysis did not complete")
+                if isinstance(self.backend, BackendFailure):
+                    self.backend.raise_last_failure()
+                raise BackendError("Binary analysis did not complete")
         self._verify_inputs()
         if isinstance(self.backend, BackendMetrics):
             self.extraction_stats["native"] = self.backend.get_backend_metrics()
@@ -713,7 +724,9 @@ class ReconstructionPipeline:
                         code = self.backend.decompile_function(address, decompiler)
                         signature = self.backend.get_function_signature(address)
                     if not code or len(code.strip()) < 10:
-                        raise ValueError("decompiler produced no output")
+                        if isinstance(self.backend, BackendFailure):
+                            self.backend.raise_last_failure()
+                        raise BackendError("decompiler produced no output")
                     body = {
                         "input_verification": self.input_verification,
                         "code": code,
@@ -730,19 +743,26 @@ class ReconstructionPipeline:
                                 {
                                     "kind": "unsupported",
                                     "reason": "backend evidence unavailable",
+                                    "failure": failure_details(
+                                        UnsupportedOperation(
+                                            "backend evidence unavailable"
+                                        )
+                                    ),
                                 }
                             ],
                         },
                     }
                     self.store.put("function", key, body)
                 except Exception as error:
+                    if isinstance(error, Cancelled):
+                        raise
                     if (
                         isinstance(self.backend, BackendHealth)
                         and not self.backend.is_alive()
                     ):
-                        raise RuntimeError(
-                            "Backend session ended; completed functions remain cached"
-                        ) from error
+                        # Preserve the originating category when a failed request
+                        # also killed the session; completed functions stay cached.
+                        raise error
                     self.extraction_stats["failures"] += 1
                     skipped.append(
                         {
@@ -750,6 +770,7 @@ class ReconstructionPipeline:
                             "address": address,
                             "size": function.get("size", 0),
                             "reason": str(error),
+                            "failure": failure_details(error),
                             "substantive": True,
                         }
                     )
@@ -1130,6 +1151,9 @@ class ReconstructionPipeline:
                             {
                                 "kind": "limit",
                                 "reason": "selective evidence function limit",
+                                "failure": failure_details(
+                                    ResourceLimit("selective evidence function limit")
+                                ),
                             }
                         ]
                     }
@@ -1149,7 +1173,7 @@ class ReconstructionPipeline:
                             "gaps": [
                                 {
                                     "kind": "backend_unavailable",
-                                    "reason": backend_failure,
+                                    **backend_failure,
                                 }
                             ]
                         }
@@ -1159,6 +1183,11 @@ class ReconstructionPipeline:
                                 {
                                     "kind": "unsupported",
                                     "reason": "normalized evidence unavailable",
+                                    "failure": failure_details(
+                                        UnsupportedOperation(
+                                            "normalized evidence unavailable"
+                                        )
+                                    ),
                                 }
                             ]
                         }
@@ -1168,7 +1197,9 @@ class ReconstructionPipeline:
                                 if not self.backend.open_binary(
                                     source, deep=self.deep_analysis
                                 ):
-                                    raise RuntimeError(
+                                    if isinstance(self.backend, BackendFailure):
+                                        self.backend.raise_last_failure()
+                                    raise BackendError(
                                         "Binary analysis did not complete"
                                     )
                                 opened = True
@@ -1177,14 +1208,25 @@ class ReconstructionPipeline:
                                 address, normalized=True
                             )
                         except Exception as error:
+                            if isinstance(error, Cancelled):
+                                raise
                             packet = {
-                                "gaps": [{"kind": "query_failed", "reason": str(error)}]
+                                "gaps": [
+                                    {
+                                        "kind": "query_failed",
+                                        "reason": str(error),
+                                        "failure": failure_details(error),
+                                    }
+                                ]
                             }
                             if not opened or (
                                 isinstance(self.backend, BackendHealth)
                                 and not self.backend.is_alive()
                             ):
-                                backend_failure = str(error)
+                                backend_failure = {
+                                    "reason": str(error),
+                                    "failure": failure_details(error),
+                                }
                     if not any(
                         gap.get("kind") in retryable_gaps
                         for gap in packet.get("gaps", [])

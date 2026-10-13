@@ -14,28 +14,32 @@ import tempfile
 import time
 from typing import BinaryIO, Callable, Dict, Iterator, Optional
 
+from clawmark.backends.errors import BackendError, Cancelled
+from clawmark.backends.settings import integer_setting
+
 
 INPUT_POLICY = "verified-input-v1"
 CHUNK_BYTES = 1024 * 1024
 
 
-class InputChangedError(ValueError):
+class InputChangedError(BackendError, ValueError):
     """A source changed while its private copy was being acquired."""
 
+    default_code = "input_changed"
 
-class InputCorruptError(ValueError):
+
+class InputCorruptError(BackendError, ValueError):
     """A retained copy no longer matches its committed identity."""
 
+    default_code = "input_corrupt"
 
-class InputCancelled(InterruptedError):
+
+class InputCancelled(Cancelled):
     """The owner cancelled input acquisition or verification."""
 
 
 def input_timeout() -> int:
-    seconds = int(os.getenv("ANALYSIS_TIMEOUT", "60"))
-    if seconds < 1:
-        raise ValueError("ANALYSIS_TIMEOUT must be positive")
-    return seconds
+    return integer_setting("ANALYSIS_TIMEOUT", 60)
 
 
 def _deadline(seconds: Optional[float]) -> float:

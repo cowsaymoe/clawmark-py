@@ -28,6 +28,7 @@ need GCC or Clang; target-aware evidence tests use Clang.
 | `test_symbols.py` | PE CodeView and PDB identity reads, symbol-file policy, download failure handling, and cache-identity contribution. |
 | `test_inputs.py` | Verified binary/PDB acquisition, source replacement and mutation, cancellation, corrupt copies, and Ghidra worker-boundary verification without native tools. |
 | `test_entrypoints.py` | Installed commands, compatibility launcher, setup bootstrap, and configuration outside the checkout. |
+| `test_doctor.py` | Lazy capabilities, readiness and exit policies, redaction, native error categories, bounded subprocesses, verified target preflight, cleanup ownership, and opt-in real-provider probes. |
 | `support.py` | Static backend and synthetic PE/PDB fixtures shared by tests and the synthetic benchmark. |
 
 After configuring the native tools from the [Ghidra guide](../docs/guides/GHIDRA.md),
@@ -36,6 +37,9 @@ enable the native integration test explicitly:
 ```bash
 CLAWMARK_TEST_GHIDRA=1 python -m unittest tests.test_backends
 CLAWMARK_TEST_BINARYNINJA=1 python -m unittest tests.test_binaryninja
+CLAWMARK_TEST_GHIDRA=1 python -m unittest tests.test_doctor.NativeDoctorTests.test_ghidra_static_target_probe
+CLAWMARK_TEST_RADARE2=1 python -m unittest tests.test_doctor.NativeDoctorTests.test_radare2_static_target_probe
+CLAWMARK_TEST_BINARYNINJA=1 python -m unittest tests.test_doctor.NativeDoctorTests.test_binaryninja_static_target_probe
 ```
 
 The Binary Ninja test requires its licensed GUI and the installed

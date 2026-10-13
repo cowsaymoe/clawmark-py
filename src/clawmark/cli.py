@@ -1,27 +1,40 @@
+from __future__ import annotations
+
 import os
 import sys
 import hashlib
 import logging
 import argparse
-from typing import List, Dict, Optional
-from tqdm import tqdm
-import colorama
-from colorama import Fore, Style
+from typing import TYPE_CHECKING, List, Dict, Optional
 import json
+
+if TYPE_CHECKING:
+    from clawmark.backends.radare2 import RadareAnalyzer
 
 from clawmark.reconstruction import manifest
 from clawmark import zeropath as zeropath_client
 from clawmark.database import BinaryDatabase
-from clawmark.backends.radare2 import RadareAnalyzer
 from clawmark.llm.analyzer import AIAnalyzer
 from clawmark.llm.provider import create_provider
+from clawmark.llm.configuration import validate_provider_settings
 from clawmark.reconstruction.writer import DEFAULT_MIN_FUNCTION_SIZE, Reconstructor
 from clawmark.backends.base import BACKENDS, DEFAULT_BACKEND, select_backend
 from clawmark.backends.symbol_files import (
     SYMBOL_MODES,
     SymbolOptions,
 )
-from dotenv import find_dotenv, load_dotenv
+
+
+def find_dotenv(*args, **kwargs):
+    from dotenv import find_dotenv as find
+
+    return find(*args, **kwargs)
+
+
+def load_dotenv(*args, **kwargs):
+    from dotenv import load_dotenv as load
+
+    return load(*args, **kwargs)
 
 
 def default_reconstruction_dir(file_path: str) -> str:
@@ -36,6 +49,10 @@ class ClawMarkAnalyzer:
     def __init__(
         self, db_path: str = "binary_analysis.db", hf_token: Optional[str] = None
     ):
+        global Fore, Style
+        import colorama
+        from colorama import Fore, Style
+
         # Commands such as upload and raw reconstruction do not use SQLite or
         # an LLM. Construct those dependencies only when a command actually
         # reaches them, so unrelated configuration cannot make the command fail.
@@ -66,6 +83,8 @@ class ClawMarkAnalyzer:
     def radare(self) -> RadareAnalyzer:
         """Construct the radare2 adapter only for commands that inspect a binary."""
         if self._radare is None:
+            from clawmark.backends.radare2 import RadareAnalyzer
+
             self._radare = RadareAnalyzer()
         return self._radare
 
@@ -140,11 +159,14 @@ class ClawMarkAnalyzer:
         timeout_raw = os.getenv("API_TIMEOUT")
         timeout = int(timeout_raw) if timeout_raw else None
 
-        if not api_key and provider_name in ("huggingface", "openai", "anthropic"):
-            raise ValueError(
-                "An API key is required. Set AI_API_KEY (or HUGGINGFACE_TOKEN "
-                "for the huggingface provider) in your .env file."
-            )
+        validate_provider_settings(
+            provider_name,
+            api_key,
+            base_url,
+            timeout,
+            os.getenv("AI_CLI_PATH"),
+            require_huggingface_key=True,
+        )
 
         provider = create_provider(
             provider_name,
@@ -305,6 +327,8 @@ class ClawMarkAnalyzer:
             print(
                 f"{Fore.BLUE}🤖 Starting AI analysis of functions...{Style.RESET_ALL}"
             )
+
+            from tqdm import tqdm
 
             for func in tqdm(functions, desc="Analyzing functions", unit="func"):
                 if func.get("address") in analyzed_addresses:
@@ -815,7 +839,13 @@ class ClawMarkAnalyzer:
 
 def main():
     """Main entry point."""
-    load_dotenv(find_dotenv(usecwd=True))
+    try:
+        load_dotenv(find_dotenv(usecwd=True))
+    except ModuleNotFoundError:
+        if sys.argv[1:2] != ["doctor"]:
+            raise
+        # The doctor reports the missing loader and can still inspect the
+        # process environment. Do not invent a second .env parser.
     parser = argparse.ArgumentParser(
         prog="clawmark",
         description="ClawMark - AI-Powered Binary Reverse Engineering Tool",
@@ -836,6 +866,14 @@ Examples:
     )
 
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
+
+    from clawmark.diagnostics.cli import add_arguments, run as run_doctor
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Check capabilities, configuration, and optional native readiness",
+    )
+    add_arguments(doctor_parser)
 
     default_db = os.getenv("DATABASE_PATH", "binary_analysis.db")
 
@@ -1027,10 +1065,10 @@ Examples:
             default=os.getenv("RECONSTRUCTION_CACHE_DIR", ".clawmark-cache"),
         )
         reconstruction_parser.add_argument(
-            "--max-llm-calls", type=int, default=int(os.getenv("MAX_LLM_CALLS", "100"))
+            "--max-llm-calls", type=int, default=os.getenv("MAX_LLM_CALLS", "100")
         )
         reconstruction_parser.add_argument(
-            "--llm-workers", type=int, default=int(os.getenv("LLM_WORKERS", "1"))
+            "--llm-workers", type=int, default=os.getenv("LLM_WORKERS", "1")
         )
         reconstruction_parser.add_argument(
             "--evidence",
@@ -1067,6 +1105,9 @@ Examples:
     )
 
     args = parser.parse_args()
+
+    if args.command == "doctor":
+        return run_doctor(args)
 
     if not args.command:
         parser.print_help()
@@ -1162,4 +1203,4 @@ Examples:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

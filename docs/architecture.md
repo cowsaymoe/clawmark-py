@@ -54,6 +54,12 @@ commands can use a project's `.env` outside this checkout.
 
 ## Static backends
 
+`diagnostics/service.py` owns shared readiness reports used by `clawmark doctor`,
+setup verification, and the Binary Ninja doctor. The lazy backend capability
+catalog describes implemented operations independently of installation readiness
+or collected evidence. Explicit probes run in a supervised child with verified
+inputs and temporary native projects. See the [doctor guide](guides/DOCTOR.md).
+
 | File | Responsibility |
 |---|---|
 | [backends/base.py](../src/clawmark/backends/base.py) | Backend protocols and selection rules; Ghidra is the default. |
