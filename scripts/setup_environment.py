@@ -110,69 +110,15 @@ def create_config_file():
 
 
 def verify_installation(backend: str = DEFAULT_BACKEND) -> bool:
-    """Verify that everything is installed correctly."""
+    """Use the same readiness and isolated runtime checks as clawmark doctor."""
+    from dotenv import load_dotenv
+    from clawmark.diagnostics.service import DoctorOptions, diagnose, render_report
+
     print("\n🔍 Verifying installation...")
-
-    # Check Python modules
-    required_modules = [
-        "r2pipe",
-        "huggingface_hub",
-        "sqlite3",
-        "requests",
-        "colorama",
-        "tqdm",
-        "dotenv",
-    ]
-
-    for module in required_modules:
-        try:
-            __import__(module)
-            print(f"✅ {module} module available")
-        except ImportError:
-            print(f"❌ {module} module not available")
-            return False
-
-    if backend == "ghidra":
-        from dotenv import load_dotenv
-        from clawmark.backends.ghidra import GhidraBackend
-
-        load_dotenv(REPOSITORY / ".env")
-        try:
-            adapter = GhidraBackend()
-            adapter.identity()
-            # Verify the native launcher/JDK in isolation without opening a binary.
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "import sys; from pathlib import Path; import pyghidra; "
-                    "pyghidra.start(install_dir=Path(sys.argv[1]))",
-                    str(adapter.install_dir),
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=60,
-            )
-        except (ValueError, OSError, subprocess.SubprocessError) as error:
-            print(f"❌ Ghidra/PyGhidra verification failed: {error}")
-            if isinstance(error, subprocess.CalledProcessError) and error.stderr:
-                print(error.stderr.strip())
-            print(
-                "   Configure GHIDRA_INSTALL_DIR and a full JDK 21+; see docs/guides/GHIDRA.md"
-            )
-            return False
-        print("✅ Headless Ghidra/PyGhidra is working")
-        return True
-
-    try:
-        subprocess.run(["r2", "-v"], capture_output=True, check=True, timeout=10)
-    except (OSError, subprocess.SubprocessError) as error:
-        print(f"❌ radare2 verification failed: {error}")
-        return False
-    print("✅ radare2 is working")
-    return True
+    load_dotenv(REPOSITORY / ".env")
+    report = diagnose(DoctorOptions(backend=backend, probe=True))
+    print(render_report(report))
+    return report["exit_code"] == 0
 
 
 def main() -> int:
@@ -208,20 +154,6 @@ def main() -> int:
     if not verify_installation(args.backend):
         print("\n❌ Setup incomplete; check the toolchain configuration above")
         return 1
-
-    from clawmark.validation.target import find_clang
-
-    clang = find_clang()
-    if clang:
-        subprocess.run([clang, "--version"], check=True, timeout=10)
-    else:
-        print("Clang is recommended for target-aware validation and AST evidence.")
-        print(
-            "Install clang, llvm, and lld using your system package manager, or set CLANG_PATH."
-        )
-        print(
-            "GCC remains available for local syntax checks; unavailable AST evidence is reported."
-        )
 
     print("\n🎉 Setup completed successfully!")
     print("\n📚 Quick start:")

@@ -14,6 +14,15 @@ import time
 from typing import Dict
 
 from . import extract
+from .errors import (
+    BackendProtocolError,
+    Cancelled,
+    InvalidSettings,
+    ResourceLimit,
+    UnsupportedOperation,
+    UnsupportedTarget,
+    failure_details,
+)
 from .protocol import (
     INPUT_POLICY,
     MAX_MESSAGE,
@@ -43,7 +52,7 @@ def analysis_settings(settings, view=None) -> Dict:
 
 def validate_options(settings, options: Dict) -> None:
     if not isinstance(options, dict):
-        raise ValueError("Binary Ninja analysis options must be an object")
+        raise InvalidSettings("Binary Ninja analysis options must be an object")
     types = {"boolean": bool, "number": int, "string": str}
     for key, value in options.items():
         if (
@@ -51,13 +60,13 @@ def validate_options(settings, options: Dict) -> None:
             or not key.startswith("analysis.")
             or not settings.contains(key)
         ):
-            raise ValueError(f"Unknown Binary Ninja analysis setting: {key}")
+            raise InvalidSettings(f"Unknown Binary Ninja analysis setting: {key}")
         expected = types.get(settings.query_property_string(key, "type"))
         if expected is None or type(value) is not expected:
-            raise ValueError(f"Invalid value type for Binary Ninja setting: {key}")
+            raise InvalidSettings(f"Invalid value type for Binary Ninja setting: {key}")
         choices = settings.query_property_string_list(key, "enum")
         if choices and value not in choices:
-            raise ValueError(f"Invalid choice for Binary Ninja setting: {key}")
+            raise InvalidSettings(f"Invalid choice for Binary Ninja setting: {key}")
 
 
 class Session:
@@ -78,7 +87,7 @@ class Session:
             )
         version = bn.core_version()
         if int(version.split(".", 1)[0]) != SUPPORTED_MAJOR:
-            raise RuntimeError(
+            raise InvalidSettings(
                 "This bridge supports Binary Ninja 6.x; update ClawMark for another major version"
             )
         return {
@@ -158,7 +167,7 @@ class Session:
                 or self.view.arch is None
                 or self.view.platform is None
             ):
-                raise ValueError(
+                raise UnsupportedTarget(
                     "Binary Ninja could not identify the binary architecture/platform"
                 )
             if self.cancelled.is_set():
@@ -167,7 +176,7 @@ class Session:
             if any(
                 effective.get(key) != value for key, value in request["options"].items()
             ):
-                raise ValueError(
+                raise InvalidSettings(
                     "Binary Ninja did not apply the requested analysis settings"
                 )
             self.view.update_analysis_and_wait()
@@ -230,9 +239,11 @@ class Session:
             if operation != "open" and (
                 self.key is None or request.get("session") != self.key
             ):
-                raise ValueError("Unknown or expired Binary Ninja session")
+                raise BackendProtocolError(
+                    "Unknown or expired Binary Ninja session", code="session_expired"
+                )
             if self.cancelled.is_set() and operation not in ("open", "close"):
-                raise RuntimeError(
+                raise Cancelled(
                     "Binary Ninja session was cancelled; resume with a new session"
                 )
             seconds = request.get("seconds", 60)
@@ -299,7 +310,7 @@ class Session:
                 self.close()
                 result = True
             else:
-                raise ValueError("Unknown bridge operation")
+                raise UnsupportedOperation("Unknown bridge operation")
             if self.cancelled.is_set() and operation != "close":
                 self.close()
                 raise TimeoutError(
@@ -361,6 +372,7 @@ class Handler(BaseHTTPRequestHandler):
             response = {
                 "id": packet.get("id") if isinstance(packet, dict) else None,
                 "error": f"{type(error).__name__}: {error}",
+                "failure": failure_details(error),
             }
         data = json.dumps(response, ensure_ascii=False).encode("utf-8")
         if len(data) > MAX_MESSAGE:
@@ -368,6 +380,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "id": response["id"],
                     "error": "Native response exceeds the 128 MiB protocol limit",
+                    "failure": failure_details(ResourceLimit("Response too large")),
                 }
             ).encode()
         self.send_response(200)

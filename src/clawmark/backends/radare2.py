@@ -6,6 +6,13 @@ import logging
 import signal
 from contextlib import contextmanager
 
+from clawmark.backends.errors import (
+    BackendError,
+    ResourceLimit,
+    failure_details,
+    remote_error,
+)
+
 
 class RadareAnalyzer:
     """Interface for radare2 binary analysis."""
@@ -16,6 +23,16 @@ class RadareAnalyzer:
         self._decompiler_cmd = None  # cached decompiler command for session
         self._function_records = {}
         self._deadline_expired = False
+        self._last_failure = None
+
+    def raise_last_failure(self) -> None:
+        if self._last_failure is not None:
+            raise self._last_failure
+
+    def _remember_failure(self, error: Exception) -> None:
+        self._last_failure = remote_error(
+            {"error": str(error), "failure": failure_details(error)}
+        )
 
     def identity(self) -> Dict:
         import subprocess
@@ -61,7 +78,7 @@ class RadareAnalyzer:
             self._deadline_expired = True
             if self.r2 is not None:
                 self.r2.process.kill()
-            raise TimeoutError(f"radare2 operation exceeded {seconds}s")
+            raise ResourceLimit(f"radare2 operation exceeded {seconds}s")
 
         previous = signal.signal(signal.SIGALRM, expired)
         self._deadline_expired = False
@@ -69,13 +86,13 @@ class RadareAnalyzer:
         try:
             yield
             if self._deadline_expired:
-                raise TimeoutError(f"radare2 operation exceeded {seconds}s")
+                raise ResourceLimit(f"radare2 operation exceeded {seconds}s")
             if (
                 check_session
                 and self.r2 is not None
                 and self.r2.process.poll() is not None
             ):
-                raise RuntimeError("radare2 session exited")
+                raise BackendError("radare2 session exited")
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
@@ -132,6 +149,7 @@ class RadareAnalyzer:
                   recovery passes. Slower but produces better type
                   information for reconstruction.
         """
+        self._last_failure = None
         try:
             if self.r2:
                 self.r2.quit()
@@ -153,6 +171,7 @@ class RadareAnalyzer:
             return True
 
         except Exception as e:
+            self._remember_failure(e)
             self.logger.error(f"Failed to open binary {file_path}: {e}")
             if self.r2:
                 try:
@@ -356,6 +375,7 @@ class RadareAnalyzer:
             decompiler: Which decompiler to use. 'auto' tries pdg -> pdd -> pdc.
                         Can also be 'pdc', 'pdd', or 'pdg' to force a specific one.
         """
+        self._last_failure = None
         try:
             self.r2.cmd(f"s {self._address(function_address)}")
 
@@ -401,6 +421,7 @@ class RadareAnalyzer:
             return decompiler_text("pdc")
 
         except Exception as e:
+            self._remember_failure(e)
             self.logger.error(
                 f"Failed to decompile function at {function_address}: {e}"
             )

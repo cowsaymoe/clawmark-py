@@ -35,6 +35,11 @@ from clawmark.llm.runtime import (
     ProviderConfigurationError,
     ProviderModelError,
 )
+from clawmark.llm.configuration import (
+    CLI_PROVIDERS as CLI_PROVIDERS,
+    SUPPORTED_PROVIDERS as SUPPORTED_PROVIDERS,
+    validate_provider_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -878,16 +883,6 @@ class CodexProvider(LocalCliProvider):
 
 # Provider names that talk to a locally installed CLI rather than an HTTP API.
 # These need no API key -- they reuse the CLI's own signed-in session.
-CLI_PROVIDERS = ("claude-code", "codex")
-
-SUPPORTED_PROVIDERS = (
-    "huggingface",
-    "openai",
-    "anthropic",
-    "ollama",
-    "openai-compatible",
-) + CLI_PROVIDERS
-
 # Applied when the caller does not pin a timeout.  Hosted APIs answer quickly;
 # a local model or a CLI subprocess does not.
 _DEFAULT_TIMEOUTS = {
@@ -928,7 +923,9 @@ def create_provider(
         ValueError: If provider_name is not recognized.
         ImportError: If the required package for the provider is not installed.
     """
-    name = provider_name.lower().strip()
+    name = validate_provider_settings(
+        provider_name, api_key, base_url, timeout, cli_path
+    )
     effective_timeout = timeout if timeout is not None else _DEFAULT_TIMEOUTS.get(name)
 
     if name == "huggingface":

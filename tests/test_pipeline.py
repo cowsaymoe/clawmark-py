@@ -899,6 +899,41 @@ class PipelineTests(unittest.TestCase):
         result, _ = self.run_pipeline(backend, resume=True, max_llm_calls=0)
         self.assertTrue(result)
 
+    def test_cancelled_native_request_does_not_schedule_remaining_functions(self):
+        from clawmark.backends.errors import Cancelled
+
+        backend = FakeBackend(
+            {
+                "0x1000": "int main(void) { return 0; }",
+                "0x2000": "int second(void) { return 2; }",
+            }
+        )
+        with patch.object(
+            backend,
+            "decompile_function",
+            side_effect=Cancelled("native request cancelled"),
+        ) as decompile:
+            result, _ = self.run_pipeline(backend, max_llm_calls=0)
+        self.assertFalse(result)
+        self.assertEqual(decompile.call_count, 1)
+
+    def test_partial_native_failure_retains_structured_category(self):
+        backend = FakeBackend(
+            {
+                "0x1000": "int main(void) { return 0; }",
+                "0x2000": "int second(void) { return 2; }",
+            }
+        )
+        backend.fail.add("0x2000")
+        result, _ = self.run_pipeline(backend, max_llm_calls=0)
+        self.assertFalse(result)
+        omission = next(
+            item
+            for item in self.manifest()["skipped_functions"]
+            if item["address"] == "0x2000"
+        )
+        self.assertEqual(omission["failure"]["category"], "resource_limit")
+
     def test_header_repair_is_cached_before_body_repairs(self):
         backend = FakeBackend({"0x1000": "missing_t main(void) { return 0; }"})
         provider = RecordingProvider(
