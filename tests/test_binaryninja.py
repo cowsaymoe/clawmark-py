@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -20,6 +21,11 @@ from clawmark.backends.binaryninja_bridge.extract import (
     structure_declaration,
 )
 from clawmark.backends.binaryninja_bridge.protocol import PAGE_SIZE, SCHEMA, atomic_json
+from clawmark.backends.binaryninja_bridge.protocol import (
+    INPUT_POLICY,
+    verify_input_copy,
+)
+from clawmark.inputs import InputCorruptError, input_snapshot
 from clawmark.backends.binaryninja_bridge.relay import request
 from clawmark.backends.binaryninja_bridge.server import (
     BridgeServer,
@@ -45,6 +51,77 @@ from clawmark.validation.target import (
 
 
 class BridgeTests(unittest.TestCase):
+    def test_staging_uses_committed_bytes_and_rejects_corrupt_retained_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "input"
+            source.write_bytes(b"committed bytes")
+            backend = BinaryNinjaBackend(cache_dir=str(root / "cache"))
+            backend.shared_dir = root / "shared"
+            backend.command = [sys.executable]
+            staged_paths = []
+
+            def identity():
+                source.write_bytes(b"later original")
+                return {
+                    "version": "fixture",
+                    "analysis_options": {},
+                    "analysis_defaults": {},
+                    "native_policy": "fixture",
+                    "input_policy": INPUT_POLICY,
+                }
+
+            def opened(operation, **request):
+                self.assertEqual(operation, "open")
+                staged = Path(request["source"])
+                staged_paths.append(staged)
+                self.assertEqual(staged.read_bytes(), b"committed bytes")
+                self.assertEqual(
+                    request["native_identity"]["input_policy"], INPUT_POLICY
+                )
+                return {
+                    "session": backend.session,
+                    "sha256": request["sha256"],
+                    "input_verification": request["input_verification"],
+                    "native_cache_hit": False,
+                    "analysis_seconds": 0,
+                    "effective_analysis_settings": {},
+                    "binary_info": {},
+                    "counts": {"functions": 1},
+                }
+
+            with (
+                patch.object(backend, "identity", side_effect=identity),
+                patch.object(backend, "_rpc", side_effect=opened) as rpc,
+                patch.object(
+                    backend, "_collection", return_value=[{"name": "fixture"}]
+                ),
+            ):
+                self.assertTrue(backend.open_binary(str(source)))
+                staged_paths[0].chmod(0o600)
+                staged_paths[0].write_bytes(b"corrupted bytes")
+                source.write_bytes(b"committed bytes")
+                backend.session = None
+                with self.assertRaises(InputCorruptError):
+                    backend.open_binary(str(source))
+                self.assertEqual(rpc.call_count, 1)
+            self.assertEqual(source.read_bytes(), b"later original")
+
+    def test_gui_verification_rejects_changes_and_supports_cancellation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input"
+            source.write_bytes(b"static fixture")
+            with input_snapshot(source) as snapshot:
+                record = snapshot.verification_record()
+                self.assertEqual(record["policy"], INPUT_POLICY)
+                verify_input_copy(snapshot.path, record, 60, lambda: False)
+                with self.assertRaises(TimeoutError):
+                    verify_input_copy(snapshot.path, record, 60, lambda: True)
+                snapshot.path.chmod(0o600)
+                snapshot.path.write_bytes(b"corrupt bytes!")
+                with self.assertRaisesRegex(ValueError, "digest"):
+                    verify_input_copy(snapshot.path, record, 60, lambda: False)
+
     def test_selection_preserves_default_and_rejects_radare_flags(self):
         self.assertEqual(DEFAULT_BACKEND, "ghidra")
         self.assertEqual(select_backend("binaryninja", None), "binaryninja")

@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -20,6 +21,7 @@ from clawmark.backends.base import (
     BackendMetrics,
     CompatibleExportBackend,
     EvidenceBackend,
+    InputPreparationBackend,
     SymbolBackend,
 )
 from clawmark.backends.symbol_files import (
@@ -27,6 +29,12 @@ from clawmark.backends.symbol_files import (
     symbol_source_histogram,
 )
 from clawmark.backends.packing import is_upx_packed_pe
+from clawmark.inputs import (
+    INPUT_POLICY,
+    InputCancelled,
+    InputCorruptError,
+    input_snapshot,
+)
 from clawmark.reconstruction.context import (
     dependency_order,
     index_extraction,
@@ -56,7 +64,7 @@ from clawmark.reconstruction.repair_guard import preserves_operations
 from clawmark.reconstruction.naming import NamingLimits, NamingPass
 
 
-PIPELINE_VERSION = 17
+PIPELINE_VERSION = 18
 EXTRACTION_SCHEMA = 2
 
 
@@ -121,6 +129,7 @@ class ReconstructionPipeline:
         started = time.monotonic()
         store = None
         workspace = None
+        inputs = ExitStack()
         output_ready = False
         previous_complete = False
         publication_started = False
@@ -164,7 +173,8 @@ class ReconstructionPipeline:
             cache = Path(cache_dir).resolve()
             if not source.is_file():
                 raise ValueError("Input must be a binary file")
-            if is_upx_packed_pe(str(source)):
+            self.input_snapshot = inputs.enter_context(input_snapshot(source))
+            if is_upx_packed_pe(str(self.input_snapshot.path)):
                 self.input_limitations = [
                     {
                         "kind": "packed_input",
@@ -200,7 +210,16 @@ class ReconstructionPipeline:
 
             store = ReconstructionStore(str(cache))
             self.store = store
-            binary_hash = file_hash(str(source))
+            binary_hash = self.input_snapshot.sha256
+            if isinstance(self.backend, InputPreparationBackend):
+                inputs.enter_context(self.backend.prepare_input(self.input_snapshot))
+            if isinstance(self.backend, SymbolBackend):
+                self.symbols = self.backend.get_symbol_provenance()
+            applied = self.symbols.get("applied")
+            self.input_verification = {
+                "binary": self.input_snapshot.verification_record(),
+                "symbol_file": applied.get("input_verification") if applied else None,
+            }
             backend_identity = self.backend.identity()
             self.deep_analysis = backend_identity["backend"] == "radare2" and os.getenv(
                 "RECONSTRUCTION_DEEP_ANALYSIS", "false"
@@ -218,6 +237,7 @@ class ReconstructionPipeline:
                         "decompiler": decompiler,
                         "schema": EXTRACTION_SCHEMA,
                         "deep": self.deep_analysis,
+                        "input_policy": INPUT_POLICY,
                     }
                 )
                 for identity in identities
@@ -274,7 +294,7 @@ class ReconstructionPipeline:
 
                 # Step 1: extract immutable facts, reusing completed functions.
                 with self.ledger.stage("extraction"):
-                    extracted = self._extract(str(source), decompiler)
+                    extracted = self._extract(str(self.input_snapshot.path), decompiler)
                     self.backend.close()
                 extracted["binary_info"]["file_hash"] = binary_hash
                 extracted["binary_info"]["file_name"] = source.name
@@ -284,7 +304,8 @@ class ReconstructionPipeline:
 
                 extracted["binary_info"].update(
                     pe_image_info(
-                        str(source), extracted["binary_info"].get("image_base")
+                        str(self.input_snapshot.path),
+                        extracted["binary_info"].get("image_base"),
                     )
                 )
                 from clawmark.validation.target import (
@@ -470,7 +491,7 @@ class ReconstructionPipeline:
                     # properties remain at least as sound as the base export.
                     report = self._recheck_restored_repairs(output, report)
                 with self.ledger.stage("evidence"):
-                    self._selective_evidence(str(source))
+                    self._selective_evidence(str(self.input_snapshot.path))
 
                 # Step 6: bounded repairs, with candidate validation before commit.
                 if (
@@ -502,6 +523,7 @@ class ReconstructionPipeline:
                     atomic_json(output / "MANIFEST.json", record)
                     self._write_report(output, report, record)
                 self._save_metrics(output, started)
+                self._verify_inputs()
                 publication_started = True
                 publish_output(
                     store, output_key, binary_hash, str(output), str(destination)
@@ -528,7 +550,7 @@ class ReconstructionPipeline:
         except (Exception, KeyboardInterrupt) as error:
             reason = (
                 "Interrupted; completed extraction and model decisions remain cached."
-                if isinstance(error, KeyboardInterrupt)
+                if isinstance(error, (KeyboardInterrupt, InputCancelled))
                 else str(error)
             )
             self.logger.error("Reconstruction stopped: %s", reason)
@@ -562,7 +584,7 @@ class ReconstructionPipeline:
                     output / "RECONSTRUCTION_STATUS.json",
                     {
                         "status": "interrupted"
-                        if isinstance(error, KeyboardInterrupt)
+                        if isinstance(error, (KeyboardInterrupt, InputCancelled))
                         else "failed",
                         "error": reason,
                         "complete": False,
@@ -578,22 +600,36 @@ class ReconstructionPipeline:
             try:
                 self.backend.close()
             finally:
-                if store is not None:
-                    store.close()
-                if workspace is not None:
-                    workspace.cleanup()
+                try:
+                    inputs.close()
+                finally:
+                    if store is not None:
+                        store.close()
+                    if workspace is not None:
+                        workspace.cleanup()
+
+    def _verify_inputs(self) -> None:
+        if isinstance(self.backend, InputPreparationBackend):
+            self.backend.verify_inputs()
+        else:
+            self.input_snapshot.verify()
 
     def _native_fact(self, stage: str, address: Optional[str] = None) -> Optional[Dict]:
         for extraction_key in self.extraction_keys:
             key = fingerprint([extraction_key, address]) if address else extraction_key
             cached = self.store.get(stage, key)
             if cached is not None:
+                if cached.get("input_verification") != self.input_verification:
+                    raise InputCorruptError(
+                        "Cached native facts have different input identities"
+                    )
                 if extraction_key != self.extraction_key:
                     self.extraction_stats["compatible_cache_hits"] += 1
                 return cached
         return None
 
     def _extract(self, source: str, decompiler: str) -> Dict:
+        self._verify_inputs()
         cached = self._native_fact("extraction")
         if cached is not None:
             self.extraction_stats["binary_cache_hits"] += 1
@@ -605,6 +641,7 @@ class ReconstructionPipeline:
         with self.backend.deadline(timeout):
             if not self.backend.open_binary(source, deep=self.deep_analysis):
                 raise RuntimeError("Binary analysis did not complete")
+        self._verify_inputs()
         if isinstance(self.backend, BackendMetrics):
             self.extraction_stats["native"] = self.backend.get_backend_metrics()
         if isinstance(self.backend, SymbolBackend):
@@ -620,6 +657,7 @@ class ReconstructionPipeline:
                 data_symbols = self.backend.get_data_symbols()
                 sections = self.backend.get_sections()
                 metadata = {
+                    "input_verification": self.input_verification,
                     "binary_info": info,
                     "functions": functions,
                     "imports": self.backend.get_imports(),
@@ -635,6 +673,7 @@ class ReconstructionPipeline:
                 }
             # A backend may swallow its timeout internally. Commit only after
             # the deadline context has verified the session is still healthy.
+            self._verify_inputs()
             self.store.put("metadata", self.extraction_key, metadata)
         bodies, skipped = {}, []
         last_progress = time.monotonic()
@@ -676,6 +715,7 @@ class ReconstructionPipeline:
                     if not code or len(code.strip()) < 10:
                         raise ValueError("decompiler produced no output")
                     body = {
+                        "input_verification": self.input_verification,
                         "code": code,
                         "signature": signature,
                         "address": address,
@@ -724,6 +764,7 @@ class ReconstructionPipeline:
             "decompiler": self.backend.active_decompiler,
         }
         if not any(item["substantive"] for item in skipped):
+            self._verify_inputs()
             self.store.put("extraction", self.extraction_key, extracted)
         return extracted
 
@@ -976,6 +1017,7 @@ class ReconstructionPipeline:
     def _evidence_packet(self) -> Dict:
         return {
             "schema_version": 1,
+            "input_verification": self.input_verification,
             "extraction_key": self.extraction_key,
             "binary": self.extracted["binary_info"],
             "functions": self.extracted["functions"],
@@ -1680,8 +1722,9 @@ class ReconstructionPipeline:
             if p.is_file() and p.suffix in (".c", ".h")
         }
         return {
-            # 4 adds the symbols block; validation/upload.py gates on >= 3.
-            "schema_version": 4,
+            # 5 records verified inputs; validation/upload.py gates on >= 3.
+            "schema_version": 5,
+            "input_verification": self.input_verification,
             "extraction_key": self.extraction_key,
             "binary": {
                 "file_name": source.name,

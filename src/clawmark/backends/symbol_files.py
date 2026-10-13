@@ -12,6 +12,7 @@ explicit request raise instead, because silently continuing would produce a
 reconstruction the caller believes is symbolized when it is not.
 """
 
+from contextlib import ExitStack, contextmanager
 import hashlib
 import os
 import re
@@ -19,9 +20,11 @@ import struct
 import tempfile
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
-from typing import Dict, List, Optional
+from typing import Callable, Dict, Iterator, List, Optional
+
+from clawmark.inputs import InputChangedError, InputSnapshot, input_snapshot
 
 SYMBOL_MODES = ("off", "local", "download")
 
@@ -83,6 +86,7 @@ class SymbolFile:
     sha256: str
     origin: str  # "supplied" | "adjacent" | "cache" | "symbol_server"
     network_request: bool
+    snapshot: Optional[InputSnapshot] = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +106,22 @@ class SymbolResolution:
             raise ValueError("A symbol file is present exactly when status is applied")
         if self.status in ("not_found", "applied") and self.requested is None:
             raise ValueError(f"Status {self.status} requires a requested identity")
+
+
+@dataclass(frozen=True)
+class SymbolOptions:
+    """Deferred lookup settings; resolution follows binary acquisition."""
+
+    mode: str = "off"
+    symbol_file: Optional[str] = None
+    server: Optional[str] = None
+    timeout: int = 60
+
+    def __post_init__(self):
+        if self.mode not in SYMBOL_MODES:
+            raise ValueError(f"Symbol mode must be one of {', '.join(SYMBOL_MODES)}")
+        if self.timeout < 1:
+            raise ValueError("Symbol download timeout must be positive")
 
 
 STATUSES = (
@@ -375,7 +395,12 @@ def _download(url: str, destination: Path, timeout: int) -> Path:
 
 
 def _verified(
-    path: Path, requested: CodeViewIdentity, origin: str, network: bool
+    path: Path,
+    requested: CodeViewIdentity,
+    origin: str,
+    network: bool,
+    *,
+    snapshot: Optional[InputSnapshot] = None,
 ) -> SymbolFile:
     """Accept a candidate only when its own identity matches the binary's."""
     actual = pdb_codeview_identity(path)
@@ -391,9 +416,10 @@ def _verified(
         path=path,
         identity=requested,
         file_age=actual.age,
-        sha256=_file_sha256(path),
+        sha256=snapshot.sha256 if snapshot is not None else _file_sha256(path),
         origin=origin,
         network_request=network,
+        snapshot=snapshot,
     )
 
 
@@ -407,13 +433,28 @@ def resolve_symbols(
     timeout: int = 60,
 ) -> SymbolResolution:
     """Find and verify the symbol file for one binary under an explicit policy."""
-    if mode not in SYMBOL_MODES:
-        raise ValueError(f"Symbol mode must be one of {', '.join(SYMBOL_MODES)}")
     resolved = str(Path(source).resolve())
+    return _resolve_symbols(
+        resolved,
+        resolved,
+        cache_dir,
+        SymbolOptions(mode, symbol_file, server, timeout),
+        _verified,
+    )
+
+
+def _resolve_symbols(
+    original: str,
+    binary_path: str,
+    cache_dir: Path,
+    options: SymbolOptions,
+    verify: Callable[[Path, CodeViewIdentity, str, bool], SymbolFile],
+) -> SymbolResolution:
+    mode, symbol_file = options.mode, options.symbol_file
 
     def outcome(status: str, detail: str = "", requested=None, applied=None):
         return SymbolResolution(
-            source=resolved,
+            source=original,
             mode=mode,
             status=status,
             detail=detail,
@@ -424,9 +465,9 @@ def resolve_symbols(
     if mode == "off" and not symbol_file:
         return outcome("off", "Symbol files are disabled")
 
-    requested = pe_codeview_identity(resolved)
+    requested = pe_codeview_identity(binary_path)
     if requested is None:
-        with open(resolved, "rb") as stream:
+        with open(binary_path, "rb") as stream:
             portable = stream.read(2) == b"MZ"
         if not portable:
             return outcome("unsupported_format", "Not a PE; no symbol file applies")
@@ -440,11 +481,11 @@ def resolve_symbols(
             raise RuntimeError(f"Symbol file not found: {symbol_file}")
         candidates.append((supplied, "supplied"))
     candidates.append((symbols / requested.name, "cache"))
-    candidates.append((Path(resolved).parent / requested.name, "adjacent"))
+    candidates.append((Path(original).parent / requested.name, "adjacent"))
 
     for path, origin in candidates:
         if path.is_file():
-            applied = _verified(path, requested, origin, False)
+            applied = verify(path, requested, origin, False)
             return outcome("applied", "", requested, applied)
 
     if mode != "download":
@@ -454,16 +495,72 @@ def resolve_symbols(
             requested,
         )
 
-    url = symbol_server_url(server or DEFAULT_SYMBOL_SERVER, requested)
+    url = symbol_server_url(options.server or DEFAULT_SYMBOL_SERVER, requested)
     destination = symbols / requested.name
-    downloaded = _download(url, destination, timeout)
+    downloaded = _download(url, destination, options.timeout)
     try:
-        applied = _verified(downloaded, requested, "symbol_server", True)
+        applied = verify(downloaded, requested, "symbol_server", True)
     except RuntimeError:
         # A server that answered with the wrong file must not poison the cache.
         downloaded.unlink(missing_ok=True)
         raise
     return outcome("applied", "", requested, applied)
+
+
+@contextmanager
+def prepared_symbols(
+    binary: InputSnapshot,
+    *,
+    cache_dir: Path,
+    options: SymbolOptions,
+    supplied: Optional[SymbolResolution] = None,
+) -> Iterator[SymbolResolution]:
+    """Resolve from copied PE/PDB bytes, retaining their ownership until close.
+
+    A caller's earlier resolution is accepted only after rechecking its binary
+    reference and the exact PDB content. Historical GUID verification alone
+    cannot establish the bytes later imported by the native analyzer.
+    """
+    binary.verify()
+    with ExitStack() as resources:
+
+        def verify(
+            path: Path, requested: CodeViewIdentity, origin: str, network: bool
+        ) -> SymbolFile:
+            snapshot = resources.enter_context(input_snapshot(path))
+            result = _verified(
+                snapshot.path, requested, origin, network, snapshot=snapshot
+            )
+            snapshot.verify()
+            return result
+
+        if supplied is not None:
+            if supplied.source != str(binary.original_path):
+                raise ValueError("Symbol resolution belongs to a different binary")
+            if (supplied.mode != "off" or supplied.symbol_file is not None) and (
+                pe_codeview_identity(str(binary.path)) != supplied.requested
+            ):
+                raise InputChangedError(
+                    "Binary symbol reference changed after resolution"
+                )
+            applied = supplied.symbol_file
+            if applied is not None:
+                current = verify(
+                    applied.path,
+                    applied.identity,
+                    applied.origin,
+                    applied.network_request,
+                )
+                if current.sha256 != applied.sha256:
+                    raise InputChangedError("Symbol file changed after resolution")
+                result = replace(supplied, symbol_file=current)
+            else:
+                result = supplied
+        else:
+            result = _resolve_symbols(
+                str(binary.original_path), str(binary.path), cache_dir, options, verify
+            )
+        yield result
 
 
 def symbol_provenance(resolution: Optional[SymbolResolution]) -> Dict:
@@ -506,6 +603,11 @@ def symbol_provenance(resolution: Optional[SymbolResolution]) -> Dict:
                 "origin": applied.origin,
                 "network_request": applied.network_request,
                 "verified": "guid",
+                **(
+                    {"input_verification": applied.snapshot.verification_record()}
+                    if applied.snapshot is not None
+                    else {}
+                ),
             }
         ),
     }
@@ -561,12 +663,14 @@ __all__ = [
     "DEFAULT_SYMBOL_SERVER",
     "CodeViewIdentity",
     "SymbolFile",
+    "SymbolOptions",
     "SymbolResolution",
     "describe_symbols",
     "format_guid",
     "identity_fields",
     "pdb_codeview_identity",
     "pe_codeview_identity",
+    "prepared_symbols",
     "resolve_symbols",
     "safe_symbol_name",
     "symbol_provenance",

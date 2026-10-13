@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 
 from clawmark.backends.binaryninja_bridge.protocol import (
     MAX_MESSAGE,
@@ -19,7 +19,14 @@ from clawmark.backends.binaryninja_bridge.protocol import (
     SCHEMA,
     runtime_hash,
 )
-from clawmark.reconstruction.store import file_hash, fingerprint
+from clawmark.inputs import (
+    INPUT_POLICY,
+    InputSnapshot,
+    input_snapshot,
+    input_timeout,
+    verify_input,
+)
+from clawmark.reconstruction.store import fingerprint
 
 
 def host_python() -> str:
@@ -111,6 +118,7 @@ class BinaryNinjaBackend:
         self.facts = {}
         self.decompiled = {}
         self.native_metrics = {}
+        self._prepared_input: Optional[InputSnapshot] = None
 
     def _start(self) -> None:
         if self.process is not None:
@@ -201,6 +209,7 @@ class BinaryNinjaBackend:
         if (
             native.get("bridge_schema") != SCHEMA
             or native.get("extractor_sha256") != runtime_hash()
+            or native.get("input_policy") != INPUT_POLICY
         ):
             raise ValueError(
                 "Binary Ninja plugin is outdated; run clawmark-binaryninja install and restart the GUI"
@@ -243,8 +252,37 @@ class BinaryNinjaBackend:
     def open_binary(self, file_path: str, deep: bool = False) -> bool:
         if self.session is not None:
             self.close()
+        if self._prepared_input is not None:
+            snapshot = self._prepared_input
+            if Path(file_path).resolve() not in (snapshot.path, snapshot.original_path):
+                raise ValueError("Prepared input belongs to a different binary")
+            self.verify_inputs()
+            return self._open_snapshot(snapshot)
+        with input_snapshot(Path(file_path)) as snapshot:
+            return self._open_snapshot(snapshot)
+
+    @contextmanager
+    def prepare_input(self, snapshot: InputSnapshot) -> Iterator[None]:
+        if self._prepared_input is not None:
+            raise RuntimeError("Binary Ninja inputs are already prepared")
+        self._prepared_input = snapshot
+        try:
+            yield
+        finally:
+            try:
+                self.close()
+            finally:
+                self._prepared_input = None
+
+    def verify_inputs(self) -> None:
+        if self._prepared_input is None:
+            raise RuntimeError("Binary Ninja has no prepared input")
+        self._prepared_input.verify()
+
+    def _open_snapshot(self, snapshot: InputSnapshot) -> bool:
         identity = self.identity()
-        binary_hash = file_hash(file_path)
+        binary_hash = snapshot.sha256
+        verification = snapshot.verification_record()
         native_identity = {
             key: identity[key]
             for key in (
@@ -252,6 +290,7 @@ class BinaryNinjaBackend:
                 "analysis_options",
                 "analysis_defaults",
                 "native_policy",
+                "input_policy",
             )
         }
         # Separate trial cache namespaces remain separate even when their WSL
@@ -263,13 +302,11 @@ class BinaryNinjaBackend:
         )
         directory.mkdir(parents=True, exist_ok=True)
         source = directory / "source.bin"
-        if not source.is_file() or file_hash(str(source)) != binary_hash:
-            temporary = directory / f"source-{uuid.uuid4().hex}.tmp"
-            shutil.copyfile(file_path, temporary)
-            if file_hash(str(temporary)) != binary_hash:
-                temporary.unlink()
-                raise ValueError("Binary changed while staging for Binary Ninja")
-            os.replace(temporary, source)
+        if not source.exists():
+            with input_snapshot(snapshot.path, parent=directory) as staged:
+                verify_input(staged.path, verification)
+                os.replace(staged.path, source)
+        verify_input(source, verification)
         self.session = uuid.uuid4().hex
         result = self._rpc(
             "open",
@@ -277,12 +314,19 @@ class BinaryNinjaBackend:
             source=host_path(source, self.command[0]),
             directory=host_path(directory, self.command[0]),
             sha256=binary_hash,
+            input_verification=verification,
+            verification_timeout=input_timeout(),
             native_identity=native_identity,
             options=self.options,
         )
-        if result.get("session") != self.session or result.get("sha256") != binary_hash:
+        if (
+            result.get("session") != self.session
+            or result.get("sha256") != binary_hash
+            or result.get("input_verification") != verification
+        ):
             self.broken = True
             raise ValueError("Binary Ninja opened a different binary/session")
+        verify_input(source, verification)
         self.native_metrics = {
             key: result[key]
             for key in (

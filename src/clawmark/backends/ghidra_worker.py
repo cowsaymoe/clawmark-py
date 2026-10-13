@@ -11,6 +11,8 @@ import time
 import traceback
 from typing import Dict, Iterator, List
 
+from clawmark.inputs import InputCorruptError, verify_input
+
 from clawmark.reconstruction.store import atomic_json
 from clawmark.reconstruction.writer import (
     BUILTIN_TYPE_NAMES,
@@ -25,6 +27,21 @@ from clawmark.backends.ghidra_evidence import (
     type_layouts,
 )
 from clawmark.backends.ghidra_decompile import decompile_with_stack_recovery
+
+
+def verify_request_inputs(request: Dict) -> Dict:
+    """Reject corrupt copies before JVM startup/import or analysis publication."""
+    record = request.get("input_verification")
+    if not isinstance(record, dict) or not isinstance(record.get("binary"), dict):
+        raise InputCorruptError("Ghidra open requires verified input identities")
+    verify_input(Path(request["source"]), record["binary"])
+    symbol_file = request.get("symbol_file")
+    symbol_identity = record.get("symbol_file")
+    if bool(symbol_file) != isinstance(symbol_identity, dict):
+        raise InputCorruptError("Ghidra symbol path and verification identity disagree")
+    if symbol_file:
+        verify_input(Path(symbol_file), symbol_identity)
+    return record
 
 
 @contextmanager
@@ -171,6 +188,18 @@ def apply_symbol_file(options, program, symbol_file: str) -> None:
     PdbUniversalAnalyzer.setPdbFileOption(program, File(symbol_file))
 
 
+def configure_symbol_file(options, program, symbol_file: str | None) -> None:
+    """Prevent native PDB discovery from bypassing the selected symbol policy."""
+    # The legacy analyzer can load a different PDB via native/user settings.
+    # Only the universal analyzer receives our verified, force-loaded input.
+    if options.contains("PDB"):
+        options.setBoolean("PDB", False)
+    if symbol_file is not None:
+        apply_symbol_file(options, program, symbol_file)
+    elif options.contains(PDB_ENABLED):
+        options.setBoolean(PDB_ENABLED, False)
+
+
 def elf_entry_point(source: str, program) -> str | None:
     """Read the ELF startup address, applying the actual native load bias.
 
@@ -209,6 +238,7 @@ class GhidraSession:
         self.native_returns = {}
 
     def open(self, request: Dict) -> Dict:
+        input_verification = verify_request_inputs(request)
         import pyghidra
 
         directory = Path(request["project_dir"]).resolve()
@@ -227,6 +257,14 @@ class GhidraSession:
         project = self.resources.enter_context(
             pyghidra.open_project(str(location), "program", create=True)
         )
+        import_record = directory / "input-verification.json"
+        if (
+            import_record.exists()
+            and json.loads(import_record.read_text()) != input_verification
+        ):
+            raise InputCorruptError(
+                "Native Ghidra project input identities do not match"
+            )
         if project.getProjectData().getFile("/binary") is None:
             loader = (
                 pyghidra.program_loader()
@@ -237,7 +275,16 @@ class GhidraSession:
             for name, value in elf_loader_args(request["source"]).items():
                 loader.addLoaderArg(name, value)
             with loader.load() as loaded:
+                verify_request_inputs(request)
+                # Bind the verified in-memory import before saving it. A crash
+                # between these writes may leave no program, but never a saved
+                # program with no input record. Analysis has its own marker.
+                atomic_json(import_record, input_verification)
                 loaded.save(pyghidra.task_monitor())
+        elif not import_record.exists():
+            raise InputCorruptError(
+                "Native Ghidra project has no verified import record"
+            )
         program = self.resources.enter_context(
             pyghidra.program_context(project, "/binary")
         )
@@ -246,6 +293,14 @@ class GhidraSession:
         self.directory = directory
         marker = directory / "analysis-complete.json"
         cached_analysis = marker.exists()
+        if (
+            cached_analysis
+            and json.loads(marker.read_text()).get("input_verification")
+            != input_verification
+        ):
+            raise InputCorruptError(
+                "Cached Ghidra analysis has different input identities"
+            )
         analysis_started = time.monotonic()
         if not marker.exists():
             with pyghidra.transaction(program, "ClawMark analysis configuration"):
@@ -260,7 +315,8 @@ class GhidraSession:
                     else:
                         options.setString(key, value)
                 if request.get("symbol_file"):
-                    apply_symbol_file(options, program, request["symbol_file"])
+                    verify_request_inputs(request)
+                configure_symbol_file(options, program, request.get("symbol_file"))
             started = time.monotonic()
             seconds = request["analysis_timeout"]
             log = pyghidra.analyze(program, pyghidra.task_monitor(seconds))
@@ -274,6 +330,7 @@ class GhidraSession:
                 recovered = recover_tail_returns(
                     program, pyghidra.task_monitor(seconds)
                 )
+            verify_request_inputs(request)
             program.save("ClawMark static analysis", pyghidra.task_monitor())
             (directory / "analysis.log").write_text(str(log), encoding="utf-8")
             atomic_json(
@@ -282,6 +339,7 @@ class GhidraSession:
                     "completed": True,
                     "analysis_seconds": time.monotonic() - started,
                     "tail_returns": recovered,
+                    "input_verification": input_verification,
                 },
             )
         self.native_returns = {
@@ -305,6 +363,8 @@ class GhidraSession:
         if not self.decompiler.openProgram(program):
             raise RuntimeError(str(self.decompiler.getLastMessage()))
         result = self.metadata()
+        verify_request_inputs(request)
+        result["input_verification"] = input_verification
         result["native_metrics"] = {
             "native_cache_hit": cached_analysis,
             "analysis_seconds": 0.0

@@ -1,6 +1,7 @@
 """Offline reconstruction contracts. Fake providers never contact a service."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -36,7 +37,8 @@ from clawmark.zeropath import PackagingError, ScanResult, package_project
 from clawmark.llm.provider import ClaudeCodeProvider, CodexProvider, LocalCliProvider
 
 
-from tests.support import FakeBackend, upx_pe_header
+from tests.support import FakeBackend, codeview_pe, upx_pe_header
+from clawmark.inputs import INPUT_POLICY
 
 
 class RecordingProvider:
@@ -82,6 +84,131 @@ class PipelineTests(unittest.TestCase):
             result, _ = self.run_pipeline(max_llm_calls=0)
         self.assertTrue(result)
         self.assertEqual(write.call_count, 1)
+
+    def test_all_binary_reads_use_the_snapshot_and_reports_keep_original_path(self):
+        original = self.binary.read_bytes()
+        paths = []
+
+        class ReplacingBackend(FakeBackend):
+            def open_binary(inner, source, deep=False):
+                paths.append(Path(source))
+                self.assertNotEqual(Path(source), self.binary)
+                self.binary.write_bytes(codeview_pe())
+                self.assertEqual(Path(source).read_bytes(), original)
+                return super().open_binary(source, deep)
+
+        result, _ = self.run_pipeline(ReplacingBackend(), max_llm_calls=0)
+        self.assertTrue(result)
+        record = self.manifest()
+        self.assertEqual(record["binary"]["file_path"], str(self.binary))
+        self.assertEqual(
+            record["binary"]["sha256"], hashlib.sha256(original).hexdigest()
+        )
+        self.assertIsNone(record["binary"]["pe"])
+        verification = record["input_verification"]
+        self.assertEqual(verification["binary"]["policy"], INPUT_POLICY)
+        self.assertEqual(verification["binary"]["size_bytes"], len(original))
+        self.assertEqual(
+            json.loads((self.output / "EVIDENCE.json").read_text())[
+                "input_verification"
+            ],
+            verification,
+        )
+        self.assertFalse(paths[0].exists())
+        self.assertEqual(self.binary.read_bytes(), codeview_pe())
+
+    def test_new_cache_namespace_leaves_historical_extraction_untouched(self):
+        from clawmark.reconstruction.pipeline import EXTRACTION_SCHEMA
+
+        backend = FakeBackend()
+        old_key = fingerprint(
+            {
+                "binary": hashlib.sha256(self.binary.read_bytes()).hexdigest(),
+                "backend": backend.identity(),
+                "decompiler": "auto",
+                "schema": EXTRACTION_SCHEMA,
+                "deep": False,
+            }
+        )
+        store = ReconstructionStore(str(self.cache))
+        historical = {"historical": "no snapshot attestation"}
+        store.put("extraction", old_key, historical)
+        store.close()
+        result, _ = self.run_pipeline(backend, max_llm_calls=0)
+        self.assertTrue(result)
+        self.assertNotEqual(self.manifest()["extraction_key"], old_key)
+        result, _ = self.run_pipeline(backend, max_llm_calls=0, resume=True)
+        self.assertTrue(result)
+        self.assertEqual(backend.opens, 1)
+        store = ReconstructionStore(str(self.cache))
+        self.assertEqual(store.get("extraction", old_key), historical)
+        store.close()
+
+    def test_corrupt_snapshot_on_resume_preserves_completed_publication(self):
+        from clawmark.reconstruction.pipeline import ReconstructionPipeline
+
+        result, backend = self.run_pipeline(max_llm_calls=0)
+        self.assertTrue(result)
+        before = (self.output / "MANIFEST.json").read_bytes()
+        original_manifest = ReconstructionPipeline._manifest
+
+        def corrupt(pipeline, *args, **kwargs):
+            path = pipeline.input_snapshot.path
+            path.chmod(0o600)
+            path.write_bytes(b"corrupt copied bytes")
+            return original_manifest(pipeline, *args, **kwargs)
+
+        with patch.object(ReconstructionPipeline, "_manifest", corrupt):
+            with self.assertLogs(
+                "clawmark.reconstruction.pipeline", level="ERROR"
+            ) as logs:
+                result, _ = self.run_pipeline(backend, max_llm_calls=0, resume=True)
+        self.assertFalse(result)
+        self.assertEqual((self.output / "MANIFEST.json").read_bytes(), before)
+        self.assertIn("snapshot", "\n".join(logs.output))
+        self.assertEqual(self.binary.read_bytes(), b"static fixture")
+
+    def test_selective_evidence_reopens_the_same_copy_after_worker_close(self):
+        paths = []
+
+        class EvidenceFixture(FakeBackend):
+            def open_binary(inner, source, deep=False):
+                paths.append(Path(source))
+                self.assertEqual(Path(source).read_bytes(), b"static fixture")
+                return super().open_binary(source, deep)
+
+            def close(inner):
+                self.binary.write_bytes(b"changed between native sessions")
+
+            def get_type_layouts(inner):
+                return {}
+
+            def get_function_evidence(inner, address, normalized=False):
+                return {"origin": "fixture", "address": address, "calls": [], "cfg": []}
+
+        result, backend = self.run_pipeline(
+            EvidenceFixture(), evidence="selective", max_llm_calls=0
+        )
+        self.assertTrue(result)
+        self.assertEqual(backend.opens, 2)
+        self.assertEqual(paths[0], paths[1])
+        self.assertFalse(paths[0].exists())
+
+    def test_cached_fact_identity_mismatch_cannot_be_used_on_resume(self):
+        result, backend = self.run_pipeline(max_llm_calls=0)
+        self.assertTrue(result)
+        before = (self.output / "MANIFEST.json").read_bytes()
+        key = self.manifest()["extraction_key"]
+        store = ReconstructionStore(str(self.cache))
+        record = store.get("extraction", key)
+        record["input_verification"]["binary"]["sha256"] = "0" * 64
+        store.put("extraction", key, record)
+        store.close()
+        with self.assertLogs("clawmark.reconstruction.pipeline", level="ERROR") as logs:
+            result, _ = self.run_pipeline(backend, max_llm_calls=0, resume=True)
+        self.assertFalse(result)
+        self.assertIn("different input identities", "\n".join(logs.output))
+        self.assertEqual((self.output / "MANIFEST.json").read_bytes(), before)
 
     def test_incomplete_export_explains_shared_header_errors_without_model_work(self):
         with patch("builtins.print") as printed:
@@ -507,7 +634,7 @@ class PipelineTests(unittest.TestCase):
         result, backend = self.run_pipeline(no_rewrite=True)
         self.assertTrue(result)
         record = self.manifest()
-        self.assertEqual(record["schema_version"], 4)
+        self.assertEqual(record["schema_version"], 5)
         symbols = record["symbols"]
         # A backend that cannot consume a symbol file still reports a complete
         # record, so "no symbols" is never indistinguishable from "not asked".

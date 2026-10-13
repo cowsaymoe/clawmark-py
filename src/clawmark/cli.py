@@ -19,10 +19,8 @@ from clawmark.reconstruction.writer import DEFAULT_MIN_FUNCTION_SIZE, Reconstruc
 from clawmark.backends.base import BACKENDS, DEFAULT_BACKEND, select_backend
 from clawmark.backends.symbol_files import (
     SYMBOL_MODES,
-    describe_symbols,
-    resolve_symbols,
+    SymbolOptions,
 )
-from pathlib import Path
 from dotenv import find_dotenv, load_dotenv
 
 
@@ -540,24 +538,17 @@ class ClawMarkAnalyzer:
         if selected == "ghidra":
             from clawmark.backends.ghidra import GhidraBackend
 
-            # Resolution happens before the backend exists because the pipeline
-            # reads identity() to build the extraction key well before the
-            # binary is opened; resolving later would leave every cached
-            # decompilation in place across a symbol change. A missing input is
-            # left to the pipeline, which reports it against the input itself
-            # rather than against a symbol lookup that never had a chance.
-            resolution = None
-            if os.path.isfile(file_path):
-                resolution = resolve_symbols(
-                    file_path,
-                    cache_dir=Path(cache_dir),
+            # The pipeline first acquires the binary, then resolves symbols in
+            # the backend preparation context before computing cache identity.
+            adapter = GhidraBackend(
+                cache_dir=cache_dir,
+                symbol_options=SymbolOptions(
                     mode=mode,
                     symbol_file=symbol_file,
                     server=os.getenv("SYMBOL_SERVER_URL"),
                     timeout=self._integer_setting("SYMBOL_DOWNLOAD_TIMEOUT", 60),
-                )
-                print(describe_symbols(resolution))
-            adapter = GhidraBackend(cache_dir=cache_dir, symbols=resolution)
+                ),
+            )
         elif symbol_file or mode == "download":
             raise ValueError("Symbol files require --backend ghidra")
         elif selected == "binaryninja":
