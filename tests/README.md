@@ -26,6 +26,7 @@ need GCC or Clang; target-aware evidence tests use Clang.
 | `test_fidelity.py` | Native aliases, target ABI, evidence checks, repair planning, and compiler caches. |
 | `test_comparison.py` | Known-source benchmark scoring. |
 | `test_symbols.py` | PE CodeView and PDB identity reads, symbol-file policy, download failure handling, and cache-identity contribution. |
+| `test_inputs.py` | Verified binary/PDB acquisition, source replacement and mutation, cancellation, corrupt copies, and Ghidra worker-boundary verification without native tools. |
 | `test_entrypoints.py` | Installed commands, compatibility launcher, setup bootstrap, and configuration outside the checkout. |
 | `support.py` | Static backend and synthetic PE/PDB fixtures shared by tests and the synthetic benchmark. |
 

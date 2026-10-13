@@ -23,6 +23,7 @@ from clawmark.backends.ghidra_worker import (
     GhidraSession,
     PDB_ENABLED,
     apply_symbol_file,
+    configure_symbol_file,
     elf_entry_point,
     elf_loader_args,
     split_type_definitions,
@@ -32,18 +33,23 @@ from clawmark.backends.radare2 import RadareAnalyzer
 
 class BackendTests(unittest.TestCase):
     def test_retry_cache_compatibility_requires_both_audited_sources(self):
+        from clawmark.inputs import INPUT_POLICY
         from clawmark.reconstruction.store import file_hash
 
         source = Path(__file__).parents[1] / "src/clawmark/backends"
         worker = file_hash(str(source / "ghidra_worker.py"))
         recovery = file_hash(str(source / "ghidra_decompile.py"))
-        self.assertIn((worker, recovery), RECOVERY_EXPORT_COMPATIBILITY)
+        # The snapshot importer deliberately invalidates the previously audited
+        # retry-only upgrade. Keep exercising the audit rule with its old pair.
+        self.assertNotIn((worker, recovery), RECOVERY_EXPORT_COMPATIBILITY)
+        worker, recovery = next(iter(RECOVERY_EXPORT_COMPATIBILITY))
         identity = {
             "worker_sha256": worker,
             "decompile_recovery_sha256": recovery,
             "analysis_options": {"Decompiler Parameter ID": True},
             "evidence_schema": 6,
             "symbols": "fixture symbol digest",
+            "input_policy": INPUT_POLICY,
         }
         compatible = GhidraBackend().compatible_export_identities(identity)
         self.assertEqual(len(compatible), 1)
@@ -53,6 +59,10 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(compatible[0]["evidence_schema"], identity["evidence_schema"])
         self.assertEqual(compatible[0]["symbols"], identity["symbols"])
         self.assertNotIn("decompile_recovery_sha256", compatible[0])
+        historical = {
+            key: value for key, value in identity.items() if key != "input_policy"
+        }
+        self.assertEqual(GhidraBackend().compatible_export_identities(historical), [])
         for field in ("worker_sha256", "decompile_recovery_sha256"):
             self.assertEqual(
                 GhidraBackend().compatible_export_identities(
@@ -535,6 +545,20 @@ class BackendTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "PDB analyzer option"):
                 apply_symbol_file(options, program, "/tmp/sample.pdb")
 
+    def test_native_symbol_discovery_cannot_bypass_the_snapshot_policy(self):
+        options, program = Mock(), Mock()
+        options.contains.return_value = True
+        configure_symbol_file(options, program, None)
+        self.assertEqual(
+            options.setBoolean.call_args_list,
+            [unittest.mock.call("PDB", False), unittest.mock.call(PDB_ENABLED, False)],
+        )
+        options.reset_mock()
+        with patch("clawmark.backends.ghidra_worker.apply_symbol_file") as apply:
+            configure_symbol_file(options, program, "/tmp/verified.pdb")
+        options.setBoolean.assert_called_once_with("PDB", False)
+        apply.assert_called_once_with(options, program, "/tmp/verified.pdb")
+
     def test_explicit_decompiler_conflicts_with_ghidra(self):
         for decompiler in ("auto", "pdg", "pdc", "pdd"):
             with self.assertRaises(ValueError):
@@ -656,6 +680,71 @@ class BackendTests(unittest.TestCase):
     "Optional native integration; set CLAWMARK_TEST_GHIDRA=1",
 )
 class NativeGhidraTests(unittest.TestCase):
+    def test_verified_copy_is_imported_after_original_replacement_and_reused(self):
+        from clawmark.inputs import INPUT_POLICY, input_snapshot
+
+        self.assertIsNotNone(
+            shutil.which("gcc"), "GCC is required for the static fixture"
+        )
+        with tempfile.TemporaryDirectory(prefix="clawmark-native-input-") as directory:
+            root = Path(directory)
+            source, binary = root / "fixture.c", root / "fixture"
+            source.write_text(
+                "__attribute__((noinline)) int committed_value(void) { return 41; }\n"
+                "int main(void) { return committed_value(); }\n"
+            )
+            subprocess.run(
+                ["gcc", "-O0", "-g", str(source), "-o", str(binary)],
+                check=True,
+                timeout=30,
+            )
+            original = binary.read_bytes()
+            with input_snapshot(binary) as snapshot:
+                self.assertEqual(binary.read_bytes(), original)
+                binary.write_bytes(b"replacement made by the test")
+                projects, codes, markers = [], [], []
+                for cached in (False, True):
+                    backend = GhidraBackend(cache_dir=str(root / "cache"))
+                    with backend.prepare_input(snapshot):
+                        try:
+                            self.assertTrue(backend.open_binary(str(snapshot.path)))
+                            self.assertEqual(
+                                backend.get_backend_metrics()["native_cache_hit"],
+                                cached,
+                            )
+                            self.assertEqual(
+                                backend.identity()["input_policy"], INPUT_POLICY
+                            )
+                            self.assertEqual(
+                                backend.facts["input_verification"]["binary"],
+                                snapshot.verification_record(),
+                            )
+                            target = next(
+                                item
+                                for item in backend.get_functions_list()
+                                if item["original_name"] == "committed_value"
+                            )
+                            codes.append(backend.decompile_function(target["address"]))
+                            self.assertRegex(codes[-1], r"return\s+(?:0x29|41)\s*;")
+                            projects.append(backend.project_dir)
+                            marker = backend.project_dir / "analysis-complete.json"
+                            markers.append(marker.stat().st_mtime_ns)
+                            self.assertEqual(
+                                json.loads(marker.read_text())["input_verification"][
+                                    "binary"
+                                ],
+                                snapshot.verification_record(),
+                            )
+                        finally:
+                            backend.close()
+                    self.assertTrue(snapshot.path.exists())
+                    self.assertEqual(
+                        binary.read_bytes(), b"replacement made by the test"
+                    )
+                self.assertEqual(projects[0], projects[1])
+                self.assertEqual(markers[0], markers[1])
+                self.assertEqual(codes[0], codes[1])
+
     def test_arm64_entry_and_tail_return_keep_native_application_body(self):
         from clawmark.reconstruction.recovery import startup_roles
         from clawmark.validation.target import find_clang

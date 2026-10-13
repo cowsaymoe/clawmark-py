@@ -77,6 +77,29 @@ analysis survives a killed worker. Extractor changes can refresh C/facts without
 repeating native analysis. Export checkpoints live separately in the cache's
 SQLite store.
 
+Reconstruction first acquires a private, read-only input snapshot. Copying and
+verification use bounded reads under `ANALYSIS_TIMEOUT`; changing or replacing
+the source during acquisition fails explicitly. Later changes to the original
+do not change the committed bytes used for packing checks, symbol lookup,
+native import, metadata, or selective evidence. Reports keep the original path;
+adjacent PDB lookup still searches beside that original. A selected PDB is also
+copied before GUID verification and import. Ghidra's autonomous PDB discovery is
+disabled: only the selected, verified PDB is supplied to its universal analyzer,
+so native preferences cannot bypass `--symbols` or opt-in downloading.
+
+The `verified-input-v1` policy participates in native and extraction identities.
+Updating from a pre-snapshot version requires one fresh analysis, including with
+`--resume`. Old projects and checkpoints remain intact but are not presented as
+verified. Later resumes reuse projects carrying matching input records. Native
+workers check the binary/PDB digests before import and before committing analysis;
+corrupt retained copies or inconsistent native records fail visibly. Operation
+copies are removed after the last worker closes.
+
+Manifest schema 5 and exported evidence include `input_verification`, containing
+the committed SHA-256, size, and policy for the binary and any applied PDB. These
+records contain no temporary paths. Existing scan/upload eligibility checks
+remain unchanged, and older reports receive no retroactive verification claim.
+
 Changes to native signature recovery or analyzer defaults require one fresh
 analysis, including with `--resume`. Completed naming decisions remain reusable
 when their full code/context inputs are unchanged.

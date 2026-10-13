@@ -71,6 +71,18 @@ ClawMark explicitly sets `analysis.mode` to `full` and
 `analysis.limits.maxFunctionSize` to `0`, unless overridden. There is no default
 function-size filter. The bridge records the effective native settings.
 
+Reconstruction now acquires a private input snapshot before deriving cache
+identities. `ANALYSIS_TIMEOUT` bounds copy and verification work. The GUI receives
+a verified staged copy of those committed bytes; later changes to the caller's
+original file do not affect analysis. The bridge checks its copy before loading
+and before saving native analysis. A corrupt retained copy is an explicit error.
+
+The `verified-input-v1` input policy requires one fresh native analysis and
+extraction after upgrading; old caches remain intact. Manifest schema 5 records
+the committed digest, size, and policy while retaining the original path for
+provenance. This bridge update requires `clawmark-binaryninja install` and a GUI
+restart as described above.
+
 Native analysis is keyed by the binary hash, Binary Ninja version, analysis
 defaults and overrides, import policy, and ClawMark cache namespace. Export
 caches additionally identify the bridge implementation and protocol. Changing

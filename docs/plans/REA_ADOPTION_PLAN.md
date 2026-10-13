@@ -1,6 +1,7 @@
 # REA adoption plan
 
-Status: proposal; feature selection is pending. Implementation has not started.
+Status: candidate **1** selected, implemented, and validated as recorded below.
+Candidates **2–17** remain unselected.
 
 This plan records the 17 candidates from the review of
 [`morluto/rea`](https://github.com/morluto/rea). Candidate numbers are stable so
@@ -38,11 +39,12 @@ These are planning estimates, not schedules or measured costs.
 
 The strongest initial candidates are **1, 2, 3, 4, and 9**. Candidate **10**
 supports reliable delivery. Candidate **8** is especially useful when interactive
-agent investigation is a priority. Every candidate remains unselected.
+agent investigation is a priority. Candidate **1** is the selected first change;
+the remaining recommendations are not implementation commitments.
 
 | ID | Candidate | Expected benefit | Effort |
 |---|---|---|---|
-| 1 | Verified input snapshots | Bind imported bytes to the identity used by caches and reports | S–M |
+| 1 | Verified input snapshots — complete | Bind imported bytes to the identity used by caches and reports | S–M |
 | 2 | Focused investigation commands | Inspect functions, strings, references, and call paths directly | M |
 | 3 | Value tracing across functions | Follow values through operations, parameters, calls, and returns | L |
 | 4 | Switch and jump-table evidence | Record case values, defaults, destinations, and unresolved dispatch facts | M–L |
@@ -120,35 +122,69 @@ need them.
 
 ### 1. Verified input snapshots
 
-**Current gap:** the pipeline and Ghidra adapter hash the original file, while
-the worker later imports that path. A replacement or modification between those
-reads can separate cache identity from analyzed bytes. Binary Ninja already has
-a staging-and-digest check that provides a useful local precedent.
+**Status:** complete for the selected reconstruction scope, with the native
+Binary Ninja validation limit recorded below.
+
+**Resolved gap:** the pipeline and Ghidra adapter previously hashed the original
+file before the worker imported that path. Replacing or modifying it between
+those reads could separate cache identity from analyzed bytes. Binary Ninja's
+existing staging check provided a local precedent.
 
 **Reuse:** REA's [target snapshot][rea-snapshot] and its changed-source checks.
 
-**Proposed work:**
+**Implemented work:**
 
-- Acquire and verify a stable private copy before deriving identities for a new
-  extraction. Pass the same bytes and digest through symbol resolution, native
-  import, metadata inspection, evidence, and publication.
-- Retain the caller's original path as provenance and for locating adjacent
-  symbol files; read binary facts from the verified copy. Apply the identity
-  rule to any supplied symbol/seed bytes consumed by native import.
-- Keep copying bounded and cancellable. Record ownership so failures remove
-  only the operation's temporary resources.
-- Explicitly decide which existing native projects can be reused. Historical
-  facts must not acquire a new claim of snapshot verification merely through a
-  schema migration.
+- Added a shared `InputSnapshot` context manager with SHA-256 and byte-count
+  verification, 1 MiB reads, deadlines, cancellation, and owned cleanup.
+- Made reconstruction acquire the binary before packing checks, symbol
+  resolution, or cache identity calculation. Metadata, native imports, selective
+  evidence reopening, and publication use the committed copy.
+- Retained the original path for provenance and adjacent PDB lookup. Ghidra
+  preparation snapshots the selected PDB before GUID parsing and retains both
+  inputs across worker closes. Native PDB discovery cannot bypass that policy.
+- Added Ghidra worker and Binary Ninja bridge checks before native import and
+  analysis publication. Direct adapter opens also acquire snapshots; radare2
+  reconstruction receives the pipeline's verified copy.
+- Added input records to extracted facts, native projects, manifest schema 5,
+  and exported evidence. The new policy requires fresh analysis and extraction
+  without deleting or retroactively verifying historical caches.
 
-**Likely touchpoints:** `reconstruction/pipeline.py`, `backends/ghidra.py`,
-`backends/ghidra_worker.py`, and shared input/store helpers.
+**Implementation:** shared acquisition in `src/clawmark/inputs.py`, pipeline
+ownership and publication checks, an optional backend preparation contract,
+deferred symbol resolution, and verification in both native process adapters.
 
-**Acceptance:** tests replace or modify the original between selection and
-import, change it after acquisition, cancel copying, and corrupt a stored copy.
-The operation either analyzes the committed bytes or reports a specific failure.
-Verify source preservation and normal cache/resume behavior with a trusted native
-fixture, without executing the fixture.
+**Acceptance covered:** source replacement and in-place mutation during copying,
+source changes after acquisition, cancellation and interruption, corrupt copies
+and cached identities, adjacent/supplied/cached PDBs, cleanup ownership, selective
+evidence reopening, and preservation of a completed export after failed resume.
+The native Ghidra fixture verifies committed bytes and project reuse without
+executing the fixture.
+
+**Delivery decision (2026-10-13):** implemented for reconstruction, its
+programmatic entry point, and reconstruction within `scan`. Shared snapshots
+are acquired before packing checks or symbol resolution and remain alive through
+selective evidence and publication. Applied PDBs are copied before GUID parsing.
+Ghidra and Binary Ninja validate identities at their process boundaries; radare2
+reconstruction consumes the same private binary copy.
+
+The `verified-input-v1` policy requires one fresh extraction and native analysis.
+Historical caches remain intact without acquiring verification claims. Existing
+naming/repair keys still govern downstream reuse; there is no migration between
+old and new native identities and no SQLite schema change. Manifest schema 5 and
+evidence record digest, byte count, and policy without exposing temporary paths.
+Copy/verification work uses the existing `ANALYSIS_TIMEOUT`; no new CLI flags or
+settings are introduced. Legacy `analyze` and new seed formats are deferred.
+
+**Validation (2026-10-13):** the offline discovery suite passed (305 tests,
+8 opt-in native skips), as did Ruff lint and formatting checks. The explicit
+Ghidra backend suite passed all 31 tests, including seven native static fixture
+cases. Its new snapshot fixture replaces the original after acquisition,
+checks the imported function and input record, and confirms native project reuse.
+The ARM64 fixture needed the installed `ld.lld-19` exposed as `ld.lld` through a
+temporary PATH entry; no system tool installation or fixture execution was used.
+The licensed Binary Ninja GUI lane was not run; its offline staging, verification,
+and bridge contracts passed. Using the changed bridge requires reinstalling the
+ClawMark plugin and restarting the GUI. No model requests or uploads were made.
 
 ### 2. Focused investigation commands
 
@@ -526,17 +562,17 @@ packages and require their own product decision and plan.
 
 | Decision | Current state |
 |---|---|
-| Selected candidate IDs | None recorded |
+| Selected candidate IDs | 1 — verified input snapshots |
 | Recommended core | 1, 2, 3, 4, 9 |
 | Delivery support | 10 |
 | Agent workflow option | 8, using the shared work from 2, 7, and 9 |
 | Optional extensions | 11–17, individually selectable |
-| Completed work | Repository comparison and this planning document |
-| Implementation | Not started |
+| Completed work | Repository comparison, planning, and candidate 1 implementation |
+| Implementation | Candidate 1 complete with the validation limits above; candidates 2–17 deferred pending selection |
 
-After selection, record the chosen IDs here and refine their work packages into
-individual changes with exact contracts, migration decisions, and verification
-gates. Preserve the catalog IDs and reasons for any deferred work.
+For subsequent selections, record the chosen IDs here and refine their work
+packages into individual changes with exact contracts, migration decisions, and
+verification gates. Preserve the catalog IDs and reasons for any deferred work.
 
 [rea-snapshot]: https://github.com/morluto/rea/blob/ebc22d99d62225505c0a84f6e39823ba4ef2f829/src/ghidra/GhidraTargetSnapshot.ts
 [rea-functions]: https://github.com/morluto/rea/blob/ebc22d99d62225505c0a84f6e39823ba4ef2f829/src/application/EnhancedTools.ts

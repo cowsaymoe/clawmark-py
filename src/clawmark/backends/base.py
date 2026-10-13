@@ -8,9 +8,19 @@ Only the owning thread calls a backend; model workers receive immutable facts.
 from contextlib import AbstractContextManager
 from typing import Dict, List, Optional, Protocol, runtime_checkable
 
+from clawmark.inputs import InputSnapshot
+
 
 DEFAULT_BACKEND = "ghidra"
 BACKENDS = ("radare2", "ghidra", "binaryninja")
+
+
+@runtime_checkable
+class InputPreparationBackend(Protocol):
+    """Bind inputs before identity(); retain and verify all copies across closes."""
+
+    def prepare_input(self, snapshot: InputSnapshot) -> AbstractContextManager: ...
+    def verify_inputs(self) -> None: ...
 
 
 @runtime_checkable

@@ -15,14 +15,15 @@ from typing import Dict
 
 from . import extract
 from .protocol import (
+    INPUT_POLICY,
     MAX_MESSAGE,
     PAGE_SIZE,
     SCHEMA,
     SUPPORTED_MAJOR,
     atomic_json,
-    digest,
     runtime_hash,
     user_directory,
+    verify_input_copy,
 )
 
 
@@ -90,6 +91,7 @@ class Session:
             "source_format": "Pseudo C",
             "evidence_schema": 1,
             "native_policy": "isolated-static-view-v1",
+            "input_policy": INPUT_POLICY,
             "analysis_defaults": analysis_settings(bn.Settings()),
         }
 
@@ -115,20 +117,28 @@ class Session:
         settings = bn.Settings()
         validate_options(settings, request["options"])
         current = self.identity()
-        for key in ("version", "analysis_defaults", "native_policy"):
+        for key in ("version", "analysis_defaults", "native_policy", "input_policy"):
             if request["native_identity"].get(key) != current[key]:
                 raise ValueError(
                     "Binary Ninja version or settings changed; start a new invocation"
                 )
         directory = Path(request["directory"]).resolve(strict=True)
         source = Path(request["source"]).resolve(strict=True)
-        if source.parent != directory or digest(source) != request["sha256"]:
+        verification = request["input_verification"]
+        if (
+            source.parent != directory
+            or verification.get("sha256") != request["sha256"]
+        ):
             raise ValueError("Staged binary path or SHA-256 does not match the request")
+        verify_input_copy(
+            source, verification, request["verification_timeout"], self.cancelled.is_set
+        )
         self.key = request["session"]
         database = directory / "analysis.bndb"
         identity = {
             "sha256": request["sha256"],
             "native_identity": request["native_identity"],
+            "input_verification": verification,
         }
         record = directory / "analysis.json"
         reusable = (
@@ -164,6 +174,12 @@ class Session:
             if self.cancelled.is_set():
                 raise TimeoutError("Binary Ninja analysis exceeded its deadline")
             analysis_seconds = time.monotonic() - started
+            verify_input_copy(
+                source,
+                verification,
+                request["verification_timeout"],
+                self.cancelled.is_set,
+            )
             if not reusable:
                 if not self.view.create_database(str(database)):
                     raise RuntimeError(
@@ -179,6 +195,7 @@ class Session:
             return {
                 "session": self.key,
                 "sha256": request["sha256"],
+                "input_verification": verification,
                 "binary_info": self.facts["binary_info"],
                 "counts": {
                     key: len(value)

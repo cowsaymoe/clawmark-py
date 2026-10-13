@@ -1,6 +1,6 @@
 """Serialized JSON worker adapter; the JVM lives outside the ClawMark process."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from importlib.metadata import PackageNotFoundError, version
 import json
 import os
@@ -10,13 +10,17 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 
 from clawmark.backends.symbol_files import (
+    SymbolOptions,
     SymbolResolution,
+    describe_symbols,
     identity_fields,
+    prepared_symbols,
     symbol_provenance,
 )
+from clawmark.inputs import INPUT_POLICY, InputSnapshot, input_snapshot
 from clawmark.reconstruction.store import file_hash, fingerprint
 
 
@@ -69,6 +73,7 @@ class GhidraBackend:
         install_dir: Optional[str] = None,
         *,
         symbols: Optional[SymbolResolution] = None,
+        symbol_options: Optional[SymbolOptions] = None,
     ):
         self.cache_dir = Path(cache_dir).resolve()
         configured = install_dir or os.getenv("GHIDRA_INSTALL_DIR")
@@ -92,7 +97,13 @@ class GhidraBackend:
         # The applied symbol file is an analysis input, but its absolute path is
         # machine-specific, so it travels in the open request while identity
         # carries the file's content hash instead.
+        if symbols is not None and symbol_options is not None:
+            raise ValueError("Pass symbol settings or a resolution, not both")
         self.symbols = symbols
+        self._supplied_symbols = symbols
+        self.symbol_options = symbol_options or SymbolOptions()
+        self._prepared_input: Optional[InputSnapshot] = None
+        self._owned_inputs: Optional[ExitStack] = None
         self.process: Optional[subprocess.Popen] = None
         self.log = None
         self.facts: Dict = {}
@@ -135,6 +146,7 @@ class GhidraBackend:
             "pyghidra": binding_version,
             "revision": fields.get("application.revision.ghidra"),
             "worker_schema": WORKER_SCHEMA,
+            "input_policy": INPUT_POLICY,
             # Import settings affect native analysis, so they must invalidate
             # the project as well as exported facts from earlier imports.
             "elf_image_base_policy": "linked-zero-base-v1",
@@ -170,6 +182,10 @@ class GhidraBackend:
         }
 
     def compatible_export_identities(self, identity: Dict) -> List[Dict]:
+        # No historical exporter can attest verified import. Audited exports
+        # may only be reused inside the current input-policy namespace.
+        if identity.get("input_policy") != INPUT_POLICY:
+            return []
         previous = RECOVERY_EXPORT_COMPATIBILITY.get(
             (identity["worker_sha256"], identity["decompile_recovery_sha256"])
         )
@@ -190,6 +206,46 @@ class GhidraBackend:
         return symbol_provenance(self.symbols)
 
     @contextmanager
+    def prepare_input(self, snapshot: InputSnapshot) -> Iterator[None]:
+        """Borrow pipeline inputs across worker closes and evidence reopenings."""
+        if self._prepared_input is not None:
+            raise RuntimeError("Ghidra inputs are already prepared")
+        with prepared_symbols(
+            snapshot,
+            cache_dir=self.cache_dir,
+            options=self.symbol_options,
+            supplied=self._supplied_symbols,
+        ) as resolution:
+            self._prepared_input = snapshot
+            self.symbols = resolution
+            print(describe_symbols(resolution))
+            try:
+                yield
+            finally:
+                try:
+                    self._close_worker()
+                finally:
+                    self._prepared_input = None
+                    self.symbols = self._supplied_symbols
+
+    def verify_inputs(self) -> None:
+        if self._prepared_input is None:
+            raise RuntimeError("Ghidra has no prepared input")
+        self._prepared_input.verify()
+        applied = self.symbols.symbol_file
+        if applied is not None:
+            if applied.snapshot is None:
+                raise ValueError("Ghidra symbol input has no verified snapshot")
+            applied.snapshot.verify()
+
+    def _input_verification(self) -> Dict:
+        applied = self.symbols.symbol_file
+        return {
+            "binary": self._prepared_input.verification_record(),
+            "symbol_file": applied.snapshot.verification_record() if applied else None,
+        }
+
+    @contextmanager
     def deadline(self, seconds: int = 60):
         # Each request has its own enforced parent deadline and native monitor.
         # A JVM call must never be interrupted by the radare2 SIGALRM mechanism.
@@ -198,10 +254,22 @@ class GhidraBackend:
     def open_binary(self, file_path: str, deep: bool = False) -> bool:
         """Open with configured Ghidra options; deep only applies to radare2."""
         self.close()
-        if self.symbols is not None and self.symbols.source != str(
-            Path(file_path).resolve()
-        ):
-            raise ValueError("Symbol resolution belongs to a different binary")
+        try:
+            if self._prepared_input is None:
+                resources = ExitStack()
+                self._owned_inputs = resources
+                snapshot = resources.enter_context(input_snapshot(Path(file_path)))
+                resources.enter_context(self.prepare_input(snapshot))
+            snapshot = self._prepared_input
+            if Path(file_path).resolve() not in (snapshot.path, snapshot.original_path):
+                raise ValueError("Prepared input belongs to a different binary")
+            self.verify_inputs()
+            return self._open_snapshot(snapshot)
+        except BaseException:
+            self.close()
+            raise
+
+    def _open_snapshot(self, snapshot: InputSnapshot) -> bool:
         applied = self.symbols.symbol_file if self.symbols else None
         identity = self.identity()
         # Exporter changes invalidate extracted facts without repeating native
@@ -211,9 +279,9 @@ class GhidraBackend:
             for key, value in identity.items()
             if key not in PROJECT_IDENTITY_EXCLUSIONS
         }
-        # Retain the historical default key so existing native projects remain
-        # reusable. The shared interface's radare2-only flag cannot change it.
-        key = fingerprint([file_hash(file_path), project_identity, False])
+        # input_policy requires one fresh analysis; the radare2-only deep flag
+        # still cannot change a Ghidra project identity.
+        key = fingerprint([snapshot.sha256, project_identity, False])
         self.project_dir = self.cache_dir / "ghidra" / key
         self.project_dir.mkdir(parents=True, exist_ok=True)
         self.log = (self.project_dir / "worker.log").open("a", encoding="utf-8")
@@ -230,7 +298,8 @@ class GhidraBackend:
         self.facts = self._rpc(
             "open",
             timeout=self.timeout + 60,
-            source=str(Path(file_path).resolve()),
+            source=str(snapshot.path),
+            input_verification=self._input_verification(),
             install_dir=str(self.install_dir),
             project_dir=str(self.project_dir),
             analysis_timeout=self.timeout,
@@ -239,6 +308,9 @@ class GhidraBackend:
         )
         if not isinstance(self.facts, dict) or not self.facts.get("functions"):
             raise RuntimeError("Ghidra returned no usable functions")
+        if self.facts.get("input_verification") != self._input_verification():
+            raise ValueError("Ghidra returned facts for different input identities")
+        self.verify_inputs()
         return True
 
     def _rpc(self, operation: str, timeout: Optional[int] = None, **payload):
@@ -372,7 +444,7 @@ class GhidraBackend:
             os.killpg(self.process.pid, signal.SIGKILL)
             self.process.wait(timeout=10)
 
-    def close(self) -> None:
+    def _close_worker(self) -> None:
         if self.process is not None:
             try:
                 if self.process.poll() is None:
@@ -387,3 +459,11 @@ class GhidraBackend:
         if self.log is not None:
             self.log.close()
             self.log = None
+
+    def close(self) -> None:
+        try:
+            self._close_worker()
+        finally:
+            if self._owned_inputs is not None:
+                resources, self._owned_inputs = self._owned_inputs, None
+                resources.close()
