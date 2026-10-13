@@ -11,6 +11,7 @@ Linux/WSL environment.
 | Evidence, quality gates, and repair planning | [Fidelity guide](guides/FIDELITY.md) |
 | Original scaling assessment | [Scalability review](design/SCALABILITY_REVIEW.md) |
 | Implementation phases and remaining limitations | [Implementation plan](design/IMPLEMENTATION_PLAN.md) |
+| Proposed improvements from REA and selection criteria | [REA adoption plan](plans/REA_ADOPTION_PLAN.md) |
 | Techniques evaluated from ReAgent | [ReAgent comparison](design/REAGENT_COMPARISON.md) |
 | Initial throughput measurements | [Benchmark results](benchmarks/BENCHMARK_RESULTS.md) |
 | radare2 and Ghidra accuracy comparison | [Backend comparison](benchmarks/BACKEND_COMPARISON.md) |
