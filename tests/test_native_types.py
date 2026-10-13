@@ -575,6 +575,41 @@ class NativeTypeTests(unittest.TestCase):
         )
         self.assertTrue(any(item.startswith("typedef struct") for item in types))
 
+    def test_ghidra_conflict_types_use_the_decompiler_spelling(self):
+        # DataTypeWriter exports Ghidra's dotted conflict name; the decompiler
+        # prints it with an underscore in bodies and in extracted prototypes.
+        definitions = [
+            "typedef struct _SLIST_ENTRY _SLIST_ENTRY, *PSLIST_ENTRY;",
+            "typedef struct _SLIST_ENTRY *PSLIST_ENTRY.conflict;",
+            "typedef struct _SLIST_ENTRY *PSLIST_ENTRY.conflict1;",
+            "struct _SLIST_ENTRY { PSLIST_ENTRY Next; };",
+        ]
+        types, mapping = type_namespace(definitions, [])
+        self.assertEqual(mapping["PSLIST_ENTRY.conflict"], "PSLIST_ENTRY_conflict")
+        self.assertEqual(mapping["PSLIST_ENTRY.conflict1"], "PSLIST_ENTRY_conflict1")
+        self.assertIn("typedef struct _SLIST_ENTRY *PSLIST_ENTRY_conflict;", types)
+        self.assertNotIn("PSLIST_ENTRY", mapping)
+        body = (
+            "PSLIST_ENTRY_conflict pop(PSLIST_ENTRY head) "
+            "{ return (PSLIST_ENTRY_conflict)head->Next; }"
+        )
+        # The body already carries the declared spelling, so it is unchanged
+        # and compiles against the rewritten declarations.
+        self.assertEqual(rewrite_type_names(body, mapping), body)
+        self.compile_types([*types, body], "")
+
+    def test_ghidra_conflict_spelling_held_by_another_type_stays_aliased(self):
+        definitions = [
+            "typedef int ENTRY_conflict;",
+            "typedef long ENTRY.conflict;",
+        ]
+        _, mapping = type_namespace(definitions, [])
+        self.assertNotIn("ENTRY_conflict", mapping)
+        alias = mapping["ENTRY.conflict"]
+        self.assertTrue(alias.startswith("ghidra_ENTRY_conflict_"))
+        body = "ENTRY_conflict f(void) { return 0; }"
+        self.assertEqual(rewrite_type_names(body, mapping), body)
+
     def test_native_type_cast_before_a_parenthesized_expression_is_rewritten(self):
         native = "basic_filebuf<char,std::char_traits<char>_>"
         source = f"unsigned char f(int value) {{ return ({native})(value == 1); }}"

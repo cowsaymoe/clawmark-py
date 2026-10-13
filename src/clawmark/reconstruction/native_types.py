@@ -13,6 +13,21 @@ from clawmark.reconstruction.symbols import (
 
 _IMAGE_RELATIVE_SUFFIX = re.compile(r"\s*\*(32|64)\s+__\s*\(\(image-base-relative\)\)")
 
+# Ghidra keeps a second definition of an already used type name under a
+# ``.conflict`` suffix (``.conflict1``, ``.conflict2``, ... for further copies).
+# DataTypeWriter exports that dotted name verbatim, while the decompiler prints
+# it as a C identifier with the dot replaced by an underscore.
+_GHIDRA_CONFLICT_NAME = re.compile(r"([A-Za-z_]\w*)\.(conflict\d*)")
+
+
+def decompiler_type_spelling(name: str) -> str:
+    """Return how Ghidra's decompiler spells ``name`` in its C output.
+
+    Only conflict suffixes are rewritten this way; every other spelling is
+    returned unchanged, so a non-identifier result still needs an alias.
+    """
+    return _GHIDRA_CONFLICT_NAME.sub(r"\1_\2", name)
+
 
 def _image_relative_spans(syntax: str) -> Iterable[Tuple[int, int, int]]:
     """Consume complete native pointer names, including nested relative types."""
@@ -244,11 +259,20 @@ def prepare_type_declarations(
     for name in sorted(names):
         if re.fullmatch(r"[A-Za-z_]\w*", name):
             continue
-        suffix = hashlib.sha256(name.encode()).hexdigest()[:12]
-        base = sanitize_c_identifier(f"ghidra_{name}")
-        replacement = f"{base}_{suffix}"
-        while replacement in used:
-            replacement += "_type"
+        # Decompiled bodies and the prototypes extracted from them already use
+        # the decompiler's spelling, so the declaration must adopt the same
+        # name for them to agree. Another type already holding that spelling
+        # is ambiguous: the declaration then gets an alias and the body's
+        # spelling stays unresolved rather than being rebound to it.
+        spelling = decompiler_type_spelling(name)
+        if spelling != name and spelling not in used:
+            replacement = spelling
+        else:
+            suffix = hashlib.sha256(name.encode()).hexdigest()[:12]
+            base = sanitize_c_identifier(f"ghidra_{name}")
+            replacement = f"{base}_{suffix}"
+            while replacement in used:
+                replacement += "_type"
         mapping[name] = replacement
         used.add(replacement)
     return result, mapping

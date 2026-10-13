@@ -72,10 +72,13 @@ coverage reporting. Substantive native extraction gaps block all new naming and
 repair requests unless `--allow-partial` is explicit; matching cached naming
 decisions and accepted repairs remain reusable. Resume retries missing native
 functions without discarding successful extraction or naming cache entries.
-Native image-relative type aliases preserve their encoded
-integer widths. Array field names containing dimensions are normalized only when
-native type evidence establishes duplication; original field names remain in the
-evidence alongside optional `emitted_name` metadata for layout checks.
+Native image-relative type aliases preserve their encoded integer widths.
+Ghidra `.conflict` type names take the decompiler's `_conflict` spelling so
+declarations match decompiled bodies; a spelling another type already holds
+leaves the body reference unresolved instead of rebinding it. Array field
+names containing dimensions are normalized only when native type evidence
+establishes duplication; original field names remain in the evidence
+alongside optional `emitted_name` metadata for layout checks.
 
 Ghidra retries the two known overlapping-input errors with only `stackvars`
 disabled, preserving explicit stack memory and native call arguments. Keep the
